@@ -147,6 +147,12 @@ func compileSelector(raw string) (compiledSelector, error) {
 		return compiledSelector{kind: selNode, value: id}, nil
 	}
 	if pfx, err := netip.ParsePrefix(s); err == nil {
+		if pfx.Addr().Is4In6() {
+			if pfx.Bits() < 96 {
+				return compiledSelector{}, fmt.Errorf("acl: ambiguous IPv4-mapped IPv6 prefix %q", raw)
+			}
+			pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96)
+		}
 		return compiledSelector{kind: selPrefix, prefix: pfx.Masked()}, nil
 	}
 	if addr, err := netip.ParseAddr(s); err == nil {
@@ -299,7 +305,10 @@ func (r *compiledRule) matches(src, dst Principal, ipProto uint8, dstPort uint16
 	if !r.proto.matches(ipProto) {
 		return false
 	}
-	if len(r.ports) > 0 && (ipProto == l3.ProtoTCP || ipProto == l3.ProtoUDP) {
+	if len(r.ports) > 0 {
+		if ipProto != l3.ProtoTCP && ipProto != l3.ProtoUDP {
+			return false
+		}
 		portOK := false
 		for _, pr := range r.ports {
 			if dstPort >= pr.min && dstPort <= pr.max {

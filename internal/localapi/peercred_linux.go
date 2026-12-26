@@ -4,32 +4,59 @@ package localapi
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
+
+var unixListenMu sync.Mutex
 
 // DefaultSocketPath returns the standard Linux LocalAPI Unix socket path.
 func DefaultSocketPath() string {
 	return "/run/ivmesh/ivmeshd.sock"
 }
 
-// ListenIPC binds the LocalAPI Unix domain socket with restrictive 0660 permissions.
+// ListenIPC binds the LocalAPI Unix domain socket with restrictive 0600 permissions,
+// refusing symlink or non-socket targets and avoiding a permission TOCTOU window.
 func ListenIPC(addr string) (net.Listener, error) {
 	if addr == "" {
 		addr = DefaultSocketPath()
 	}
-	if err := os.MkdirAll(filepath.Dir(addr), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(addr), 0o700); err != nil {
 		return nil, err
 	}
-	_ = os.Remove(addr)
+	if fi, err := os.Lstat(addr); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("localapi: refusing symlink socket target %q", addr)
+		}
+		if fi.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("localapi: refusing non-socket existing path %q", addr)
+		}
+		if err := os.Remove(addr); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+
+	unixListenMu.Lock()
+	oldUmask := unix.Umask(0o177)
 	ln, err := net.Listen("unix", addr)
+	unix.Umask(oldUmask)
+	unixListenMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	_ = os.Chmod(addr, 0o660)
+	if err := os.Chmod(addr, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(addr)
+		return nil, fmt.Errorf("localapi: chmod socket %q: %w", addr, err)
+	}
 	return ln, nil
 }
 

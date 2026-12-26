@@ -228,3 +228,81 @@ func TestExitNodeGlobalDNSOverrideAndRollbackJournal(t *testing.T) {
 		t.Fatalf("journal Clear: %v", err)
 	}
 }
+
+func TestDNSContainmentNsExtraExitNodeLabelsAndReservedSlugs(t *testing.T) {
+	// 1. Exit Node active MUST still enforce InteropZoneCIDR containment on *.ts.net / *.netbird.cloud
+	// across Answer, Ns, and Extra sections.
+	r := NewResponder(Config{
+		MeshSlug:          "ops",
+		ExitNodeActive:    true,
+		ExitNodeUpstreams: []string{"10.240.0.250:53"},
+		InteropZoneCIDRs: []netip.Prefix{
+			netip.MustParsePrefix("::ffff:100.100.10.0/120"), // normalized to 100.100.10.0/24
+		},
+		Detector: StaticDetector{Tailscaled: false, NetBird: false},
+		Forwarder: func(_ context.Context, _ string, req *mdns.Msg) (*mdns.Msg, error) {
+			ans := new(mdns.Msg)
+			ans.SetReply(req)
+			ans.Answer = []mdns.RR{
+				&mdns.A{Hdr: mdns.RR_Header{Name: req.Question[0].Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 30}, A: net.ParseIP("100.100.10.5")},
+				&mdns.A{Hdr: mdns.RR_Header{Name: req.Question[0].Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 30}, A: net.ParseIP("169.254.169.254")},
+			}
+			ans.Ns = []mdns.RR{
+				&mdns.A{Hdr: mdns.RR_Header{Name: "ns.ts.net.", Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 30}, A: net.ParseIP("127.0.0.1")},
+			}
+			ans.Extra = []mdns.RR{
+				&mdns.A{Hdr: mdns.RR_Header{Name: "glue.ts.net.", Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 30}, A: net.ParseIP("10.240.0.99")},
+				&mdns.A{Hdr: mdns.RR_Header{Name: "ok.ts.net.", Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 30}, A: net.ParseIP("100.100.10.6")},
+			}
+			return ans, nil
+		},
+	})
+
+	q := new(mdns.Msg)
+	q.SetQuestion("db.tail123.ts.net.", mdns.TypeA)
+	resp := r.Resolve(context.Background(), q)
+	if len(resp.Answer) != 1 || resp.Answer[0].(*mdns.A).A.String() != "100.100.10.5" {
+		t.Fatalf("expected Answer filtered to 100.100.10.5, got %+v", resp.Answer)
+	}
+	if len(resp.Ns) != 0 {
+		t.Fatalf("expected out-of-CIDR Ns record stripped, got %+v", resp.Ns)
+	}
+	if len(resp.Extra) != 1 || resp.Extra[0].(*mdns.A).A.String() != "100.100.10.6" {
+		t.Fatalf("expected Extra filtered to 100.100.10.6, got %+v", resp.Extra)
+	}
+
+	// 2. Hostnames with dots or invalid label chars must be rejected in SetPeers and SetBridgedPeers.
+	r.SetPeers([]PeerRecord{
+		{Hostname: "evil.ts", IPv4: netip.MustParseAddr("10.240.0.77")},
+		{Hostname: "-bad", IPv4: netip.MustParseAddr("10.240.0.78")},
+		{Hostname: "good-node", IPv4: netip.MustParseAddr("10.240.0.79")},
+	})
+	qEvil := new(mdns.Msg)
+	qEvil.SetQuestion("evil.ts.ops.ivmesh.internal.", mdns.TypeA)
+	if res := r.Resolve(context.Background(), qEvil); len(res.Answer) != 0 {
+		t.Fatalf("expected dotted peer hostname rejected, got %+v", res.Answer)
+	}
+
+	r.SetBridgedPeers([]BridgedRecord{
+		{Provider: "ts", Hostname: "sub.host", IPv4: netip.MustParseAddr("100.100.10.7")},
+	})
+	qBadBridge := new(mdns.Msg)
+	qBadBridge.SetQuestion("sub.host.ts.ivmesh.internal.", mdns.TypeA)
+	if res := r.Resolve(context.Background(), qBadBridge); len(res.Answer) != 0 {
+		t.Fatalf("expected dotted bridged hostname rejected, got %+v", res.Answer)
+	}
+
+	// 3. Reserved mesh slugs "ts" and "nb" cannot register local peers that shadow bridged namespaces.
+	for _, reserved := range []string{"ts", "nb"} {
+		if !IsReservedMeshSlug(reserved) {
+			t.Fatalf("expected IsReservedMeshSlug(%q) == true", reserved)
+		}
+		rr := NewResponder(Config{MeshSlug: reserved, Detector: StaticDetector{}})
+		rr.SetPeers([]PeerRecord{{Hostname: "db", IPv4: netip.MustParseAddr("10.240.0.10")}})
+		qRes := new(mdns.Msg)
+		qRes.SetQuestion("db." + reserved + ".ivmesh.internal.", mdns.TypeA)
+		if res := rr.Resolve(context.Background(), qRes); len(res.Answer) != 0 {
+			t.Fatalf("expected reserved slug %q peer rejected, got %+v", reserved, res.Answer)
+		}
+	}
+}

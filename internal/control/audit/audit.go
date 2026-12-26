@@ -76,9 +76,10 @@ func (NoopSink) Close() error                       { return nil }
 
 // Config configures the async SQLite + JSONL audit sink.
 type Config struct {
-	SQLitePath string
-	JSONLPath  string
-	QueueSize  int
+	SQLitePath   string
+	JSONLPath    string
+	QueueSize    int
+	OnWriteError func(error)
 }
 
 // AsyncSink drains bounded event and telemetry queues in a background goroutine
@@ -91,6 +92,8 @@ type AsyncSink struct {
 	droppedTelemetry atomic.Uint64
 	writtenEvents    atomic.Uint64
 	writtenTelemetry atomic.Uint64
+	writeErrors      atomic.Uint64
+	onWriteError     func(error)
 
 	db        *sql.DB
 	jsonlFile *os.File
@@ -111,8 +114,9 @@ func OpenAsyncSink(cfg Config) (*AsyncSink, error) {
 		qSize = DefaultQueueSize
 	}
 	s := &AsyncSink{
-		eventCh:     make(chan Event, qSize),
-		telemetryCh: make(chan TelemetryRow, qSize),
+		eventCh:      make(chan Event, qSize),
+		telemetryCh:  make(chan TelemetryRow, qSize),
+		onWriteError: cfg.OnWriteError,
 	}
 	if cfg.SQLitePath != "" {
 		if err := os.MkdirAll(filepath.Dir(cfg.SQLitePath), 0o700); err != nil {
@@ -228,6 +232,17 @@ func (s *AsyncSink) DroppedEvents() uint64    { return s.droppedEvents.Load() }
 func (s *AsyncSink) DroppedTelemetry() uint64 { return s.droppedTelemetry.Load() }
 func (s *AsyncSink) WrittenEvents() uint64    { return s.writtenEvents.Load() }
 func (s *AsyncSink) WrittenTelemetry() uint64 { return s.writtenTelemetry.Load() }
+func (s *AsyncSink) WriteErrors() uint64      { return s.writeErrors.Load() }
+
+func (s *AsyncSink) recordWriteError(err error) {
+	if err == nil {
+		return
+	}
+	s.writeErrors.Add(1)
+	if s.onWriteError != nil {
+		s.onWriteError(err)
+	}
+}
 
 func (s *AsyncSink) run() {
 	defer s.wg.Done()
@@ -256,6 +271,7 @@ func (s *AsyncSink) run() {
 
 func (s *AsyncSink) writeEvent(ev Event) {
 	inserted := true
+	dbFailed := false
 	if s.db != nil {
 		res, err := s.db.Exec(
 			`INSERT OR IGNORE INTO control_audit_events (
@@ -266,14 +282,22 @@ func (s *AsyncSink) writeEvent(ev Event) {
 			ev.TimestampNano, ev.MeshID, ev.Action, ev.Actor, ev.Target, ev.Detail,
 		)
 		if err != nil {
+			s.recordWriteError(fmt.Errorf("audit: sqlite insert event: %w", err))
+			dbFailed = true
 			inserted = false
-		} else if n, err := res.RowsAffected(); err == nil && n == 0 {
+		} else if n, rerr := res.RowsAffected(); rerr != nil {
+			s.recordWriteError(fmt.Errorf("audit: sqlite rows affected event: %w", rerr))
+			dbFailed = true
+			inserted = false
+		} else if n == 0 {
 			// Duplicate PK ignored (idempotent WAL replay).
 			inserted = false
 		}
 	}
-	if inserted {
-		s.writtenEvents.Add(1)
+	if inserted || dbFailed {
+		if inserted {
+			s.writtenEvents.Add(1)
+		}
 		if s.jsonlBuf != nil {
 			s.writeJSONL(struct {
 				Type string `json:"type"`
@@ -285,6 +309,7 @@ func (s *AsyncSink) writeEvent(ev Event) {
 
 func (s *AsyncSink) writeTelemetry(row TelemetryRow) {
 	inserted := true
+	dbFailed := false
 	if s.db != nil {
 		res, err := s.db.Exec(
 			`INSERT OR IGNORE INTO interop_flow_telemetry (
@@ -295,13 +320,21 @@ func (s *AsyncSink) writeTelemetry(row TelemetryRow) {
 			row.Zone, row.SrcIP, row.DstIP, row.Proto, row.Bytes, row.Packets, row.Decision,
 		)
 		if err != nil {
+			s.recordWriteError(fmt.Errorf("audit: sqlite insert telemetry: %w", err))
+			dbFailed = true
 			inserted = false
-		} else if n, err := res.RowsAffected(); err == nil && n == 0 {
+		} else if n, rerr := res.RowsAffected(); rerr != nil {
+			s.recordWriteError(fmt.Errorf("audit: sqlite rows affected telemetry: %w", rerr))
+			dbFailed = true
+			inserted = false
+		} else if n == 0 {
 			inserted = false
 		}
 	}
-	if inserted {
-		s.writtenTelemetry.Add(1)
+	if inserted || dbFailed {
+		if inserted {
+			s.writtenTelemetry.Add(1)
+		}
 		if s.jsonlBuf != nil {
 			s.writeJSONL(struct {
 				Type string `json:"type"`
@@ -314,6 +347,7 @@ func (s *AsyncSink) writeTelemetry(row TelemetryRow) {
 func (s *AsyncSink) writeJSONL(v any) {
 	data, err := json.Marshal(v)
 	if err != nil {
+		s.recordWriteError(fmt.Errorf("audit: marshal jsonl: %w", err))
 		return
 	}
 	s.jsonlMu.Lock()
@@ -321,15 +355,22 @@ func (s *AsyncSink) writeJSONL(v any) {
 	if s.jsonlBuf == nil {
 		return
 	}
-	_, _ = s.jsonlBuf.Write(data)
-	_ = s.jsonlBuf.WriteByte('\n')
+	if _, err := s.jsonlBuf.Write(data); err != nil {
+		s.recordWriteError(fmt.Errorf("audit: write jsonl: %w", err))
+		return
+	}
+	if err := s.jsonlBuf.WriteByte('\n'); err != nil {
+		s.recordWriteError(fmt.Errorf("audit: write jsonl newline: %w", err))
+	}
 }
 
 func (s *AsyncSink) flushJSONL() {
 	s.jsonlMu.Lock()
 	defer s.jsonlMu.Unlock()
 	if s.jsonlBuf != nil {
-		_ = s.jsonlBuf.Flush()
+		if err := s.jsonlBuf.Flush(); err != nil {
+			s.recordWriteError(fmt.Errorf("audit: flush jsonl: %w", err))
+		}
 	}
 }
 
@@ -447,8 +488,11 @@ func (s *AsyncSink) Close() error {
 		s.wg.Wait()
 		s.jsonlMu.Lock()
 		if s.jsonlBuf != nil {
-			if err := s.jsonlBuf.Flush(); err != nil && closeErr == nil {
-				closeErr = err
+			if err := s.jsonlBuf.Flush(); err != nil {
+				s.recordWriteError(fmt.Errorf("audit: close flush jsonl: %w", err))
+				if closeErr == nil {
+					closeErr = err
+				}
 			}
 			s.jsonlBuf = nil
 		}

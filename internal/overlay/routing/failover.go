@@ -42,7 +42,10 @@ func NewSubnetRouterSelector() *SubnetRouterSelector {
 
 // Upsert registers or updates a candidate Subnet Router and recalculates active failover.
 func (s *SubnetRouterSelector) Upsert(c SubnetCandidate) (SubnetCandidate, bool) {
-	p := netip.PrefixFrom(c.Prefix.Addr().Unmap(), c.Prefix.Bits()).Masked()
+	p, ok := NormalizePrefix(c.Prefix)
+	if !ok {
+		return SubnetCandidate{}, false
+	}
 	c.Prefix = p
 
 	s.mu.Lock()
@@ -103,7 +106,10 @@ func (s *SubnetRouterSelector) RemovePeer(nodeID string) []netip.Prefix {
 
 // Active returns the currently selected active Subnet Router for prefix.
 func (s *SubnetRouterSelector) Active(prefix netip.Prefix) (SubnetCandidate, bool) {
-	p := netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()).Masked()
+	p, ok := NormalizePrefix(prefix)
+	if !ok {
+		return SubnetCandidate{}, false
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	c, ok := s.active[p]

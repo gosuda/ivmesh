@@ -40,7 +40,14 @@ func DialIPC(ctx context.Context, addr string) (net.Conn, error) {
 	return winio.DialPipeContext(ctx, addr)
 }
 
-func extractPeerCred(_ net.Conn) (PeerCred, bool) {
-	// Access to the Named Pipe is already gated by the explicit SDDL DACL on ListenPipe.
+func extractPeerCred(c net.Conn) (PeerCred, bool) {
+	if c == nil {
+		return PeerCred{}, false
+	}
+	// Only trust concrete Windows Named Pipe connections gated by DefaultWindowsPipeSDDL.
+	// Fail closed for any non-pipe connection.
+	if _, ok := c.(winio.PipeConn); !ok {
+		return PeerCred{}, false
+	}
 	return PeerCred{HasOSCred: true, UID: 0}, true
 }

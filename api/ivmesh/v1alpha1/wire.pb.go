@@ -142,6 +142,7 @@ type HandshakeInit struct {
 	NodeCertI         *SignedNodeCert        `protobuf:"bytes,8,opt,name=node_cert_i,json=nodeCertI,proto3" json:"node_cert_i,omitempty"`
 	CrlEpoch          uint64                 `protobuf:"varint,9,opt,name=crl_epoch,json=crlEpoch,proto3" json:"crl_epoch,omitempty"`
 	PskMeta           *PskMeta               `protobuf:"bytes,10,opt,name=psk_meta,json=pskMeta,proto3" json:"psk_meta,omitempty"`
+	CrlDigest         []byte                 `protobuf:"bytes,11,opt,name=crl_digest,json=crlDigest,proto3" json:"crl_digest,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -246,6 +247,13 @@ func (x *HandshakeInit) GetPskMeta() *PskMeta {
 	return nil
 }
 
+func (x *HandshakeInit) GetCrlDigest() []byte {
+	if x != nil {
+		return x.CrlDigest
+	}
+	return nil
+}
+
 // HandshakeResp is flight 2 of the Cat-5 peer handshake.
 type HandshakeResp struct {
 	state               protoimpl.MessageState `protogen:"open.v1"`
@@ -258,6 +266,7 @@ type HandshakeResp struct {
 	ResponderSignature  []byte                 `protobuf:"bytes,7,opt,name=responder_signature,json=responderSignature,proto3" json:"responder_signature,omitempty"`
 	ConfirmR            []byte                 `protobuf:"bytes,8,opt,name=confirm_r,json=confirmR,proto3" json:"confirm_r,omitempty"`
 	CrlEpoch            uint64                 `protobuf:"varint,9,opt,name=crl_epoch,json=crlEpoch,proto3" json:"crl_epoch,omitempty"`
+	CrlDigest           []byte                 `protobuf:"bytes,10,opt,name=crl_digest,json=crlDigest,proto3" json:"crl_digest,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
@@ -355,6 +364,13 @@ func (x *HandshakeResp) GetCrlEpoch() uint64 {
 	return 0
 }
 
+func (x *HandshakeResp) GetCrlDigest() []byte {
+	if x != nil {
+		return x.CrlDigest
+	}
+	return nil
+}
+
 // HandshakeCommit is flight 3 of the Cat-5 peer handshake.
 type HandshakeCommit struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
@@ -423,6 +439,7 @@ type RekeyInit struct {
 	UpdatedNodeCertI      *SignedNodeCert        `protobuf:"bytes,10,opt,name=updated_node_cert_i,json=updatedNodeCertI,proto3" json:"updated_node_cert_i,omitempty"`
 	CrlEpoch              uint64                 `protobuf:"varint,11,opt,name=crl_epoch,json=crlEpoch,proto3" json:"crl_epoch,omitempty"`
 	AuthMac               []byte                 `protobuf:"bytes,12,opt,name=auth_mac,json=authMac,proto3" json:"auth_mac,omitempty"`
+	CrlDigest             []byte                 `protobuf:"bytes,13,opt,name=crl_digest,json=crlDigest,proto3" json:"crl_digest,omitempty"`
 	unknownFields         protoimpl.UnknownFields
 	sizeCache             protoimpl.SizeCache
 }
@@ -541,6 +558,13 @@ func (x *RekeyInit) GetAuthMac() []byte {
 	return nil
 }
 
+func (x *RekeyInit) GetCrlDigest() []byte {
+	if x != nil {
+		return x.CrlDigest
+	}
+	return nil
+}
+
 // RekeyResp responds to a hitless soft rekey initiation.
 type RekeyResp struct {
 	state               protoimpl.MessageState `protogen:"open.v1"`
@@ -550,6 +574,7 @@ type RekeyResp struct {
 	UpdatedNodeCertR    *SignedNodeCert        `protobuf:"bytes,4,opt,name=updated_node_cert_r,json=updatedNodeCertR,proto3" json:"updated_node_cert_r,omitempty"`
 	ConfirmR            []byte                 `protobuf:"bytes,5,opt,name=confirm_r,json=confirmR,proto3" json:"confirm_r,omitempty"`
 	CrlEpoch            uint64                 `protobuf:"varint,6,opt,name=crl_epoch,json=crlEpoch,proto3" json:"crl_epoch,omitempty"`
+	CrlDigest           []byte                 `protobuf:"bytes,7,opt,name=crl_digest,json=crlDigest,proto3" json:"crl_digest,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
@@ -624,6 +649,13 @@ func (x *RekeyResp) GetCrlEpoch() uint64 {
 		return x.CrlEpoch
 	}
 	return 0
+}
+
+func (x *RekeyResp) GetCrlDigest() []byte {
+	if x != nil {
+		return x.CrlDigest
+	}
+	return nil
 }
 
 // RekeyCommit completes a hitless soft rekey.
@@ -1272,7 +1304,7 @@ const file_ivmesh_v1alpha1_wire_proto_rawDesc = "" +
 	"\aPskMeta\x12\x12\n" +
 	"\x04mode\x18\x01 \x01(\rR\x04mode\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12 \n" +
-	"\vfingerprint\x18\x03 \x01(\fR\vfingerprint\"\xa1\x03\n" +
+	"\vfingerprint\x18\x03 \x01(\fR\vfingerprint\"\xc0\x03\n" +
 	"\rHandshakeInit\x12)\n" +
 	"\x10protocol_version\x18\x01 \x01(\rR\x0fprotocolVersion\x12\x17\n" +
 	"\amesh_id\x18\x02 \x01(\tR\x06meshId\x12 \n" +
@@ -1287,7 +1319,9 @@ const file_ivmesh_v1alpha1_wire_proto_rawDesc = "" +
 	"\vnode_cert_i\x18\b \x01(\v2\x1f.ivmesh.v1alpha1.SignedNodeCertR\tnodeCertI\x12\x1b\n" +
 	"\tcrl_epoch\x18\t \x01(\x04R\bcrlEpoch\x123\n" +
 	"\bpsk_meta\x18\n" +
-	" \x01(\v2\x18.ivmesh.v1alpha1.PskMetaR\apskMeta\"\xfb\x02\n" +
+	" \x01(\v2\x18.ivmesh.v1alpha1.PskMetaR\apskMeta\x12\x1d\n" +
+	"\n" +
+	"crl_digest\x18\v \x01(\fR\tcrlDigest\"\x9a\x03\n" +
 	"\rHandshakeResp\x12#\n" +
 	"\rselected_aead\x18\x01 \x01(\rR\fselectedAead\x12\x1f\n" +
 	"\vpsk_applied\x18\x02 \x01(\rR\n" +
@@ -1299,10 +1333,13 @@ const file_ivmesh_v1alpha1_wire_proto_rawDesc = "" +
 	"\vnode_cert_r\x18\x06 \x01(\v2\x1f.ivmesh.v1alpha1.SignedNodeCertR\tnodeCertR\x12/\n" +
 	"\x13responder_signature\x18\a \x01(\fR\x12responderSignature\x12\x1b\n" +
 	"\tconfirm_r\x18\b \x01(\fR\bconfirmR\x12\x1b\n" +
-	"\tcrl_epoch\x18\t \x01(\x04R\bcrlEpoch\"_\n" +
+	"\tcrl_epoch\x18\t \x01(\x04R\bcrlEpoch\x12\x1d\n" +
+	"\n" +
+	"crl_digest\x18\n" +
+	" \x01(\fR\tcrlDigest\"_\n" +
 	"\x0fHandshakeCommit\x12/\n" +
 	"\x13initiator_signature\x18\x01 \x01(\fR\x12initiatorSignature\x12\x1b\n" +
-	"\tconfirm_i\x18\x02 \x01(\fR\bconfirmI\"\xa6\x04\n" +
+	"\tconfirm_i\x18\x02 \x01(\fR\bconfirmI\"\xc5\x04\n" +
 	"\tRekeyInit\x12$\n" +
 	"\x0esender_node_id\x18\x01 \x01(\fR\fsenderNodeId\x12(\n" +
 	"\x10receiver_node_id\x18\x02 \x01(\fR\x0ereceiverNodeId\x126\n" +
@@ -1318,14 +1355,18 @@ const file_ivmesh_v1alpha1_wire_proto_rawDesc = "" +
 	"\x13updated_node_cert_i\x18\n" +
 	" \x01(\v2\x1f.ivmesh.v1alpha1.SignedNodeCertR\x10updatedNodeCertI\x12\x1b\n" +
 	"\tcrl_epoch\x18\v \x01(\x04R\bcrlEpoch\x12\x19\n" +
-	"\bauth_mac\x18\f \x01(\fR\aauthMac\"\x96\x02\n" +
+	"\bauth_mac\x18\f \x01(\fR\aauthMac\x12\x1d\n" +
+	"\n" +
+	"crl_digest\x18\r \x01(\fR\tcrlDigest\"\xb5\x02\n" +
 	"\tRekeyResp\x121\n" +
 	"\x14ciphertext_classical\x18\x01 \x01(\fR\x13ciphertextClassical\x12#\n" +
 	"\rciphertext_pq\x18\x02 \x01(\fR\fciphertextPq\x12'\n" +
 	"\x10new_session_id_r\x18\x03 \x01(\rR\rnewSessionIdR\x12N\n" +
 	"\x13updated_node_cert_r\x18\x04 \x01(\v2\x1f.ivmesh.v1alpha1.SignedNodeCertR\x10updatedNodeCertR\x12\x1b\n" +
 	"\tconfirm_r\x18\x05 \x01(\fR\bconfirmR\x12\x1b\n" +
-	"\tcrl_epoch\x18\x06 \x01(\x04R\bcrlEpoch\"*\n" +
+	"\tcrl_epoch\x18\x06 \x01(\x04R\bcrlEpoch\x12\x1d\n" +
+	"\n" +
+	"crl_digest\x18\a \x01(\fR\tcrlDigest\"*\n" +
 	"\vRekeyCommit\x12\x1b\n" +
 	"\tconfirm_i\x18\x01 \x01(\fR\bconfirmI\"M\n" +
 	"\n" +

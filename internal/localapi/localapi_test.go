@@ -50,6 +50,16 @@ func (s *stubService) PairConfirm(_ context.Context, _ *v1alpha1.PairConfirmRequ
 	return &v1alpha1.PairConfirmResponse{Ok: true, PskEpoch: 1}, nil
 }
 
+func (s *stubService) ResolvePairSessionMesh(sessionID string) (string, bool) {
+	if sessionID == "sess-secret" {
+		return "secret-mesh", true
+	}
+	if sessionID == "sess-1" {
+		return "ops", true
+	}
+	return "", false
+}
+
 func TestLocalAPIConnectRPCUnixSocketPeerCredRBACAndPerMeshScoping(t *testing.T) {
 	uid := uint32(os.Getuid())
 	tmpDir, err := os.MkdirTemp("", "ivm-")
@@ -126,7 +136,85 @@ func TestLocalAPIConnectRPCUnixSocketPeerCredRBACAndPerMeshScoping(t *testing.T)
 	if _, err := adminCli.PairConfirm(ctx, &v1alpha1.PairConfirmRequest{PairSessionId: "sess-1", Accept: true}); err != nil {
 		t.Fatalf("admin PairConfirm failed: %v", err)
 	}
+	// Admin token authorized only for "ops" MUST NOT confirm a session belonging to "secret-mesh".
+	if _, err := adminCli.PairConfirm(ctx, &v1alpha1.PairConfirmRequest{PairSessionId: "sess-secret", Accept: true}); !IsPermissionDenied(err) {
+		t.Fatalf("expected PermissionDenied for PairConfirm on secret-mesh session, got %v", err)
+	}
 	if _, err := adminCli.Down(ctx, &v1alpha1.DownRequest{Mesh: "ops"}); err != nil {
 		t.Fatalf("admin Down failed: %v", err)
+	}
+}
+
+func TestLocalAPIFailClosedPolicySocketHardeningAndTimeouts(t *testing.T) {
+	// 1. Nil AuthPolicy fails closed (RoleNone).
+	var nilPolicy *AuthPolicy
+	if err := nilPolicy.Authorize(PeerCred{HasOSCred: true, UID: 1000}, RoleReadOnly, "ops"); !IsPermissionDenied(err) {
+		t.Fatalf("expected PermissionDenied for nil AuthPolicy, got %v", err)
+	}
+
+	// 2. Empty MeshScope fails closed for non-root callers.
+	p := &AuthPolicy{
+		AdminTokens: []string{"tok"},
+		MeshScopes: map[string]MeshScope{
+			"locked": {},
+		},
+	}
+	if err := p.Authorize(PeerCred{Token: "tok"}, RoleReadOnly, "locked"); !IsPermissionDenied(err) {
+		t.Fatalf("expected PermissionDenied for empty MeshScope, got %v", err)
+	}
+
+	// 3. NewHTTPServer configures explicit ReadTimeout, WriteTimeout, and IdleTimeout.
+	srv := NewServer(&stubService{}, p)
+	hs := srv.NewHTTPServer()
+	if hs.ReadTimeout <= 0 || hs.WriteTimeout <= 0 || hs.IdleTimeout <= 0 || hs.ReadHeaderTimeout <= 0 {
+		t.Fatalf("expected explicit HTTP server timeouts, got read=%v write=%v idle=%v hdr=%v",
+			hs.ReadTimeout, hs.WriteTimeout, hs.IdleTimeout, hs.ReadHeaderTimeout)
+	}
+
+	// 4. ListenIPC creates parent dir 0700, socket 0600, and refuses symlink targets.
+	baseDir, err := os.MkdirTemp("", "ivm-sec-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(baseDir) })
+
+	subDir := filepath.Join(baseDir, "sub")
+	sockPath := filepath.Join(subDir, "d.sock")
+	ln, err := ListenIPC(sockPath)
+	if err != nil {
+		t.Fatalf("ListenIPC: %v", err)
+	}
+	defer ln.Close()
+
+	dirInfo, err := os.Stat(subDir)
+	if err != nil {
+		t.Fatalf("stat parent dir: %v", err)
+	}
+	if dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("parent dir perm = %o, want 0700", dirInfo.Mode().Perm())
+	}
+	sockInfo, err := os.Lstat(sockPath)
+	if err != nil {
+		t.Fatalf("lstat socket: %v", err)
+	}
+	if sockInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("socket perm = %o, want 0600", sockInfo.Mode().Perm())
+	}
+
+	// Refuse symlink socket target.
+	victim := filepath.Join(baseDir, "victim.txt")
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+	symPath := filepath.Join(subDir, "sym.sock")
+	if err := os.Symlink(victim, symPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if badLn, err := ListenIPC(symPath); err == nil {
+		_ = badLn.Close()
+		t.Fatal("expected ListenIPC to refuse symlink target")
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatalf("symlink victim file must remain intact: %v", err)
 	}
 }

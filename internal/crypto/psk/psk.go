@@ -13,6 +13,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"sync"
 )
 
 const (
@@ -52,6 +54,8 @@ var (
 	ErrRatchetBlocked = errors.New("psk: ratchet blocked while previous epoch slot is still active")
 	// ErrInvalidEpoch indicates an unexpected ratchet epoch transition.
 	ErrInvalidEpoch = errors.New("psk: invalid epoch")
+	// ErrEpochOverflow indicates the PSK ratchet epoch reached math.MaxUint64.
+	ErrEpochOverflow = errors.New("psk: ratchet epoch overflow")
 )
 
 // PairID returns the canonical scope identifier:
@@ -273,9 +277,15 @@ func DeriveNextEpoch(pairID, currPSK []byte, nextEpoch uint64) ([PSKSize]byte, e
 	return out, nil
 }
 
+type pendingRatchet struct {
+	epoch uint64
+	psk   [PSKSize]byte
+}
+
 // RatchetSlot stores the crash-safe 2-slot (pskEpoch, currPSK, prevPSK) state
 // for one PairID. Callers persist updates via KeyStore.
 type RatchetSlot struct {
+	mu         sync.Mutex
 	Epoch      uint64
 	CurrPSK    [PSKSize]byte
 	HasPrev    bool
@@ -283,6 +293,8 @@ type RatchetSlot struct {
 	tentative  bool
 	pendingPSK [PSKSize]byte
 	pendingEp  uint64
+	nextToken  uint64
+	pending    map[uint64]pendingRatchet
 }
 
 // NewRatchetSlot initializes a slot at epoch 0 (or initialEpoch) with no prevPSK.
@@ -295,14 +307,33 @@ func NewRatchetSlot(initialEpoch uint64, secret [PSKSize]byte) *RatchetSlot {
 
 // Meta returns the canonical PSKMeta for the current slot epoch.
 func (r *RatchetSlot) Meta(pairID []byte) (Meta, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	return RequiredMeta(r.CurrPSK[:], pairID, r.Epoch)
+}
+
+// SnapshotMetaAndKey atomically returns the current PSKMeta and a copy of CurrPSK.
+func (r *RatchetSlot) SnapshotMetaAndKey(pairID []byte) (Meta, [PSKSize]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m, err := RequiredMeta(r.CurrPSK[:], pairID, r.Epoch)
+	if err != nil {
+		var zero [PSKSize]byte
+		return Meta{}, zero, err
+	}
+	return m, r.CurrPSK, nil
 }
 
 // Advance moves the slot from epoch e to e+1, keeping PSK(e) in PrevPSK until
 // ConfirmCurr is called. Refuses to advance while PrevPSK is still populated.
 func (r *RatchetSlot) Advance(pairID []byte) (uint64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.HasPrev {
 		return r.Epoch, ErrRatchetBlocked
+	}
+	if r.Epoch == math.MaxUint64 {
+		return r.Epoch, ErrEpochOverflow
 	}
 	nextEpoch := r.Epoch + 1
 	nextPSK, err := DeriveNextEpoch(pairID, r.CurrPSK[:], nextEpoch)
@@ -321,78 +352,156 @@ func (r *RatchetSlot) Advance(pairID []byte) (uint64, error) {
 // Returns (matchedPSK, isTentative, err). When isTentative is true, call
 // CommitTentative only on HandshakeCommit.
 func (r *RatchetSlot) ResolveForPeer(pairID []byte, peerMeta Meta) ([PSKSize]byte, bool, error) {
+	matched, token, err := r.ResolveForPeerToken(pairID, peerMeta)
+	return matched, token != 0, err
+}
+
+// ResolveForPeerToken matches an incoming peer PSKMeta and returns an opaque
+// per-handshake tentative token (0 if not tentative) for CommitTentativeToken / AbortTentativeToken.
+func (r *RatchetSlot) ResolveForPeerToken(pairID []byte, peerMeta Meta) ([PSKSize]byte, uint64, error) {
 	var zero [PSKSize]byte
 	if peerMeta.Mode != ModeRequired {
-		return zero, false, ErrPSKRequired
+		return zero, 0, ErrPSKRequired
 	}
-	switch peerMeta.Epoch {
-	case r.Epoch:
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if peerMeta.Epoch == r.Epoch {
 		fp, err := ComputeFingerprint(r.CurrPSK[:], pairID, r.Epoch)
 		if err != nil {
-			return zero, false, err
+			return zero, 0, err
 		}
 		if subtle.ConstantTimeCompare(fp[:], peerMeta.Fingerprint[:]) != 1 {
-			return zero, false, ErrPSKMismatch
+			return zero, 0, ErrPSKMismatch
 		}
-		return r.CurrPSK, false, nil
+		return r.CurrPSK, 0, nil
+	}
 
-	case r.Epoch - 1:
-		if r.Epoch == 0 || !r.HasPrev {
-			return zero, false, ErrPSKMismatch
+	if r.Epoch > 0 && peerMeta.Epoch == r.Epoch-1 {
+		if !r.HasPrev {
+			return zero, 0, ErrPSKMismatch
 		}
 		fp, err := ComputeFingerprint(r.PrevPSK[:], pairID, r.Epoch-1)
 		if err != nil {
-			return zero, false, err
+			return zero, 0, err
 		}
 		if subtle.ConstantTimeCompare(fp[:], peerMeta.Fingerprint[:]) != 1 {
-			return zero, false, ErrPSKMismatch
+			return zero, 0, ErrPSKMismatch
 		}
-		return r.PrevPSK, false, nil
+		return r.PrevPSK, 0, nil
+	}
 
-	case r.Epoch + 1:
+	if r.Epoch < math.MaxUint64 && peerMeta.Epoch == r.Epoch+1 {
 		// Refuse tentative advance if prevPSK is still populated (|epochA - epochB| <= 1 invariant).
 		if r.HasPrev {
-			return zero, false, ErrRatchetBlocked
+			return zero, 0, ErrRatchetBlocked
 		}
 		cand, err := DeriveNextEpoch(pairID, r.CurrPSK[:], peerMeta.Epoch)
 		if err != nil {
-			return zero, false, err
+			return zero, 0, err
 		}
 		fp, err := ComputeFingerprint(cand[:], pairID, peerMeta.Epoch)
 		if err != nil {
 			clear(cand[:])
-			return zero, false, err
+			return zero, 0, err
 		}
 		if subtle.ConstantTimeCompare(fp[:], peerMeta.Fingerprint[:]) != 1 {
 			clear(cand[:])
-			return zero, false, ErrPSKMismatch
+			return zero, 0, ErrPSKMismatch
 		}
+		if r.pending == nil {
+			r.pending = make(map[uint64]pendingRatchet)
+		}
+		r.nextToken++
+		tok := r.nextToken
+		r.pending[tok] = pendingRatchet{epoch: peerMeta.Epoch, psk: cand}
 		r.tentative = true
 		r.pendingPSK = cand
 		r.pendingEp = peerMeta.Epoch
-		return cand, true, nil
-
-	default:
-		return zero, false, ErrPSKMismatch
+		return cand, tok, nil
 	}
+
+	return zero, 0, ErrPSKMismatch
 }
 
 // CommitTentative promotes a previously verified tentative +1 step on HandshakeCommit.
 func (r *RatchetSlot) CommitTentative() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if !r.tentative {
 		return
 	}
-	r.PrevPSK = r.CurrPSK
-	r.HasPrev = true
-	r.CurrPSK = r.pendingPSK
-	r.Epoch = r.pendingEp
-	r.tentative = false
-	clear(r.pendingPSK[:])
-	r.pendingEp = 0
+	if r.Epoch < r.pendingEp && !r.HasPrev {
+		r.PrevPSK = r.CurrPSK
+		r.HasPrev = true
+		r.CurrPSK = r.pendingPSK
+		r.Epoch = r.pendingEp
+	}
+	r.clearAllPendingLocked()
+}
+
+// CommitTentativeToken promotes the tentative +1 step identified by token.
+func (r *RatchetSlot) CommitTentativeToken(token uint64) {
+	if token == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	step, ok := r.pending[token]
+	if !ok {
+		return
+	}
+	delete(r.pending, token)
+	if r.Epoch < step.epoch && !r.HasPrev {
+		r.PrevPSK = r.CurrPSK
+		r.HasPrev = true
+		r.CurrPSK = step.psk
+		r.Epoch = step.epoch
+	}
+	clear(step.psk[:])
+	for k, p := range r.pending {
+		if p.epoch <= r.Epoch {
+			clear(p.psk[:])
+			delete(r.pending, k)
+		}
+	}
+	if len(r.pending) == 0 {
+		r.tentative = false
+		clear(r.pendingPSK[:])
+		r.pendingEp = 0
+	}
 }
 
 // AbortTentative discards any unconfirmed tentative +1 derivation.
 func (r *RatchetSlot) AbortTentative() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.clearAllPendingLocked()
+}
+
+// AbortTentativeToken discards only the tentative derivation identified by token.
+func (r *RatchetSlot) AbortTentativeToken(token uint64) {
+	if token == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if step, ok := r.pending[token]; ok {
+		clear(step.psk[:])
+		delete(r.pending, token)
+	}
+	if len(r.pending) == 0 {
+		r.tentative = false
+		clear(r.pendingPSK[:])
+		r.pendingEp = 0
+	}
+}
+
+func (r *RatchetSlot) clearAllPendingLocked() {
+	for k, p := range r.pending {
+		clear(p.psk[:])
+		delete(r.pending, k)
+	}
 	r.tentative = false
 	clear(r.pendingPSK[:])
 	r.pendingEp = 0
@@ -400,6 +509,8 @@ func (r *RatchetSlot) AbortTentative() {
 
 // ConfirmCurr wipes prevPSK after receiving an authenticated packet or RekeyCommit under currPSK.
 func (r *RatchetSlot) ConfirmCurr() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.HasPrev {
 		clear(r.PrevPSK[:])
 		r.HasPrev = false
@@ -408,11 +519,12 @@ func (r *RatchetSlot) ConfirmCurr() {
 
 // Clear wipes all secret key material in the slot.
 func (r *RatchetSlot) Clear() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	clear(r.CurrPSK[:])
 	clear(r.PrevPSK[:])
-	clear(r.pendingPSK[:])
+	r.clearAllPendingLocked()
 	r.HasPrev = false
-	r.tentative = false
 }
 
 func writeLen32(w io.Writer, b []byte) {

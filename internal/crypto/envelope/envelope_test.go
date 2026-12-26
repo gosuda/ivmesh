@@ -164,7 +164,7 @@ func TestReplayWindow2048(t *testing.T) {
 	if !w.Accept(2046) {
 		t.Fatal("seq 2046 should be accepted")
 	}
-	// Large jump > ReplayWindowSize resets cleanly.
+	// Large jump > ReplayWindowSize resets the window.
 	if !w.Accept(10000) {
 		t.Fatal("large jump should be accepted")
 	}

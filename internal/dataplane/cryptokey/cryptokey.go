@@ -126,9 +126,11 @@ func (r *Router) ClassifyIngress(peer *PeerCertView, local *LocalContext, ct *ac
 	srcIP := info.SrcIP.Unmap()
 	dstIP := info.DstIP.Unmap()
 
-	// Validate destination IP first or after source? Run source classification
-	// first so spoofed srcIPs always increment the spoof-drop audit counter.
-	srcClass, srcPrincipal, ctOwner, returnMatched, reason := classifySource(peer, local, ct, pkt, info, srcIP)
+	// Validate destination IP before any ConnTrack lookup so unauthorized dstIP
+	// packets cannot mutate or promote ConnTrack entries, while still running
+	// static source checks first so spoofed srcIPs increment spoofDrops.
+	dstClass, dstPrincipal := validateDest(local, dstIP)
+	srcClass, srcPrincipal, ctOwner, returnMatched, reason := classifySource(peer, local, ct, pkt, info, srcIP, dstClass != DstDrop)
 	if srcClass == ClassDrop {
 		r.spoofDrops.Add(1)
 		return Verdict{
@@ -138,7 +140,6 @@ func (r *Router) ClassifyIngress(peer *PeerCertView, local *LocalContext, ct *ac
 		}
 	}
 
-	dstClass, dstPrincipal := validateDest(local, dstIP)
 	if dstClass == DstDrop {
 		r.dstDrops.Add(1)
 		return Verdict{
@@ -161,7 +162,7 @@ func (r *Router) ClassifyIngress(peer *PeerCertView, local *LocalContext, ct *ac
 	}
 }
 
-func classifySource(peer *PeerCertView, local *LocalContext, ct *acl.ConnTrack, pkt []byte, info l3.PacketInfo, srcIP netip.Addr) (SourceClass, acl.Principal, acl.OwnerBinding, bool, string) {
+func classifySource(peer *PeerCertView, local *LocalContext, ct *acl.ConnTrack, pkt []byte, info l3.PacketInfo, srcIP netip.Addr, allowConnTrack bool) (SourceClass, acl.Principal, acl.OwnerBinding, bool, string) {
 	nodeIDStr := hex.EncodeToString(peer.NodeID[:])
 	peerOwner := acl.OwnerBinding{PeerNodeID: peer.NodeID}
 
@@ -198,6 +199,12 @@ func classifySource(peer *PeerCertView, local *LocalContext, ct *acl.ConnTrack, 
 			}
 			// noSnat: false -> allow ONLY return packets matching an active
 			// outbound ConnTrack entry bound to (NodeID, 5-tuple).
+			if !allowConnTrack {
+				return ClassSubnetRouteReturn, acl.Principal{
+					IP:             srcIP,
+					SubnetSelector: route.Prefix.Masked().String(),
+				}, peerOwner, false, ""
+			}
 			if ct != nil && ct.MatchReturn(acl.DirOutbound, peerOwner, pkt, info) {
 				return ClassSubnetRouteReturn, acl.Principal{
 					IP:             srcIP,
@@ -215,6 +222,11 @@ func classifySource(peer *PeerCertView, local *LocalContext, ct *acl.ConnTrack, 
 	if isExitCertified && isSelectedExit {
 		if isDisallowedExitReturnSrc(srcIP, peer, local) {
 			return ClassDrop, acl.Principal{}, acl.OwnerBinding{}, false, "exit-node-spoofed-private-or-mesh-src"
+		}
+		if !allowConnTrack {
+			return ClassExitNodeReturn, acl.Principal{
+				IP: srcIP,
+			}, peerOwner, false, ""
 		}
 		if ct != nil && ct.MatchReturn(acl.DirOutbound, peerOwner, pkt, info) {
 			return ClassExitNodeReturn, acl.Principal{

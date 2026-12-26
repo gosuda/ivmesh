@@ -40,7 +40,7 @@ func (t *LPMTable[T]) Lookup(addr netip.Addr) (T, netip.Prefix, bool) {
 	if !addr.IsValid() {
 		return zero, netip.Prefix{}, false
 	}
-	addr = addr.Unmap()
+	addr = addr.WithZone("").Unmap()
 	snap := t.snap.Load()
 	if snap == nil {
 		return zero, netip.Prefix{}, false
@@ -76,10 +76,10 @@ func lookupBits[T any](root *trieNode[T], bytes []byte, maxBits int) (T, netip.P
 
 // Insert adds or replaces the route for prefix using copy-on-write path cloning.
 func (t *LPMTable[T]) Insert(prefix netip.Prefix, val T) {
-	if !prefix.IsValid() {
+	prefix, ok := NormalizePrefix(prefix)
+	if !ok {
 		return
 	}
-	prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()).Masked()
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -114,10 +114,10 @@ func insertCOW[T any](n *trieNode[T], bytes []byte, depth, targetBits int, prefi
 
 // Delete removes prefix from the table if present.
 func (t *LPMTable[T]) Delete(prefix netip.Prefix) bool {
-	if !prefix.IsValid() {
+	prefix, ok := NormalizePrefix(prefix)
+	if !ok {
 		return false
 	}
-	prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()).Masked()
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -182,10 +182,10 @@ func (t *LPMTable[T]) ReplaceAll(entries []Entry[T]) {
 
 	next := &lpmSnapshot[T]{}
 	for _, e := range entries {
-		if !e.Prefix.IsValid() {
+		p, ok := NormalizePrefix(e.Prefix)
+		if !ok {
 			continue
 		}
-		p := netip.PrefixFrom(e.Prefix.Addr().Unmap(), e.Prefix.Bits()).Masked()
 		if p.Addr().Is4() {
 			b := p.Addr().As4()
 			next.v4 = insertCOW(next.v4, b[:], 0, p.Bits(), p, e.Value)

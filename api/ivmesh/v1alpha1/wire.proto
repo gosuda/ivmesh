@@ -31,6 +31,7 @@ message HandshakeInit {
   SignedNodeCert node_cert_i = 8;
   uint64 crl_epoch = 9;
   PskMeta psk_meta = 10;
+  bytes crl_digest = 11;
 }
 
 // HandshakeResp is flight 2 of the Cat-5 peer handshake.
@@ -44,6 +45,7 @@ message HandshakeResp {
   bytes responder_signature = 7;
   bytes confirm_r = 8;
   uint64 crl_epoch = 9;
+  bytes crl_digest = 10;
 }
 
 // HandshakeCommit is flight 3 of the Cat-5 peer handshake.
@@ -66,6 +68,7 @@ message RekeyInit {
   SignedNodeCert updated_node_cert_i = 10;
   uint64 crl_epoch = 11;
   bytes auth_mac = 12;
+  bytes crl_digest = 13;
 }
 
 // RekeyResp responds to a hitless soft rekey initiation.
@@ -76,6 +79,7 @@ message RekeyResp {
   SignedNodeCert updated_node_cert_r = 4;
   bytes confirm_r = 5;
   uint64 crl_epoch = 6;
+  bytes crl_digest = 7;
 }
 
 // RekeyCommit completes a hitless soft rekey.

@@ -351,3 +351,136 @@ func TestParseZeroAllocs(t *testing.T) {
 		t.Fatalf("Parse allocs = %v, want 0", allocs)
 	}
 }
+
+func TestParseIPv6TooManyExtensionHeaders(t *testing.T) {
+	buildWithExtHeaders := func(count int) []byte {
+		extLen := count * 8
+		payloadLen := extLen + 8 // UDP header
+		pkt := make([]byte, 40+payloadLen)
+		pkt[0] = 0x60
+		binary.BigEndian.PutUint16(pkt[4:6], uint16(payloadLen))
+		if count == 0 {
+			pkt[6] = ProtoUDP
+		} else {
+			pkt[6] = ipv6NextDestOption
+		}
+		pkt[7] = 64
+		src := netip.MustParseAddr("fd11::1").As16()
+		dst := netip.MustParseAddr("fd11::2").As16()
+		copy(pkt[8:24], src[:])
+		copy(pkt[24:40], dst[:])
+		for i := range count {
+			off := 40 + i*8
+			if i == count-1 {
+				pkt[off] = ProtoUDP
+			} else {
+				pkt[off] = ipv6NextDestOption
+			}
+			pkt[off+1] = 0 // 8 bytes total
+		}
+		udpOff := 40 + extLen
+		binary.BigEndian.PutUint16(pkt[udpOff:udpOff+2], 12345)
+		binary.BigEndian.PutUint16(pkt[udpOff+2:udpOff+4], 53)
+		binary.BigEndian.PutUint16(pkt[udpOff+4:udpOff+6], 8)
+		return pkt
+	}
+
+	// 7 extension headers followed by UDP fits within the 8-iteration bound.
+	okPkt := buildWithExtHeaders(7)
+	info, err := Parse(okPkt)
+	if err != nil {
+		t.Fatalf("Parse(7 ext headers): %v", err)
+	}
+	if info.Proto != ProtoUDP || info.DstPort != 53 {
+		t.Fatalf("unexpected info for 7 ext headers: %+v", info)
+	}
+
+	// 8 extension headers exhausts the 8-header loop without reaching a non-extension header.
+	badPkt := buildWithExtHeaders(8)
+	if _, err := Parse(badPkt); err != ErrMalformedIPHeader {
+		t.Fatalf("Parse(8 ext headers) err = %v, want ErrMalformedIPHeader", err)
+	}
+
+	// 9 extension headers also fails with ErrMalformedIPHeader.
+	badPkt9 := buildWithExtHeaders(9)
+	if _, err := Parse(badPkt9); err != ErrMalformedIPHeader {
+		t.Fatalf("Parse(9 ext headers) err = %v, want ErrMalformedIPHeader", err)
+	}
+}
+
+func TestSynthesizeICMPv4FragNeededRejectsFragmentsNonEchoAndBroadcastMulticast(t *testing.T) {
+	src := netip.MustParseAddr("10.240.0.10")
+	dst := netip.MustParseAddr("10.240.0.20")
+	routerIP := netip.MustParseAddr("10.240.0.1")
+
+	// 1. Non-initial IPv4 fragment (FragOffset != 0) must be rejected.
+	fragPkt := buildIPv4TCPSYN(src, dst, 12345, 443, 1212, true, false, bytes.Repeat([]byte{0x11}, 64))
+	// Set DF + FragOffset=1 (8 bytes).
+	binary.BigEndian.PutUint16(fragPkt[6:8], 0x4000|0x0001)
+	binary.BigEndian.PutUint16(fragPkt[10:12], 0)
+	binary.BigEndian.PutUint16(fragPkt[10:12], ComputeChecksum(fragPkt[:20]))
+	fragInfo, err := Parse(fragPkt)
+	if err != nil {
+		t.Fatalf("Parse(fragPkt): %v", err)
+	}
+	if fragInfo.FragOffset != 1 {
+		t.Fatalf("FragOffset = %d, want 1", fragInfo.FragOffset)
+	}
+	if _, err := SynthesizeICMPv4FragNeeded(nil, fragPkt, fragInfo, routerIP, ShapedVQUICBudget); err != ErrNotICMPError {
+		t.Fatalf("non-initial fragment err = %v, want ErrNotICMPError", err)
+	}
+
+	// Helper to build an IPv4 ICMP packet with DF=1 and a given ICMP type.
+	buildICMP := func(s, d netip.Addr, icmpType uint8) ([]byte, PacketInfo) {
+		pkt := make([]byte, 20+8+64)
+		pkt[0] = 0x45
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+		binary.BigEndian.PutUint16(pkt[6:8], 0x4000) // DF
+		pkt[8] = 64
+		pkt[9] = ProtoICMP
+		s4 := s.As4()
+		d4 := d.As4()
+		copy(pkt[12:16], s4[:])
+		copy(pkt[16:20], d4[:])
+		binary.BigEndian.PutUint16(pkt[10:12], ComputeChecksum(pkt[:20]))
+		pkt[20] = icmpType
+		pkt[21] = 0
+		binary.BigEndian.PutUint16(pkt[22:24], ComputeChecksum(pkt[20:]))
+		info, err := Parse(pkt)
+		if err != nil {
+			t.Fatalf("Parse(icmp type %d): %v", icmpType, err)
+		}
+		return pkt, info
+	}
+
+	// 2. Non-echo ICMP types (e.g. Redirect type 5, Dest Unreachable type 3, Time Exceeded type 11) must be rejected.
+	for _, icmpType := range []uint8{3, 5, 11, 12, 13} {
+		p, info := buildICMP(src, dst, icmpType)
+		if _, err := SynthesizeICMPv4FragNeeded(nil, p, info, routerIP, ShapedVQUICBudget); err != ErrNotICMPError {
+			t.Fatalf("ICMP type %d err = %v, want ErrNotICMPError", icmpType, err)
+		}
+	}
+
+	// Echo Request (type 8) is still eligible for PMTUD Fragmentation Needed.
+	echoPkt, echoInfo := buildICMP(src, dst, 8)
+	if _, err := SynthesizeICMPv4FragNeeded(nil, echoPkt, echoInfo, routerIP, ShapedVQUICBudget); err != nil {
+		t.Fatalf("ICMP echo request should be eligible: %v", err)
+	}
+
+	// 3. Multicast and limited broadcast DstIP must be rejected.
+	for _, badDst := range []netip.Addr{
+		netip.MustParseAddr("224.0.0.1"),
+		netip.MustParseAddr("239.255.255.250"),
+		netip.MustParseAddr("255.255.255.255"),
+		netip.MustParseAddr("0.0.0.0"),
+	} {
+		p := buildIPv4TCPSYN(src, badDst, 12345, 443, 1212, true, false, bytes.Repeat([]byte{0x22}, 64))
+		info, err := Parse(p)
+		if err != nil {
+			t.Fatalf("Parse(badDst %v): %v", badDst, err)
+		}
+		if _, err := SynthesizeICMPv4FragNeeded(nil, p, info, routerIP, ShapedVQUICBudget); err != ErrNotICMPError {
+			t.Fatalf("dst %v err = %v, want ErrNotICMPError", badDst, err)
+		}
+	}
+}

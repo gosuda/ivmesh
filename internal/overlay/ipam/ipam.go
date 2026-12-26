@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+
+	"gosuda.org/ivmesh/internal/overlay/routing"
 )
 
 const (
@@ -419,10 +421,10 @@ func IsLegacyVPNInterface(name string) bool {
 func CheckRouteOverlaps(meshPrefixes []netip.Prefix, existing []RouteEntry, strictCoexistence bool) []OverlapConflict {
 	var conflicts []OverlapConflict
 	for _, mp := range meshPrefixes {
-		if !mp.IsValid() {
+		mp, ok := routing.NormalizePrefix(mp)
+		if !ok {
 			continue
 		}
-		mp = mp.Masked()
 		if strictCoexistence && mp.Addr().Is4() && mp.Overlaps(CGNATPrefix) {
 			conflicts = append(conflicts, OverlapConflict{
 				MeshPrefix: mp,
@@ -435,18 +437,20 @@ func CheckRouteOverlaps(meshPrefixes []netip.Prefix, existing []RouteEntry, stri
 			})
 		}
 		for _, ex := range existing {
-			if !ex.Prefix.IsValid() {
+			ep, ok := routing.NormalizePrefix(ex.Prefix)
+			if !ok {
 				continue
 			}
-			ep := ex.Prefix.Masked()
 			// Ignore default routes (0.0.0.0/0, ::/0) during subnet overlap checks.
 			if ep.Bits() == 0 {
 				continue
 			}
 			if mp.Overlaps(ep) {
+				exCopy := ex
+				exCopy.Prefix = ep
 				conflicts = append(conflicts, OverlapConflict{
 					MeshPrefix:     mp,
-					Existing:       ex,
+					Existing:       exCopy,
 					LegacyVPNMatch: IsLegacyVPNInterface(ex.Interface) || ex.Source == "tailscale" || ex.Source == "netbird",
 				})
 			}
@@ -493,12 +497,21 @@ func LocalInterfaceRoutes() ([]RouteEntry, error) {
 			if !ok {
 				continue
 			}
-			addr = addr.Unmap()
-			if addr.IsLinkLocalUnicast() || addr.IsLoopback() {
+			ones, totalBits := ipNet.Mask.Size()
+			if totalBits == 0 {
 				continue
 			}
-			ones, _ := ipNet.Mask.Size()
-			pfx := netip.PrefixFrom(addr, ones).Masked()
+			rawPfx := netip.PrefixFrom(addr, ones)
+			if addr.Is4In6() && totalBits == 32 {
+				rawPfx = netip.PrefixFrom(addr.Unmap(), ones)
+			}
+			pfx, ok := routing.NormalizePrefix(rawPfx)
+			if !ok {
+				continue
+			}
+			if pfx.Addr().IsLinkLocalUnicast() || pfx.Addr().IsLoopback() {
+				continue
+			}
 			src := "interface"
 			if IsLegacyVPNInterface(iface.Name) {
 				if strings.HasPrefix(strings.ToLower(iface.Name), "tailscale") {

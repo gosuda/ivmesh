@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"gosuda.org/ivmesh/internal/config"
 	"gosuda.org/ivmesh/internal/dataplane/acl"
@@ -160,7 +161,11 @@ func TestLevel2AdaptersAndBridgeEnforcement(t *testing.T) {
 	}
 
 	// Verify Linux paired stateful return rules.
-	nft := bridge.BuildLinuxBridgeNftables().Render()
+	nftPlan, err := bridge.BuildLinuxBridgeNftables()
+	if err != nil {
+		t.Fatalf("BuildLinuxBridgeNftables: %v", err)
+	}
+	nft := nftPlan.Render()
 	if !strings.Contains(nft, `iifname "tailscale0" ip saddr 100.100.10.0/24 oifname "ivm0" ip daddr 10.240.0.0/16 accept`) ||
 		!strings.Contains(nft, `iifname "ivm0" ip saddr 10.240.0.0/16 oifname "tailscale0" ip daddr 100.100.10.0/24 ct state established,related accept`) {
 		t.Fatalf("missing paired Linux bridge nftables rules:\n%s", nft)
@@ -259,7 +264,7 @@ func TestLevel3AuthenticatedProxyCarrierHTTPConnectAndSOCKS5(t *testing.T) {
 
 	carrier, err := NewProxyCarrier(ProxyCarrierConfig{
 		AuthToken:    "cat5-proxy-secret",
-		AllowedHosts: map[string]bool{"127.0.0.1": true},
+		AllowedHosts: map[string]bool{"93.184.216.34": true},
 		DialCarrier: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, network, backendLn.Addr().String())
@@ -277,21 +282,21 @@ func TestLevel3AuthenticatedProxyCarrierHTTPConnectAndSOCKS5(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial http proxy: %v", err)
 	}
-	_, _ = io.WriteString(conn, "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n")
+	_, _ = io.WriteString(conn, "CONNECT 93.184.216.34:443 HTTP/1.1\r\nHost: 93.184.216.34:443\r\n\r\n")
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	if err != nil || resp.StatusCode != http.StatusProxyAuthRequired {
 		t.Fatalf("expected 407 Proxy Auth Required, got resp=%v err=%v", resp, err)
 	}
 	_ = conn.Close()
 
-	// 2. Authenticated HTTP CONNECT tunnels traffic cleanly.
+	// 2. Authenticated HTTP CONNECT tunnels traffic.
 	conn2, err := net.Dial("tcp", strings.TrimPrefix(httpSrv.URL, "http://"))
 	if err != nil {
 		t.Fatalf("dial http proxy 2: %v", err)
 	}
 	defer conn2.Close()
 	auth := base64.StdEncoding.EncodeToString([]byte("user:cat5-proxy-secret"))
-	_, _ = io.WriteString(conn2, "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\nProxy-Authorization: Basic "+auth+"\r\n\r\n")
+	_, _ = io.WriteString(conn2, "CONNECT 93.184.216.34:443 HTTP/1.1\r\nHost: 93.184.216.34:443\r\nProxy-Authorization: Basic "+auth+"\r\n\r\n")
 	br2 := bufio.NewReader(conn2)
 	resp2, err := http.ReadResponse(br2, nil)
 	if err != nil || resp2.StatusCode != http.StatusOK {
@@ -303,7 +308,7 @@ func TestLevel3AuthenticatedProxyCarrierHTTPConnectAndSOCKS5(t *testing.T) {
 		t.Fatalf("HTTP CONNECT echo mismatch: %q err=%v", string(buf), err)
 	}
 
-	// 3. Authenticated SOCKS5 CONNECT tunnels traffic cleanly.
+	// 3. Authenticated SOCKS5 CONNECT tunnels traffic.
 	socksLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen socks5: %v", err)
@@ -331,8 +336,8 @@ func TestLevel3AuthenticatedProxyCarrierHTTPConnectAndSOCKS5(t *testing.T) {
 	if _, err := io.ReadFull(sc, authResp); err != nil || authResp[1] != 0x00 {
 		t.Fatalf("socks5 auth failed: %x err=%v", authResp, err)
 	}
-	// CONNECT 127.0.0.1:443
-	_, _ = sc.Write([]byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x01, 0xbb})
+	// CONNECT 93.184.216.34:443
+	_, _ = sc.Write([]byte{0x05, 0x01, 0x00, 0x01, 93, 184, 216, 34, 0x01, 0xbb})
 	rep := make([]byte, 10)
 	if _, err := io.ReadFull(sc, rep); err != nil || rep[1] != 0x00 {
 		t.Fatalf("socks5 connect failed: %x err=%v", rep, err)
@@ -342,4 +347,189 @@ func TestLevel3AuthenticatedProxyCarrierHTTPConnectAndSOCKS5(t *testing.T) {
 	if _, err := io.ReadFull(sc, sbuf); err != nil || string(sbuf) != "socks-ok" {
 		t.Fatalf("socks5 echo mismatch: %q err=%v", string(sbuf), err)
 	}
+}
+
+func TestInteropSecurityRegressions(t *testing.T) {
+	// 1. GatewayBridge.DialOutbound fails closed when Policy == nil and rejects EgressProtoICMP.
+	bridge, err := NewGatewayBridge(BridgeConfig{
+		ZoneName:         "zone:interop-ts",
+		LegacyInterface:  "tailscale0",
+		MeshInterface:    "ivm0",
+		InteropZoneCIDRs: []netip.Prefix{netip.MustParsePrefix("100.100.10.0/24")},
+		Policy:           nil,
+		DialLegacy: func(_ context.Context, _, _ string) (net.Conn, error) {
+			t.Fatal("DialLegacy must not be called when policy is nil or proto is ICMP")
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewGatewayBridge: %v", err)
+	}
+	if _, err := bridge.DialOutbound(context.Background(), acl.Principal{Tags: []string{"tag:ops"}}, routing.EgressProtoTCP, netip.MustParseAddrPort("100.100.10.20:443")); !errors.Is(err, ErrInteropDowngradeDenied) {
+		t.Fatalf("expected ErrInteropDowngradeDenied for nil policy, got %v", err)
+	}
+	if _, err := bridge.DialOutbound(context.Background(), acl.Principal{Tags: []string{"tag:ops"}}, routing.EgressProtoICMP, netip.MustParseAddrPort("100.100.10.20:0")); !errors.Is(err, ErrUnsupportedProtocol) {
+		t.Fatalf("expected ErrUnsupportedProtocol for ICMP, got %v", err)
+	}
+
+	// 2. ProxyCarrier requires non-empty AuthToken, fails closed when Policy & AllowedHosts are empty,
+	// and blocks DNS-rebinding SSRF via EgressFilter.
+	if _, err := NewProxyCarrier(ProxyCarrierConfig{
+		AuthToken: "",
+		DialCarrier: func(_ context.Context, _, _ string) (net.Conn, error) {
+			return nil, nil
+		},
+	}); err == nil {
+		t.Fatal("expected NewProxyCarrier to reject empty AuthToken")
+	}
+	closedProxy, err := NewProxyCarrier(ProxyCarrierConfig{
+		AuthToken: "secret",
+		DialCarrier: func(_ context.Context, _, _ string) (net.Conn, error) {
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewProxyCarrier: %v", err)
+	}
+	if err := closedProxy.AuthorizeTarget("93.184.216.34", 443); !errors.Is(err, ErrProxyACLDenied) {
+		t.Fatalf("expected fail-closed ErrProxyACLDenied when both Policy and AllowedHosts are empty, got %v", err)
+	}
+
+	// DNS rebinding SSRF test: allowlisted hostname resolves to cloud IMDS 169.254.169.254.
+	var dialed bool
+	rebindProxy, err := NewProxyCarrier(ProxyCarrierConfig{
+		AuthToken:    "secret",
+		AllowedHosts: map[string]bool{"rebind.example": true},
+		Resolver: func(_ context.Context, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+		},
+		DialCarrier: func(_ context.Context, _, _ string) (net.Conn, error) {
+			dialed = true
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewProxyCarrier rebind: %v", err)
+	}
+	httpSrv := httptest.NewServer(rebindProxy)
+	defer httpSrv.Close()
+	c, err := net.Dial("tcp", strings.TrimPrefix(httpSrv.URL, "http://"))
+	if err != nil {
+		t.Fatalf("dial rebind proxy: %v", err)
+	}
+	auth := base64.StdEncoding.EncodeToString([]byte("u:secret"))
+	_, _ = io.WriteString(c, "CONNECT rebind.example:443 HTTP/1.1\r\nHost: rebind.example:443\r\nProxy-Authorization: Basic "+auth+"\r\n\r\n")
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	_ = c.Close()
+	if err != nil || resp.StatusCode != http.StatusForbidden || dialed {
+		t.Fatalf("expected 403 and no dial for DNS-rebind SSRF, got resp=%v err=%v dialed=%v", resp, err, dialed)
+	}
+
+	// 3. MigrateTailscale / MigrateNetBird reject unterminated block comment, oversized input,
+	// unknown action, and preserve IPv6 literals.
+	if _, err := MigrateTailscale("ops", []byte(`{ /* unterminated comment`)); err == nil {
+		t.Fatal("expected error on unterminated block comment")
+	}
+	oversized := make([]byte, MaxMigrationInputBytes+1)
+	if _, err := MigrateTailscale("ops", oversized); err == nil {
+		t.Fatal("expected error on oversized input")
+	}
+	if _, err := MigrateTailscale("ops", []byte(`{"acls":[{"action":"bogus","src":["tag:a"],"dst":["tag:b:443"]}]}`)); err == nil {
+		t.Fatal("expected error on unknown tailscale action")
+	}
+	if _, err := MigrateNetBird("corp", []byte(`{"policies":[{"name":"p","enabled":true,"rules":[{"name":"r","action":"","protocol":"tcp","sources":["a"],"destinations":["b"]}]}]}`)); err == nil {
+		t.Fatal("expected error on empty netbird action")
+	}
+	tgt, port := splitTailscaleDstPort("fd00::1")
+	if tgt != "fd00::1" || port != "*" {
+		t.Fatalf("splitTailscaleDstPort(fd00::1) = (%q, %q), want (fd00::1, *)", tgt, port)
+	}
+	tgt, port = splitTailscaleDstPort("[fd00::1]:443")
+	if tgt != "fd00::1" || port != "443" {
+		t.Fatalf("splitTailscaleDstPort([fd00::1]:443) = (%q, %q), want (fd00::1, 443)", tgt, port)
+	}
+
+	// 4. NetBirdAdapter bounds oversized status output.
+	nb := &NetBirdAdapter{
+		RunFunc: func(_ context.Context) ([]byte, error) {
+			return make([]byte, maxAdapterStatusBytes+1), nil
+		},
+	}
+	if _, _, err := nb.DiscoverPeers(context.Background()); err == nil {
+		t.Fatal("expected error on oversized netbird status output")
+	}
+
+	// 5. ServeInboundForwarder enforces connection cap semaphore and idle deadlines.
+	pol, err := acl.Compile(acl.PolicySpec{
+		DefaultAction: acl.ActionDeny,
+		Rules: []acl.RuleSpec{{
+			ID:                    "allow-loopback-test",
+			Src:                   []string{"zone:interop-ts"},
+			Dst:                   []string{"tag:api"},
+			Proto:                 "tcp",
+			Ports:                 []string{"8080"},
+			Action:                acl.ActionAllow,
+			AllowInteropDowngrade: true,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("compile inbound policy: %v", err)
+	}
+	held := make(chan struct{})
+	inBridge, err := NewGatewayBridge(BridgeConfig{
+		ZoneName:         "zone:interop-ts",
+		LegacyInterface:  "tailscale0",
+		MeshInterface:    "ivm0",
+		InteropZoneCIDRs: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
+		Policy:           pol,
+		MaxInboundConns:  1,
+		DialTimeout:      200 * time.Millisecond,
+		IdleTimeout:      150 * time.Millisecond,
+		DialMesh: func(_ context.Context, _ netip.Addr, _ netip.AddrPort) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			go func() {
+				<-held
+				_ = c2.Close()
+			}()
+			return c1, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewGatewayBridge inbound: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen inbound: %v", err)
+	}
+	fctx, fcancel := context.WithCancel(context.Background())
+	defer fcancel()
+	go func() {
+		_ = inBridge.ServeInboundForwarder(fctx, ln, acl.Principal{Tags: []string{"tag:api"}}, netip.MustParseAddrPort("10.240.0.5:8080"))
+	}()
+
+	c1, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial first inbound conn: %v", err)
+	}
+	defer c1.Close()
+	// Give server a moment to occupy the single semaphore slot.
+	time.Sleep(25 * time.Millisecond)
+
+	c2, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial second inbound conn: %v", err)
+	}
+	defer c2.Close()
+	_ = c2.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	one := make([]byte, 1)
+	if _, err := c2.Read(one); err == nil {
+		t.Fatal("expected second connection over MaxInboundConns=1 to be closed")
+	}
+
+	// First idle connection should close after IdleTimeout without closing held manually.
+	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c1.Read(one); err == nil {
+		t.Fatal("expected idle connection to be closed by IdleTimeout")
+	}
+	close(held)
 }

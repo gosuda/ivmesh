@@ -16,6 +16,14 @@ import (
 	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
 )
 
+const (
+	defaultMaxReadBytes  = 1 << 20 // 1 MiB ConnectRPC message limit
+	defaultReadHeaderTTL = 5 * time.Second
+	defaultReadTTL       = 15 * time.Second
+	defaultWriteTTL      = 30 * time.Second
+	defaultIdleTTL       = 60 * time.Second
+)
+
 // Role defines the LocalAPI RBAC level granted to a caller.
 type Role uint8
 
@@ -43,6 +51,11 @@ func PeerCredFromContext(ctx context.Context) (PeerCred, bool) {
 	return c, ok
 }
 
+// WithPeerCred returns a derived context carrying cred.
+func WithPeerCred(ctx context.Context, cred PeerCred) context.Context {
+	return context.WithValue(ctx, peerCredCtxKey{}, cred)
+}
+
 // MeshScope defines per-mesh UID/GID/token access control rules.
 type MeshScope struct {
 	AllowedUIDs   map[uint32]bool
@@ -65,6 +78,9 @@ type AuthPolicy struct {
 
 // Authorize checks whether cred has the required RBAC role and optional per-mesh scope.
 func (p *AuthPolicy) Authorize(cred PeerCred, required Role, mesh string) error {
+	if p == nil {
+		return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("localapi: auth policy not configured"))
+	}
 	role := p.resolveRole(cred)
 	if role < required {
 		return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("localapi: insufficient RBAC role"))
@@ -80,7 +96,7 @@ func (p *AuthPolicy) Authorize(cred PeerCred, required Role, mesh string) error 
 
 func (p *AuthPolicy) resolveRole(cred PeerCred) Role {
 	if p == nil {
-		return RoleAdmin
+		return RoleNone
 	}
 	// Root (UID 0) or daemon's own UID (when AllowSameUID is true) holds Admin role.
 	if cred.HasOSCred {
@@ -103,12 +119,12 @@ func (p *AuthPolicy) resolveRole(cred PeerCred) Role {
 	return RoleNone
 }
 
-func (p *AuthPolicy) matchesMeshScope(cred PeerCred, scope MeshScope, role Role) bool {
+func (p *AuthPolicy) matchesMeshScope(cred PeerCred, scope MeshScope, _ Role) bool {
 	if cred.HasOSCred && cred.UID == 0 {
 		return true
 	}
 	if len(scope.AllowedUIDs) == 0 && len(scope.AllowedGIDs) == 0 && len(scope.AllowedTokens) == 0 {
-		return role >= RoleReadOnly
+		return false
 	}
 	if cred.HasOSCred {
 		if scope.AllowedUIDs[cred.UID] || scope.AllowedGIDs[cred.GID] {
@@ -145,6 +161,12 @@ type Service interface {
 	PairConfirm(ctx context.Context, req *v1alpha1.PairConfirmRequest) (*v1alpha1.PairConfirmResponse, error)
 }
 
+// PairSessionMeshResolver optionally resolves the mesh owning a pending pair
+// session so LocalAPI can enforce per-mesh authorization before PairConfirm runs.
+type PairSessionMeshResolver interface {
+	ResolvePairSessionMesh(sessionID string) (string, bool)
+}
+
 // Server serves the ConnectRPC LocalAPI over a local IPC listener with OS peer credentials,
 // RBAC, and per-mesh scoping.
 type Server struct {
@@ -162,13 +184,15 @@ func NewServer(svc Service, auth *AuthPolicy) *Server {
 func (s *Server) Handler() http.Handler {
 	opts := []connect.HandlerOption{
 		connect.WithCodec(v1alpha1.VTProtoCodec{}),
+		connect.WithReadMaxBytes(defaultMaxReadBytes),
 	}
 	mux := http.NewServeMux()
 
 	mux.Handle(v1alpha1.ProcedureLocalAPIStatus, connect.NewUnaryHandler(
 		v1alpha1.ProcedureLocalAPIStatus,
 		func(ctx context.Context, req *connect.Request[v1alpha1.StatusRequest]) (*connect.Response[v1alpha1.StatusResponse], error) {
-			if err := s.authorize(ctx, req.Header(), RoleReadOnly, req.Msg.GetMesh()); err != nil {
+			ctx, err := s.authorize(ctx, req.Header(), RoleReadOnly, req.Msg.GetMesh())
+			if err != nil {
 				return nil, err
 			}
 			resp, err := s.svc.Status(ctx, req.Msg)
@@ -183,7 +207,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle(v1alpha1.ProcedureLocalAPIUp, connect.NewUnaryHandler(
 		v1alpha1.ProcedureLocalAPIUp,
 		func(ctx context.Context, req *connect.Request[v1alpha1.UpRequest]) (*connect.Response[v1alpha1.UpResponse], error) {
-			if err := s.authorize(ctx, req.Header(), RoleAdmin, req.Msg.GetMesh()); err != nil {
+			ctx, err := s.authorize(ctx, req.Header(), RoleAdmin, req.Msg.GetMesh())
+			if err != nil {
 				return nil, err
 			}
 			resp, err := s.svc.Up(ctx, req.Msg)
@@ -198,7 +223,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle(v1alpha1.ProcedureLocalAPIDown, connect.NewUnaryHandler(
 		v1alpha1.ProcedureLocalAPIDown,
 		func(ctx context.Context, req *connect.Request[v1alpha1.DownRequest]) (*connect.Response[v1alpha1.DownResponse], error) {
-			if err := s.authorize(ctx, req.Header(), RoleAdmin, req.Msg.GetMesh()); err != nil {
+			ctx, err := s.authorize(ctx, req.Header(), RoleAdmin, req.Msg.GetMesh())
+			if err != nil {
 				return nil, err
 			}
 			resp, err := s.svc.Down(ctx, req.Msg)
@@ -213,7 +239,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle(v1alpha1.ProcedureLocalAPIPing, connect.NewUnaryHandler(
 		v1alpha1.ProcedureLocalAPIPing,
 		func(ctx context.Context, req *connect.Request[v1alpha1.PingRequest]) (*connect.Response[v1alpha1.PingResponse], error) {
-			if err := s.authorize(ctx, req.Header(), RoleReadOnly, req.Msg.GetMesh()); err != nil {
+			ctx, err := s.authorize(ctx, req.Header(), RoleReadOnly, req.Msg.GetMesh())
+			if err != nil {
 				return nil, err
 			}
 			resp, err := s.svc.Ping(ctx, req.Msg)
@@ -228,7 +255,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle(v1alpha1.ProcedureLocalAPINetcheck, connect.NewUnaryHandler(
 		v1alpha1.ProcedureLocalAPINetcheck,
 		func(ctx context.Context, req *connect.Request[v1alpha1.NetcheckRequest]) (*connect.Response[v1alpha1.NetcheckResponse], error) {
-			if err := s.authorize(ctx, req.Header(), RoleReadOnly, req.Msg.GetMesh()); err != nil {
+			ctx, err := s.authorize(ctx, req.Header(), RoleReadOnly, req.Msg.GetMesh())
+			if err != nil {
 				return nil, err
 			}
 			resp, err := s.svc.Netcheck(ctx, req.Msg)
@@ -243,7 +271,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle(v1alpha1.ProcedureLocalAPIPair, connect.NewUnaryHandler(
 		v1alpha1.ProcedureLocalAPIPair,
 		func(ctx context.Context, req *connect.Request[v1alpha1.PairRequest]) (*connect.Response[v1alpha1.PairResponse], error) {
-			if err := s.authorize(ctx, req.Header(), RoleAdmin, req.Msg.GetMesh()); err != nil {
+			ctx, err := s.authorize(ctx, req.Header(), RoleAdmin, req.Msg.GetMesh())
+			if err != nil {
 				return nil, err
 			}
 			resp, err := s.svc.Pair(ctx, req.Msg)
@@ -258,7 +287,14 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle(v1alpha1.ProcedureLocalAPIPairConfirm, connect.NewUnaryHandler(
 		v1alpha1.ProcedureLocalAPIPairConfirm,
 		func(ctx context.Context, req *connect.Request[v1alpha1.PairConfirmRequest]) (*connect.Response[v1alpha1.PairConfirmResponse], error) {
-			if err := s.authorize(ctx, req.Header(), RoleAdmin, ""); err != nil {
+			targetMesh := ""
+			if resolver, ok := s.svc.(PairSessionMeshResolver); ok {
+				if mesh, found := resolver.ResolvePairSessionMesh(req.Msg.GetPairSessionId()); found {
+					targetMesh = mesh
+				}
+			}
+			ctx, err := s.authorize(ctx, req.Header(), RoleAdmin, targetMesh)
+			if err != nil {
 				return nil, err
 			}
 			resp, err := s.svc.PairConfirm(ctx, req.Msg)
@@ -278,17 +314,20 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) NewHTTPServer() *http.Server {
 	return &http.Server{
 		Handler:           s.Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
+		ReadHeaderTimeout: defaultReadHeaderTTL,
+		ReadTimeout:       defaultReadTTL,
+		WriteTimeout:      defaultWriteTTL,
+		IdleTimeout:       defaultIdleTTL,
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			if cred, ok := extractPeerCred(c); ok {
-				return context.WithValue(ctx, peerCredCtxKey{}, cred)
+				return WithPeerCred(ctx, cred)
 			}
 			return ctx
 		},
 	}
 }
 
-func (s *Server) authorize(ctx context.Context, hdr http.Header, required Role, mesh string) error {
+func (s *Server) authorize(ctx context.Context, hdr http.Header, required Role, mesh string) (context.Context, error) {
 	s.mu.RLock()
 	policy := s.auth
 	s.mu.RUnlock()
@@ -297,7 +336,10 @@ func (s *Server) authorize(ctx context.Context, hdr http.Header, required Role, 
 	if authHdr := strings.TrimSpace(hdr.Get("Authorization")); strings.HasPrefix(authHdr, "Bearer ") {
 		cred.Token = strings.TrimPrefix(authHdr, "Bearer ")
 	}
-	return policy.Authorize(cred, required, mesh)
+	if err := policy.Authorize(cred, required, mesh); err != nil {
+		return ctx, err
+	}
+	return WithPeerCred(ctx, cred), nil
 }
 
 // Client calls ivmeshd LocalAPI over Unix domain socket or Windows Named Pipe via ConnectRPC.

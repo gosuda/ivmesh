@@ -97,3 +97,75 @@ func TestNoopSink(t *testing.T) {
 		t.Fatalf("NoopSink.Close: %v", err)
 	}
 }
+
+func TestAsyncSinkTracksSQLiteAndJSONLWriteErrors(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "err.sqlite")
+	jsonlPath := filepath.Join(dir, "fallback.jsonl")
+
+	var cbCount int
+	sink, err := OpenAsyncSink(Config{
+		SQLitePath: dbPath,
+		JSONLPath:  jsonlPath,
+		QueueSize:  32,
+		OnWriteError: func(err error) {
+			if err != nil {
+				cbCount++
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenAsyncSink: %v", err)
+	}
+
+	// Break SQLite writes by dropping tables while sink is running.
+	if _, err := sink.db.Exec(`DROP TABLE control_audit_events; DROP TABLE interop_flow_telemetry;`); err != nil {
+		t.Fatalf("drop tables: %v", err)
+	}
+
+	sink.EnqueueEvent(Event{GroupID: "g1", VsrOp: 1, Action: "enroll", MeshID: "m1"})
+	sink.EnqueueTelemetry(TelemetryRow{NodeID: "n1", CollectorSeq: 1, Decision: "allow"})
+	if err := sink.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if sink.WriteErrors() < 2 {
+		t.Fatalf("expected >= 2 SQLite write errors recorded, got %d", sink.WriteErrors())
+	}
+	if cbCount < 2 {
+		t.Fatalf("expected OnWriteError called >= 2 times, got %d", cbCount)
+	}
+	// JSONL fallback must still contain both records despite SQLite failure.
+	data, err := os.ReadFile(jsonlPath)
+	if err != nil {
+		t.Fatalf("read fallback jsonl: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 fallback JSONL lines, got %d (%q)", len(lines), string(data))
+	}
+
+	// Verify JSONL write/flush errors are tracked instead of silently dropped.
+	var jsonlErrs int
+	jsonlOnlyPath := filepath.Join(dir, "closed.jsonl")
+	jsink, err := OpenAsyncSink(Config{
+		JSONLPath: jsonlOnlyPath,
+		QueueSize: 16,
+		OnWriteError: func(err error) {
+			if err != nil {
+				jsonlErrs++
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenAsyncSink jsonl: %v", err)
+	}
+	jsink.jsonlMu.Lock()
+	_ = jsink.jsonlFile.Close()
+	jsink.jsonlMu.Unlock()
+
+	jsink.EnqueueEvent(Event{GroupID: "g1", VsrOp: 9, Action: "revoke", MeshID: "m1"})
+	_ = jsink.Close()
+	if jsink.WriteErrors() == 0 || jsonlErrs == 0 {
+		t.Fatalf("expected JSONL flush/write error to be recorded, writeErrors=%d cb=%d", jsink.WriteErrors(), jsonlErrs)
+	}
+}

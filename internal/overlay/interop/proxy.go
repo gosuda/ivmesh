@@ -18,6 +18,7 @@ import (
 
 	"gosuda.org/ivmesh/internal/dataplane/acl"
 	"gosuda.org/ivmesh/internal/dataplane/l3"
+	"gosuda.org/ivmesh/internal/overlay/routing"
 )
 
 var (
@@ -30,42 +31,80 @@ var (
 // (SOCKS5 + HTTP CONNECT) used to tunnel blocked Tailscale DERP TCP relays or
 // self-hosted Headscale/NetBird HTTPS control servers over an ivmesh IVNP Veil channel.
 type ProxyCarrierConfig struct {
-	// AuthToken requires Proxy-Authorization Basic/Bearer (HTTP CONNECT) or username/password (SOCKS5)
-	// when non-empty. Must be set for loopback TCP listeners to block browser SSRF pivots.
+	// AuthToken requires Proxy-Authorization Basic/Bearer (HTTP CONNECT) or username/password (SOCKS5).
+	// Must be non-empty; empty tokens fail closed to prevent browser SSRF pivots.
 	AuthToken string
 	// Principal is the local ivmesh source principal checked against Policy.
 	Principal acl.Principal
-	// Policy enforces MeshPolicy ACLs on proxied destinations (optional when nil).
+	// Policy enforces MeshPolicy ACLs on proxied destinations.
 	Policy *acl.CompiledPolicy
 	// AllowedHosts optionally restricts CONNECT/SOCKS5 targets to explicit host/IP allowlists.
 	AllowedHosts map[string]bool
+	// EgressFilter validates resolved target IPs right before dialing to prevent DNS-rebinding SSRF.
+	// Defaults to an ExitNode-mode EgressFilter when nil.
+	EgressFilter *routing.EgressFilter
+	// Resolver resolves hostnames prior to EgressFilter validation (defaults to net.DefaultResolver).
+	Resolver func(ctx context.Context, host string) ([]netip.Addr, error)
 	// DialCarrier dials the remote TCP/HTTPS destination through the ivmesh IVNP Veil channel.
 	DialCarrier func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // ProxyCarrier serves authenticated HTTP CONNECT and SOCKS5 TCP tunneling over ivmesh.
 type ProxyCarrier struct {
-	cfg ProxyCarrierConfig
+	cfg          ProxyCarrierConfig
+	egressFilter *routing.EgressFilter
+	resolver     func(ctx context.Context, host string) ([]netip.Addr, error)
 }
 
 // NewProxyCarrier constructs a Level 3 authenticated ProxyCarrier.
 func NewProxyCarrier(cfg ProxyCarrierConfig) (*ProxyCarrier, error) {
+	if strings.TrimSpace(cfg.AuthToken) == "" {
+		return nil, fmt.Errorf("interop/proxy: non-empty AuthToken is required")
+	}
 	if cfg.DialCarrier == nil {
 		return nil, fmt.Errorf("interop/proxy: DialCarrier is required")
 	}
-	return &ProxyCarrier{cfg: cfg}, nil
+	ef := cfg.EgressFilter
+	if ef == nil {
+		hostIPs, _ := routing.CollectHostLocalIPs()
+		ef = routing.NewEgressFilter(routing.EgressFilterConfig{
+			Mode:         routing.EgressModeExitNode,
+			HostLocalIPs: hostIPs,
+		})
+	}
+	res := cfg.Resolver
+	if res == nil {
+		res = func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		}
+	}
+	return &ProxyCarrier{
+		cfg:          cfg,
+		egressFilter: ef,
+		resolver:     res,
+	}, nil
 }
 
 // AuthorizeTarget checks AllowedHosts and MeshPolicy ACLs before opening a carrier tunnel.
+// It fails closed when neither Policy nor AllowedHosts is configured.
 func (p *ProxyCarrier) AuthorizeTarget(host string, port uint16) error {
 	cleanHost := strings.ToLower(strings.TrimSpace(host))
+	if cleanHost == "" || port == 0 {
+		return fmt.Errorf("%w: invalid target host or port", ErrProxyACLDenied)
+	}
+	if p.cfg.Policy == nil && len(p.cfg.AllowedHosts) == 0 {
+		return fmt.Errorf("%w: no proxy ACL policy or host allowlist configured", ErrProxyACLDenied)
+	}
 	if len(p.cfg.AllowedHosts) > 0 && !p.cfg.AllowedHosts[cleanHost] {
 		return fmt.Errorf("%w: host %q not in allowlist", ErrProxyACLDenied, cleanHost)
 	}
 	if p.cfg.Policy != nil {
 		var dst acl.Principal
 		if ip, err := netip.ParseAddr(cleanHost); err == nil {
-			dst.IP = ip.Unmap()
+			if ip.Zone() != "" {
+				return fmt.Errorf("%w: zoned IP %q disallowed", ErrProxyACLDenied, cleanHost)
+			}
+			dst.IP = ip.WithZone("").Unmap()
 		} else {
 			dst.NodeID = cleanHost
 		}
@@ -75,6 +114,36 @@ func (p *ProxyCarrier) AuthorizeTarget(host string, port uint16) error {
 		}
 	}
 	return nil
+}
+
+// resolveAndFilterTarget resolves host (if not an IP literal) and validates every
+// resolved IP against EgressFilter right before dialing, returning the validated
+// IP:port literal to eliminate DNS-rebinding TOCTOU windows.
+func (p *ProxyCarrier) resolveAndFilterTarget(ctx context.Context, host string, port uint16) (string, error) {
+	cleanHost := strings.ToLower(strings.TrimSpace(host))
+	if ip, err := netip.ParseAddr(cleanHost); err == nil {
+		if err := p.egressFilter.Check(routing.EgressProtoTCP, ip); err != nil {
+			return "", fmt.Errorf("%w: %w", ErrProxyACLDenied, err)
+		}
+		return netip.AddrPortFrom(ip.WithZone("").Unmap(), port).String(), nil
+	}
+
+	resolveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	addrs, err := p.resolver(resolveCtx, cleanHost)
+	if err != nil || len(addrs) == 0 {
+		return "", fmt.Errorf("%w: resolve %q failed", ErrProxyACLDenied, cleanHost)
+	}
+	var selected netip.Addr
+	for _, ip := range addrs {
+		if err := p.egressFilter.Check(routing.EgressProtoTCP, ip); err != nil {
+			return "", fmt.Errorf("%w: resolved IP for %q blocked: %w", ErrProxyACLDenied, cleanHost, err)
+		}
+		if !selected.IsValid() {
+			selected = ip.WithZone("").Unmap()
+		}
+	}
+	return netip.AddrPortFrom(selected, port).String(), nil
 }
 
 // ServeHTTPConnect serves authenticated HTTP CONNECT requests over an http.Handler.
@@ -102,8 +171,13 @@ func (p *ProxyCarrier) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
+	dialAddr, err := p.resolveAndFilterTarget(r.Context(), host, uint16(portNum))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
 
-	upstream, err := p.cfg.DialCarrier(r.Context(), "tcp", net.JoinHostPort(host, portStr))
+	upstream, err := p.cfg.DialCarrier(r.Context(), "tcp", dialAddr)
 	if err != nil {
 		http.Error(w, "carrier dial failed", http.StatusBadGateway)
 		return
@@ -128,8 +202,8 @@ func (p *ProxyCarrier) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *ProxyCarrier) checkHTTPProxyAuth(hdr string) bool {
-	if p.cfg.AuthToken == "" {
-		return true
+	if strings.TrimSpace(p.cfg.AuthToken) == "" {
+		return false
 	}
 	hdr = strings.TrimSpace(hdr)
 	if strings.HasPrefix(hdr, "Bearer ") {
@@ -183,11 +257,11 @@ func (p *ProxyCarrier) handleSOCKS5Conn(ctx context.Context, conn net.Conn) {
 		return
 	}
 
-	requireAuth := p.cfg.AuthToken != ""
-	wantMethod := byte(0x00)
-	if requireAuth {
-		wantMethod = 0x02 // RFC 1929 username/password
+	if strings.TrimSpace(p.cfg.AuthToken) == "" {
+		_, _ = conn.Write([]byte{0x05, 0xff})
+		return
 	}
+	const wantMethod = byte(0x02) // RFC 1929 username/password (fail closed; no 0x00 no-auth)
 	supported := false
 	for _, m := range methods {
 		if m == wantMethod {
@@ -203,8 +277,8 @@ func (p *ProxyCarrier) handleSOCKS5Conn(ctx context.Context, conn net.Conn) {
 		return
 	}
 
-	// 2. Optional RFC 1929 username/password authentication.
-	if requireAuth {
+	// 2. Mandatory RFC 1929 username/password authentication.
+	{
 		ver, err := br.ReadByte()
 		if err != nil || ver != 0x01 {
 			return
@@ -284,8 +358,13 @@ func (p *ProxyCarrier) handleSOCKS5Conn(ctx context.Context, conn net.Conn) {
 		_, _ = conn.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0}) // connection not allowed by ruleset
 		return
 	}
+	dialAddr, err := p.resolveAndFilterTarget(ctx, host, port)
+	if err != nil {
+		_, _ = conn.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0}) // connection not allowed by ruleset
+		return
+	}
 
-	upstream, err := p.cfg.DialCarrier(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+	upstream, err := p.cfg.DialCarrier(ctx, "tcp", dialAddr)
 	if err != nil {
 		_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return

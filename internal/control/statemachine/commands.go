@@ -2,6 +2,7 @@ package statemachine
 
 import (
 	"bytes"
+	"container/heap"
 	"encoding/binary"
 	"sort"
 
@@ -35,17 +36,20 @@ func (sm *StateMachine) commitBatchLocked(input replication.CommitInput, reply [
 		backupNextSlot = sm.nextMeshSlot
 	}
 
-	// Opportunistic bounded TTL eviction inside OpControlBatch as well as OperationPulse.
-	sm.runEvictionsLocked(input.Op, input.Timestamp, MaxEvictionsPerTick)
-
-	// Capture starting MeshRevision per mesh AFTER evictions so MeshRevision
-	// increments exactly once per mutating batch per mesh (gap-free MeshDelta chain).
+	// Capture starting MeshRevision per mesh before evictions and commands so every
+	// mutation in this batch uses one consistent batchRev = prevRev + 1 per mesh.
 	startRevs := make(map[uint32]uint64, len(sm.meshes))
 	for slot := range sm.meshes {
 		if m := sm.getMeshMetaLocked(slot); m != nil {
 			startRevs[slot] = m.MeshRevision
 		}
 	}
+	sm.activeBatchStartRevs = startRevs
+	defer func() { sm.activeBatchStartRevs = nil }()
+
+	// Opportunistic bounded TTL eviction inside OpControlBatch as well as OperationPulse.
+	// Delta publication is staged until commit succeeds so atomic rollback never leaks deltas.
+	evictionEvents := sm.runEvictionsLocked(input.Op, input.Timestamp, MaxEvictionsPerTick)
 
 	results := make([]*v1alpha1.ControlCommandResult, len(batch.Commands))
 	dirtyBuckets := make(map[uint32]map[ShardKey]*BucketSnapshot)
@@ -53,7 +57,15 @@ func (sm *StateMachine) commitBatchLocked(input replication.CommitInput, reply [
 	meshEvents := make(map[uint32][]DeltaEvent)
 	touchedBuckets := make(map[ShardKey]struct{})
 	meshMutated := make(map[uint32]bool)
+	var stagedAudit []audit.Event
 	var batchFailed bool
+
+	for slot, evs := range evictionEvents {
+		if len(evs) > 0 {
+			meshMutated[slot] = true
+			meshEvents[slot] = append(meshEvents[slot], evs...)
+		}
+	}
 
 	for idx, cmd := range batch.Commands {
 		if cmd == nil {
@@ -96,8 +108,8 @@ func (sm *StateMachine) commitBatchLocked(input replication.CommitInput, reply [
 					sm.storeIdempotencyLocked(slot, input.Op, cmd.ClientRequestId, int64(input.Timestamp)+IdempotencyTTLNs, raw)
 				}
 			}
-			// Emit non-blocking audit event.
-			sm.auditSink.EnqueueEvent(audit.Event{
+			// Stage non-blocking audit event so rolled-back atomic batches do not emit phantom events.
+			stagedAudit = append(stagedAudit, audit.Event{
 				GroupID:       sm.groupID,
 				VsrOp:         uint64(input.Op),
 				SubCmdIndex:   uint32(idx),
@@ -110,13 +122,19 @@ func (sm *StateMachine) commitBatchLocked(input replication.CommitInput, reply [
 	}
 
 	if batch.Atomic && batchFailed {
-		// Roll back authoritative CoW state completely.
+		// Roll back authoritative CoW state completely while preserving live
+		// DeltaChain pointers for surviving meshes so SyncStream subscribers
+		// never block on orphaned channels.
 		sm.shards = backupShards
 		sm.deletedShards = backupDeleted
 		sm.formatVersion = backupFormat
 		sm.nextMeshSlot = backupNextSlot
-		sm.rebuildSecondaryIndexesLocked()
+		sm.rebuildSecondaryIndexesLocked(true)
 	} else {
+		for _, ev := range stagedAudit {
+			sm.auditSink.EnqueueEvent(ev)
+		}
+
 		// Proactive splits (up to 2 per Commit) on touched buckets exceeding 75% HardSplitBytes.
 		sm.runProactiveSplitsLocked(input.Op, touchedBuckets)
 
@@ -138,12 +156,7 @@ func (sm *StateMachine) commitBatchLocked(input replication.CommitInput, reply [
 			if existed && mMeta.MeshRevision == prevRev && len(meshEvents[slot]) == 0 {
 				continue
 			}
-			mMeta = sm.mutableMeshMetaLocked(slot, input.Op)
-			if existed {
-				mMeta.MeshRevision = prevRev + 1
-			} else if mMeta.MeshRevision != 1 {
-				mMeta.MeshRevision = 1
-			}
+			sm.nextBatchRevisionLocked(slot, input.Op)
 			sm.publishMeshUpdateLocked(slot, uint64(input.Op), meshEvents[slot], dirtyBuckets[slot], deletedBuckets[slot])
 		}
 	}
@@ -228,7 +241,7 @@ func (sm *StateMachine) applyCommandLocked(
 	case *v1alpha1.ControlCommand_ApproveNode:
 		return sm.applyApproveNodeLocked(op, cmd.MeshId, body.ApproveNode)
 	case *v1alpha1.ControlCommand_UpdateEndpoints:
-		return sm.applyUpdateEndpointsLocked(op, cmd.MeshId, body.UpdateEndpoints)
+		return sm.applyUpdateEndpointsLocked(op, tsNano, cmd.MeshId, body.UpdateEndpoints)
 	case *v1alpha1.ControlCommand_UpdateRoutes:
 		return sm.applyUpdateRoutesLocked(op, cmd.MeshId, body.UpdateRoutes)
 	case *v1alpha1.ControlCommand_UpdatePolicy:
@@ -372,8 +385,38 @@ func (sm *StateMachine) syncDomainTableLocked(meta *v1alpha1.MeshMetaAndPolicySh
 	})
 }
 
-func (sm *StateMachine) bumpMeshRevisionLocked(slot uint32, op protocol.Op) uint64 {
+// peekBatchRevisionLocked returns the MeshRevision that mutations in the
+// current batch will assign to mesh slot without mutating state yet.
+func (sm *StateMachine) peekBatchRevisionLocked(slot uint32) uint64 {
+	if sm.activeBatchStartRevs != nil {
+		if prevRev, existed := sm.activeBatchStartRevs[slot]; existed {
+			return prevRev + 1
+		}
+		if m := sm.getMeshMetaLocked(slot); m != nil && m.MeshRevision > 0 {
+			return m.MeshRevision
+		}
+		return 1
+	}
+	if m := sm.getMeshMetaLocked(slot); m != nil {
+		return m.MeshRevision + 1
+	}
+	return 1
+}
+
+// nextBatchRevisionLocked assigns a single consistent MeshRevision per batch per mesh.
+func (sm *StateMachine) nextBatchRevisionLocked(slot uint32, op protocol.Op) uint64 {
 	m := sm.mutableMeshMetaLocked(slot, op)
+	if sm.activeBatchStartRevs != nil {
+		if prevRev, existed := sm.activeBatchStartRevs[slot]; existed {
+			target := prevRev + 1
+			m.MeshRevision = target
+			return target
+		}
+		if m.MeshRevision == 0 {
+			m.MeshRevision = 1
+		}
+		return m.MeshRevision
+	}
 	m.MeshRevision++
 	return m.MeshRevision
 }
@@ -477,10 +520,10 @@ func (sm *StateMachine) applyUpdateTrustBundleLocked(
 	}
 	meta := sm.mutableMeshMetaLocked(slot, op)
 	meta.TrustBundle = cmd.TrustBundle.CloneVT()
-	meta.MeshRevision++
+	rev := sm.nextBatchRevisionLocked(slot, op)
 	return &v1alpha1.ControlCommandResult{
 		Status:       v1alpha1.CommandStatus_COMMAND_STATUS_OK,
-		MeshRevision: meta.MeshRevision,
+		MeshRevision: rev,
 	}, slot, []DeltaEvent{{Kind: DeltaMeshUpdated}}, nil
 }
 
@@ -499,12 +542,16 @@ func (sm *StateMachine) applyEnrollNodeLocked(
 	}
 	rt := sm.ensureMeshRuntimeLocked(slot, meshID)
 	meta := sm.getMeshMetaLocked(slot)
+	if meta == nil {
+		return errResult(v1alpha1.CommandStatus_COMMAND_STATUS_NOT_FOUND, "mesh not found"), 0, nil, nil
+	}
 
-	// Inline Pre-Auth key validation and expiry check.
+	// Validate Pre-Auth key without mutating pak.Used until enrollment succeeds.
 	tags := canonicalizeStrings(cmd.RequestedTags)
 	ephemeral := cmd.Ephemeral
+	var consumedPAK *v1alpha1.PreAuthKeyRecord
 	if len(cmd.PreAuthKeyHash) > 0 {
-		pak, pakKey, found := sm.findPreAuthKeyLocked(slot, cmd.PreAuthKeyHash)
+		pak, _, found := sm.findPreAuthKeyLocked(slot, cmd.PreAuthKeyHash)
 		if !found {
 			return errResult(v1alpha1.CommandStatus_COMMAND_STATUS_UNAUTHORIZED, "unknown pre-auth key"), 0, nil, nil
 		}
@@ -519,9 +566,14 @@ func (sm *StateMachine) applyEnrollNodeLocked(
 		}
 		ephemeral = ephemeral || pak.Ephemeral
 		if !pak.Reusable {
-			pak.Used = true
-			sm.upsertPreAuthKeyLocked(slot, op, pak)
-			_ = pakKey
+			consumedPAK = pak
+		}
+	}
+
+	// Verify optional InitialEndpoints self-signature before mutating state.
+	if cmd.InitialEndpoints != nil {
+		if st, msg := verifySignedNodeEndpoints(meshID, cmd.NodeId, cmd.IdentitySignSuiteId, cmd.IdentityPubKey, cmd.InitialEndpoints, tsNano, nil); st != v1alpha1.CommandStatus_COMMAND_STATUS_OK {
+			return errResult(st, msg), 0, nil, nil
 		}
 	}
 
@@ -532,21 +584,37 @@ func (sm *StateMachine) applyEnrollNodeLocked(
 		return errResult(v1alpha1.CommandStatus_COMMAND_STATUS_ALREADY_EXISTS, "node already enrolled"), 0, nil, nil
 	}
 
-	// Deterministic IPAM allocation.
-	mMeta := sm.mutableMeshMetaLocked(slot, op)
+	// Deterministic IPAM allocation with modular wraparound over usable IPv4 range
+	// so freed IPs from revoked/expired nodes are reused.
 	var assignedV4, assignedV6 string
-	if v4Prefix, hasV4 := parseMeshIPv4Prefix(mMeta.Profile); hasV4 {
+	nextV4Cursor := meta.NextIpv4Cursor
+	nextV6Offset := meta.NextIpv6HostOffset
+	if v4Prefix, hasV4 := parseMeshIPv4Prefix(meta.Profile); hasV4 {
+		minHost, usable, ok := ipv4UsableRange(v4Prefix)
+		if !ok || usable == 0 {
+			return errResult(v1alpha1.CommandStatus_COMMAND_STATUS_IPAM_EXHAUSTED, "IPv4 space exhausted"), 0, nil, nil
+		}
+		maxTries := usable
+		if maxTries > 65536 {
+			maxTries = 65536
+		}
+		cursor := nextV4Cursor
+		if cursor < minHost {
+			cursor = minHost
+		} else if cursor >= minHost+usable {
+			cursor = minHost + ((cursor - minHost) % usable)
+		}
 		found := false
-		for tries := uint32(0); tries < 65536; tries++ {
-			addr, ok := ipv4At(v4Prefix, mMeta.NextIpv4Cursor)
-			if !ok {
-				break
+		for tries := uint32(0); tries < maxTries; tries++ {
+			addr, addrOK := ipv4At(v4Prefix, cursor)
+			cursor = minHost + ((cursor - minHost + 1) % usable)
+			if !addrOK {
+				continue
 			}
-			mMeta.NextIpv4Cursor++
 			s := addr.String()
 			if _, used := rt.usedIPv4[s]; !used {
 				assignedV4 = s
-				rt.usedIPv4[s] = idKey(cmd.NodeId)
+				nextV4Cursor = cursor
 				found = true
 				break
 			}
@@ -555,17 +623,21 @@ func (sm *StateMachine) applyEnrollNodeLocked(
 			return errResult(v1alpha1.CommandStatus_COMMAND_STATUS_IPAM_EXHAUSTED, "IPv4 space exhausted"), 0, nil, nil
 		}
 	}
-	if v6Prefix, hasV6 := parseMeshIPv6Prefix(mMeta.Profile, mMeta.TrustBundle, meshID); hasV6 {
+	if v6Prefix, hasV6 := parseMeshIPv6Prefix(meta.Profile, meta.TrustBundle, meshID); hasV6 {
+		offset := nextV6Offset
+		if offset == 0 {
+			offset = 2
+		}
 		for tries := 0; tries < 65536; tries++ {
-			addr, ok := ipv6At(v6Prefix, mMeta.NextIpv6HostOffset)
-			if !ok {
+			addr, addrOK := ipv6At(v6Prefix, offset)
+			offset++
+			if !addrOK {
 				break
 			}
-			mMeta.NextIpv6HostOffset++
 			s := addr.String()
 			if _, used := rt.usedIPv6[s]; !used {
 				assignedV6 = s
-				rt.usedIPv6[s] = idKey(cmd.NodeId)
+				nextV6Offset = offset
 				break
 			}
 		}
@@ -576,10 +648,8 @@ func (sm *StateMachine) applyEnrollNodeLocked(
 		ttlSec = DefaultLeaseTTLSeconds
 	}
 	expiresAt := int64(tsNano) + ttlSec*1e9
-	serial := mMeta.NextCertSerial
-	mMeta.NextCertSerial++
-	mMeta.MeshRevision++
-	_ = meta
+	serial := meta.NextCertSerial
+	targetRev := sm.peekBatchRevisionLocked(slot)
 
 	approved := !cmd.RequireManualApproval
 	node := &v1alpha1.NodeRecord{
@@ -598,19 +668,33 @@ func (sm *StateMachine) applyEnrollNodeLocked(
 		Revoked:              false,
 		CreatedAtNano:        int64(tsNano),
 		ExpiresAtNano:        expiresAt,
-		LastModifiedRevision: mMeta.MeshRevision,
+		LastModifiedRevision: targetRev,
 	}
 
 	// HardSplitBytes admission guard + loop split.
 	targetKey, status := sm.insertNodeWithSplitLocked(slot, op, node)
 	if status != v1alpha1.CommandStatus_COMMAND_STATUS_OK {
-		if assignedV4 != "" {
-			delete(rt.usedIPv4, assignedV4)
-		}
-		if assignedV6 != "" {
-			delete(rt.usedIPv6, assignedV6)
-		}
 		return errResult(status, "bucket split limit reached"), 0, nil, nil
+	}
+
+	// Commit IPAM reservations, cursors, revision, and single-use PreAuthKey only
+	// after node insertion succeeds.
+	if assignedV4 != "" {
+		rt.usedIPv4[assignedV4] = idKey(cmd.NodeId)
+	}
+	if assignedV6 != "" {
+		rt.usedIPv6[assignedV6] = idKey(cmd.NodeId)
+	}
+	mMeta := sm.mutableMeshMetaLocked(slot, op)
+	mMeta.NextIpv4Cursor = nextV4Cursor
+	mMeta.NextIpv6HostOffset = nextV6Offset
+	mMeta.NextCertSerial = serial + 1
+	rev := sm.nextBatchRevisionLocked(slot, op)
+	touched := []ShardKey{targetKey}
+	if consumedPAK != nil {
+		consumedPAK.Used = true
+		pakKey := sm.upsertPreAuthKeyLocked(slot, op, consumedPAK)
+		touched = append(touched, pakKey)
 	}
 
 	sm.expiries.pushItem(expiryItem{
@@ -630,12 +714,12 @@ func (sm *StateMachine) applyEnrollNodeLocked(
 	}
 	return &v1alpha1.ControlCommandResult{
 		Status:                v1alpha1.CommandStatus_COMMAND_STATUS_OK,
-		MeshRevision:          mMeta.MeshRevision,
+		MeshRevision:          rev,
 		NodeId:                bytes.Clone(node.NodeId),
 		AssignedIpv4:          assignedV4,
 		AssignedIpv6:          assignedV6,
 		AssignedSerialOrEpoch: serial,
-	}, slot, events, []ShardKey{targetKey}
+	}, slot, events, touched
 }
 
 func (sm *StateMachine) applyApproveNodeLocked(
@@ -657,7 +741,7 @@ func (sm *StateMachine) applyApproveNodeLocked(
 	if node == nil || node.Revoked {
 		return errResult(v1alpha1.CommandStatus_COMMAND_STATUS_NOT_FOUND, "node not found"), 0, nil, nil
 	}
-	rev := sm.bumpMeshRevisionLocked(slot, op)
+	rev := sm.nextBatchRevisionLocked(slot, op)
 	s := sm.mutableShardLocked(shardKey, op, func() *v1alpha1.ShardPayload {
 		return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_NodesBucket{NodesBucket: &v1alpha1.NodesBucketShard{}}}
 	})
@@ -685,6 +769,7 @@ func (sm *StateMachine) applyApproveNodeLocked(
 
 func (sm *StateMachine) applyUpdateEndpointsLocked(
 	op protocol.Op,
+	tsNano uint64,
 	meshID string,
 	cmd *v1alpha1.UpdateEndpointsCmd,
 ) (*v1alpha1.ControlCommandResult, uint32, []DeltaEvent, []ShardKey) {
@@ -698,10 +783,14 @@ func (sm *StateMachine) applyUpdateEndpointsLocked(
 	rt := sm.ensureMeshRuntimeLocked(slot, meshID)
 	bucket, _ := rt.dirs[DomainNodes].LookupKey(cmd.NodeId)
 	shardKey := MakeShardKey(DomainNodes, slot, bucket)
-	if node := sm.findNodeInShardLocked(shardKey, cmd.NodeId); node == nil || node.Revoked {
+	node := sm.findNodeInShardLocked(shardKey, cmd.NodeId)
+	if node == nil || node.Revoked {
 		return errResult(v1alpha1.CommandStatus_COMMAND_STATUS_NOT_FOUND, "node not found"), 0, nil, nil
 	}
-	rev := sm.bumpMeshRevisionLocked(slot, op)
+	if st, msg := verifySignedNodeEndpoints(meshID, cmd.NodeId, node.IdentitySignSuiteId, node.IdentityPubKey, cmd.Endpoints, tsNano, node.Endpoints); st != v1alpha1.CommandStatus_COMMAND_STATUS_OK {
+		return errResult(st, msg), 0, nil, nil
+	}
+	rev := sm.nextBatchRevisionLocked(slot, op)
 	s := sm.mutableShardLocked(shardKey, op, func() *v1alpha1.ShardPayload {
 		return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_NodesBucket{NodesBucket: &v1alpha1.NodesBucketShard{}}}
 	})
@@ -742,7 +831,7 @@ func (sm *StateMachine) applyUpdateRoutesLocked(
 	if node := sm.findNodeInShardLocked(shardKey, cmd.NodeId); node == nil || node.Revoked {
 		return errResult(v1alpha1.CommandStatus_COMMAND_STATUS_NOT_FOUND, "node not found"), 0, nil, nil
 	}
-	rev := sm.bumpMeshRevisionLocked(slot, op)
+	rev := sm.nextBatchRevisionLocked(slot, op)
 	s := sm.mutableShardLocked(shardKey, op, func() *v1alpha1.ShardPayload {
 		return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_NodesBucket{NodesBucket: &v1alpha1.NodesBucketShard{}}}
 	})
@@ -777,20 +866,20 @@ func (sm *StateMachine) applyUpdatePolicyLocked(
 	if cmd.ExpectedMeshRevision != 0 && meta.MeshRevision != cmd.ExpectedMeshRevision {
 		return errResult(v1alpha1.CommandStatus_COMMAND_STATUS_CONFLICT, "mesh revision mismatch"), 0, nil, nil
 	}
+	rev := sm.nextBatchRevisionLocked(slot, op)
 	mMeta := sm.mutableMeshMetaLocked(slot, op)
-	mMeta.MeshRevision++
 	mMeta.CurrentPolicyEpoch++
 	stripped := stripPolicy(cmd.Policy)
 	bodyBytes, _ := (&v1alpha1.PolicyEpochBody{
 		MeshId:       meshID,
 		PolicyEpoch:  mMeta.CurrentPolicyEpoch,
-		MeshRevision: mMeta.MeshRevision,
+		MeshRevision: rev,
 		Policy:       stripped,
 	}).MarshalVT()
 	mMeta.SealedPolicy = &v1alpha1.SignedPolicyEpoch{BodyBytes: bodyBytes}
 	return &v1alpha1.ControlCommandResult{
 		Status:                v1alpha1.CommandStatus_COMMAND_STATUS_OK,
-		MeshRevision:          mMeta.MeshRevision,
+		MeshRevision:          rev,
 		AssignedSerialOrEpoch: mMeta.CurrentPolicyEpoch,
 	}, slot, []DeltaEvent{{Kind: DeltaPolicyUpdated}}, nil
 }
@@ -817,7 +906,7 @@ func (sm *StateMachine) applyRevokeNodeLocked(
 	if node == nil {
 		return errResult(v1alpha1.CommandStatus_COMMAND_STATUS_NOT_FOUND, "node not found"), 0, nil, nil
 	}
-	rev := sm.bumpMeshRevisionLocked(slot, op)
+	rev := sm.nextBatchRevisionLocked(slot, op)
 
 	var certSerial uint64
 	var notAfterUnix int64
@@ -924,7 +1013,7 @@ func (sm *StateMachine) applyCreatePreAuthKeyLocked(
 		ExpiresAtNano: cmd.ExpiresAtNano,
 	}
 	uKey := sm.upsertPreAuthKeyLocked(slot, op, rec)
-	rev := sm.bumpMeshRevisionLocked(slot, op)
+	rev := sm.nextBatchRevisionLocked(slot, op)
 	sm.expiries.pushItem(expiryItem{
 		expiresAtNano: cmd.ExpiresAtNano,
 		meshSlot:      slot,
@@ -975,12 +1064,12 @@ func (sm *StateMachine) applyUpsertUserLocked(
 		sort.Slice(ub.Users, func(i, j int) bool { return ub.Users[i].UserId < ub.Users[j].UserId })
 	}
 	s.records = buildRecordsTree(DomainUsersGroupsAndPreAuth, s.payload)
+	rev := sm.nextBatchRevisionLocked(slot, op)
 	mMeta := sm.mutableMeshMetaLocked(slot, op)
-	mMeta.MeshRevision++
 	sm.syncDomainTableLocked(mMeta, DomainUsersGroupsAndPreAuth, rt.dirs[DomainUsersGroupsAndPreAuth])
 	return &v1alpha1.ControlCommandResult{
 		Status:       v1alpha1.CommandStatus_COMMAND_STATUS_OK,
-		MeshRevision: mMeta.MeshRevision,
+		MeshRevision: rev,
 	}, slot, nil, []ShardKey{uKey}
 }
 
@@ -1007,7 +1096,7 @@ func (sm *StateMachine) applyRenewLeaseLocked(
 	if node.ExpiresAtNano > 0 && uint64(node.ExpiresAtNano) <= tsNano {
 		return errResult(v1alpha1.CommandStatus_COMMAND_STATUS_EXPIRED, "node lease expired"), 0, nil, nil
 	}
-	rev := sm.bumpMeshRevisionLocked(slot, op)
+	rev := sm.nextBatchRevisionLocked(slot, op)
 	s := sm.mutableShardLocked(shardKey, op, func() *v1alpha1.ShardPayload {
 		return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_NodesBucket{NodesBucket: &v1alpha1.NodesBucketShard{}}}
 	})
@@ -1055,8 +1144,8 @@ func (sm *StateMachine) applyCertSpecCommitLocked(
 	if len(cmd.DigestSha512) > 0 && !bytes.Equal(cmd.DigestSha512, digest) {
 		return errResult(v1alpha1.CommandStatus_COMMAND_STATUS_INVALID_ARGUMENT, "digest mismatch"), 0, nil, nil
 	}
+	rev := sm.nextBatchRevisionLocked(slot, op)
 	mMeta := sm.mutableMeshMetaLocked(slot, op)
-	mMeta.MeshRevision++
 	serial := cmd.CertBody.Serial
 	if serial == 0 {
 		serial = mMeta.NextCertSerial
@@ -1067,7 +1156,7 @@ func (sm *StateMachine) applyCertSpecCommitLocked(
 		Kind:          v1alpha1.SignatureTargetKind_SIGNATURE_TARGET_KIND_NODE_CERT,
 		TargetId:      bytes.Clone(cmd.CertBody.NodeId),
 		SerialOrEpoch: serial,
-		MeshRevision:  mMeta.MeshRevision,
+		MeshRevision:  rev,
 		BodyBytes:     bodyBytes,
 		DigestSha512:  digest,
 		ExpiresAtNano: exp,
@@ -1082,7 +1171,7 @@ func (sm *StateMachine) applyCertSpecCommitLocked(
 	})
 	return &v1alpha1.ControlCommandResult{
 		Status:                v1alpha1.CommandStatus_COMMAND_STATUS_OK,
-		MeshRevision:          mMeta.MeshRevision,
+		MeshRevision:          rev,
 		NodeId:                bytes.Clone(cmd.CertBody.NodeId),
 		AssignedSerialOrEpoch: serial,
 		Sealed:                false,
@@ -1115,13 +1204,13 @@ func (sm *StateMachine) applyEpochOpenLocked(
 	default:
 		return errResult(v1alpha1.CommandStatus_COMMAND_STATUS_INVALID_ARGUMENT, "unknown epoch kind"), 0, nil, nil
 	}
+	rev := sm.nextBatchRevisionLocked(slot, op)
 	mMeta := sm.mutableMeshMetaLocked(slot, op)
-	mMeta.MeshRevision++
 	exp := int64(tsNano) + UnsealedSpecTTLNs
 	spec := &v1alpha1.UnsealedSpec{
 		Kind:          kind,
 		SerialOrEpoch: cmd.Epoch,
-		MeshRevision:  mMeta.MeshRevision,
+		MeshRevision:  rev,
 		BodyBytes:     bytes.Clone(cmd.BodyBytes),
 		DigestSha512:  digest,
 		ExpiresAtNano: exp,
@@ -1136,7 +1225,7 @@ func (sm *StateMachine) applyEpochOpenLocked(
 	})
 	return &v1alpha1.ControlCommandResult{
 		Status:                v1alpha1.CommandStatus_COMMAND_STATUS_OK,
-		MeshRevision:          mMeta.MeshRevision,
+		MeshRevision:          rev,
 		AssignedSerialOrEpoch: cmd.Epoch,
 		Sealed:                false,
 	}, slot, nil, nil
@@ -1201,7 +1290,7 @@ func (sm *StateMachine) applySignatureInstallBatchLocked(
 		})
 		if uint32(len(spec.Signatures)) >= qr {
 			// Seal the object and remove from UnsealedSpecs.
-			mMeta.MeshRevision++
+			rev := sm.nextBatchRevisionLocked(slot, op)
 			anySealed = true
 			switch spec.Kind {
 			case v1alpha1.SignatureTargetKind_SIGNATURE_TARGET_KIND_NODE_CERT:
@@ -1218,7 +1307,7 @@ func (sm *StateMachine) applySignatureInstallBatchLocked(
 								BodyBytes:        bytes.Clone(spec.BodyBytes),
 								QuorumSignatures: spec.Signatures,
 							}
-							n.LastModifiedRevision = mMeta.MeshRevision
+							n.LastModifiedRevision = rev
 							break
 						}
 					}
@@ -1371,180 +1460,343 @@ func (sm *StateMachine) runProactiveSplitsLocked(op protocol.Op, touched map[Sha
 
 // --- Bounded TTL eviction (OperationPulse & OpControlBatch) ---
 
-func (sm *StateMachine) runEvictionsLocked(op protocol.Op, tsNano uint64, capCount int) {
+// runEvictionsLocked pops expired and stale entries from sm.expiries up to
+// capCount live evictions and returns staged per-mesh DeltaEvents without
+// publishing them so atomic batch rollback cannot leak evicted deltas.
+func (sm *StateMachine) runEvictionsLocked(op protocol.Op, tsNano uint64, capCount int) map[uint32][]DeltaEvent {
 	if tsNano == 0 || capCount <= 0 {
-		return
+		return nil
 	}
+	var eventsByMesh map[uint32][]DeltaEvent
 	evicted := 0
-	slots := sm.sortedMeshSlotsLocked()
-	for _, slot := range slots {
-		if evicted >= capCount {
+
+	for len(sm.expiries) > 0 && evicted < capCount {
+		top := sm.expiries[0]
+		if top.expiresAtNano > 0 && uint64(top.expiresAtNano) > tsNano {
 			break
 		}
-		rt := sm.meshes[slot]
-		if rt == nil {
-			continue
+		item := heap.Pop(&sm.expiries).(expiryItem)
+		didEvict, ev := sm.evictExpiryItemLocked(op, item)
+		if didEvict {
+			evicted++
+			if ev != nil {
+				if eventsByMesh == nil {
+					eventsByMesh = make(map[uint32][]DeltaEvent)
+				}
+				eventsByMesh[item.meshSlot] = append(eventsByMesh[item.meshSlot], *ev)
+			}
 		}
-		var events []DeltaEvent
+	}
 
-		// Domain 2: Expired nodes.
-		for _, k := range sm.meshDomainKeysLocked(slot, DomainNodes) {
-			if evicted >= capCount {
+	// Discard any purely stale entries sitting at the heap top with expiresAt <= tsNano
+	// so minExpiryNano reflects only live remaining expiries (preventing PulseNeeded storms).
+	for len(sm.expiries) > 0 {
+		top := sm.expiries[0]
+		if top.expiresAtNano > 0 && uint64(top.expiresAtNano) > tsNano {
+			break
+		}
+		if sm.isExpiryItemLiveLocked(top) {
+			break
+		}
+		heap.Pop(&sm.expiries)
+	}
+
+	return eventsByMesh
+}
+
+func (sm *StateMachine) isExpiryItemLiveLocked(item expiryItem) bool {
+	rt := sm.meshes[item.meshSlot]
+	if rt == nil {
+		return false
+	}
+	switch item.kind {
+	case expiryNode:
+		keyBytes := []byte(item.key)
+		bucket, _ := rt.dirs[DomainNodes].LookupKey(keyBytes)
+		n := sm.findNodeInShardLocked(MakeShardKey(DomainNodes, item.meshSlot, bucket), keyBytes)
+		return n != nil && !n.Revoked && n.ExpiresAtNano == item.expiresAtNano
+
+	case expiryCRL:
+		if len(item.key) < 8 {
+			return false
+		}
+		serial := binary.BigEndian.Uint64([]byte(item.key[:8]))
+		nodeID := []byte(item.key[8:])
+		bucket, _ := rt.dirs[DomainCRLs].LookupKey([]byte(item.key[:8]))
+		s, ok := sm.shards.Get(MakeShardKey(DomainCRLs, item.meshSlot, bucket))
+		if !ok || s.payload.GetCrlBucket() == nil {
+			return false
+		}
+		for _, e := range s.payload.GetCrlBucket().Entries {
+			if e.CertSerial == serial && bytes.Equal(e.NodeId, nodeID) && e.CertNotAfterUnix*1e9 == item.expiresAtNano {
+				return true
+			}
+		}
+		return false
+
+	case expiryPreAuth:
+		keyBytes := []byte(item.key)
+		bucket, _ := rt.dirs[DomainUsersGroupsAndPreAuth].LookupKey(keyBytes)
+		s, ok := sm.shards.Get(MakeShardKey(DomainUsersGroupsAndPreAuth, item.meshSlot, bucket))
+		if !ok || s.payload.GetUsersPreAuthBucket() == nil {
+			return false
+		}
+		for _, pk := range s.payload.GetUsersPreAuthBucket().PreAuthKeys {
+			if bytes.Equal(pk.KeyHash, keyBytes) && pk.ExpiresAtNano == item.expiresAtNano {
+				return true
+			}
+		}
+		return false
+
+	case expiryIdempotency:
+		keyBytes := []byte(item.key)
+		bucket, _ := rt.dirs[DomainIdempotencyIndex].LookupKey(keyBytes)
+		s, ok := sm.shards.Get(MakeShardKey(DomainIdempotencyIndex, item.meshSlot, bucket))
+		if !ok || s.payload.GetIdempotencyBucket() == nil {
+			return false
+		}
+		for _, r := range s.payload.GetIdempotencyBucket().Records {
+			if bytes.Equal(r.ClientRequestId, keyBytes) && r.ExpiresAtNano == item.expiresAtNano {
+				return true
+			}
+		}
+		return false
+
+	case expiryUnsealedSpec:
+		meta := sm.getMeshMetaLocked(item.meshSlot)
+		if meta == nil {
+			return false
+		}
+		for _, sp := range meta.UnsealedSpecs {
+			if unsealedSpecKey(sp.Kind, sp.TargetId, sp.SerialOrEpoch) == item.key && sp.ExpiresAtNano == item.expiresAtNano {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func (sm *StateMachine) evictExpiryItemLocked(op protocol.Op, item expiryItem) (bool, *DeltaEvent) {
+	rt := sm.meshes[item.meshSlot]
+	if rt == nil {
+		return false, nil
+	}
+	switch item.kind {
+	case expiryNode:
+		keyBytes := []byte(item.key)
+		bucket, _ := rt.dirs[DomainNodes].LookupKey(keyBytes)
+		k := MakeShardKey(DomainNodes, item.meshSlot, bucket)
+		s, ok := sm.shards.Get(k)
+		if !ok || s.payload.GetNodesBucket() == nil {
+			return false, nil
+		}
+		var target *v1alpha1.NodeRecord
+		for _, n := range s.payload.GetNodesBucket().Nodes {
+			if bytes.Equal(n.NodeId, keyBytes) {
+				if !n.Revoked && n.ExpiresAtNano == item.expiresAtNano {
+					target = n
+				}
 				break
 			}
-			s, ok := sm.shards.Get(k)
-			if !ok {
+		}
+		if target == nil {
+			return false, nil
+		}
+		ms := sm.mutableShardLocked(k, op, func() *v1alpha1.ShardPayload {
+			return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_NodesBucket{NodesBucket: &v1alpha1.NodesBucketShard{}}}
+		})
+		nodes := ms.payload.GetNodesBucket().Nodes
+		keep := make([]*v1alpha1.NodeRecord, 0, len(nodes)-1)
+		var evictedNode *v1alpha1.NodeRecord
+		for _, n := range nodes {
+			if bytes.Equal(n.NodeId, keyBytes) && !n.Revoked && n.ExpiresAtNano == item.expiresAtNano {
+				evictedNode = n
 				continue
 			}
-			nb := s.payload.GetNodesBucket()
-			if nb == nil {
-				continue
-			}
-			var keep []*v1alpha1.NodeRecord
-			changed := false
-			for _, n := range nb.Nodes {
-				if evicted < capCount && !n.Revoked && n.ExpiresAtNano > 0 && uint64(n.ExpiresAtNano) <= tsNano {
-					if n.MeshIpv4 != "" {
-						delete(rt.usedIPv4, n.MeshIpv4)
-					}
-					if n.MeshIpv6 != "" {
-						delete(rt.usedIPv6, n.MeshIpv6)
-					}
-					events = append(events, DeltaEvent{Kind: DeltaNodeRemoved, EntityID: bytes.Clone(n.NodeId), BucketShardKey: k})
-					evicted++
-					changed = true
-					continue
-				}
-				keep = append(keep, n)
-			}
-			if changed {
-				ms := sm.mutableShardLocked(k, op, func() *v1alpha1.ShardPayload {
-					return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_NodesBucket{NodesBucket: &v1alpha1.NodesBucketShard{}}}
-				})
-				ms.payload.GetNodesBucket().Nodes = keep
-				ms.records = buildRecordsTree(DomainNodes, ms.payload)
-			}
+			keep = append(keep, n)
+		}
+		if evictedNode == nil {
+			return false, nil
+		}
+		if evictedNode.MeshIpv4 != "" {
+			delete(rt.usedIPv4, evictedNode.MeshIpv4)
+		}
+		if evictedNode.MeshIpv6 != "" {
+			delete(rt.usedIPv6, evictedNode.MeshIpv6)
+		}
+		ms.payload.GetNodesBucket().Nodes = keep
+		ms.records = buildRecordsTree(DomainNodes, ms.payload)
+		return true, &DeltaEvent{
+			Kind:           DeltaNodeRemoved,
+			EntityID:       bytes.Clone(evictedNode.NodeId),
+			BucketShardKey: k,
 		}
 
-		// Domain 3: Expired CRLs (prune empty shard lazily).
-		for _, k := range sm.meshDomainKeysLocked(slot, DomainCRLs) {
-			if evicted >= capCount {
+	case expiryCRL:
+		if len(item.key) < 8 {
+			return false, nil
+		}
+		serial := binary.BigEndian.Uint64([]byte(item.key[:8]))
+		nodeID := []byte(item.key[8:])
+		bucket, _ := rt.dirs[DomainCRLs].LookupKey([]byte(item.key[:8]))
+		k := MakeShardKey(DomainCRLs, item.meshSlot, bucket)
+		s, ok := sm.shards.Get(k)
+		if !ok || s.payload.GetCrlBucket() == nil {
+			return false, nil
+		}
+		entries := s.payload.GetCrlBucket().Entries
+		found := false
+		for _, e := range entries {
+			if e.CertSerial == serial && bytes.Equal(e.NodeId, nodeID) && e.CertNotAfterUnix*1e9 == item.expiresAtNano {
+				found = true
 				break
 			}
-			s, ok := sm.shards.Get(k)
-			if !ok || s.payload.GetCrlBucket() == nil {
+		}
+		if !found {
+			return false, nil
+		}
+		keep := make([]*v1alpha1.RevokedCertEntry, 0, len(entries)-1)
+		removed := false
+		for _, e := range entries {
+			if !removed && e.CertSerial == serial && bytes.Equal(e.NodeId, nodeID) && e.CertNotAfterUnix*1e9 == item.expiresAtNano {
+				removed = true
 				continue
 			}
-			var keep []*v1alpha1.RevokedCertEntry
-			changed := false
-			for _, e := range s.payload.GetCrlBucket().Entries {
-				if evicted < capCount && e.CertNotAfterUnix > 0 && uint64(e.CertNotAfterUnix)*1e9 < tsNano {
-					evicted++
-					changed = true
-					continue
-				}
-				keep = append(keep, e)
-			}
-			if changed {
-				if len(keep) == 0 {
-					sm.deleteShardLocked(k, op)
-				} else {
-					ms := sm.mutableShardLocked(k, op, func() *v1alpha1.ShardPayload {
-						return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_CrlBucket{CrlBucket: &v1alpha1.CRLBucketShard{}}}
-					})
-					ms.payload.GetCrlBucket().Entries = keep
-					ms.records = buildRecordsTree(DomainCRLs, ms.payload)
-				}
-			}
+			keep = append(keep, e)
 		}
+		if !removed {
+			return false, nil
+		}
+		if len(keep) == 0 {
+			sm.deleteShardLocked(k, op)
+		} else {
+			ms := sm.mutableShardLocked(k, op, func() *v1alpha1.ShardPayload {
+				return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_CrlBucket{CrlBucket: &v1alpha1.CRLBucketShard{}}}
+			})
+			ms.payload.GetCrlBucket().Entries = keep
+			ms.records = buildRecordsTree(DomainCRLs, ms.payload)
+		}
+		return true, nil
 
-		// Domain 4: Expired Pre-Auth keys (prune empty shard lazily).
-		for _, k := range sm.meshDomainKeysLocked(slot, DomainUsersGroupsAndPreAuth) {
-			if evicted >= capCount {
+	case expiryPreAuth:
+		keyBytes := []byte(item.key)
+		bucket, _ := rt.dirs[DomainUsersGroupsAndPreAuth].LookupKey(keyBytes)
+		k := MakeShardKey(DomainUsersGroupsAndPreAuth, item.meshSlot, bucket)
+		s, ok := sm.shards.Get(k)
+		if !ok || s.payload.GetUsersPreAuthBucket() == nil {
+			return false, nil
+		}
+		pks := s.payload.GetUsersPreAuthBucket().PreAuthKeys
+		found := false
+		for _, pk := range pks {
+			if bytes.Equal(pk.KeyHash, keyBytes) && pk.ExpiresAtNano == item.expiresAtNano {
+				found = true
 				break
 			}
-			s, ok := sm.shards.Get(k)
-			if !ok || s.payload.GetUsersPreAuthBucket() == nil {
+		}
+		if !found {
+			return false, nil
+		}
+		keep := make([]*v1alpha1.PreAuthKeyRecord, 0, len(pks)-1)
+		removed := false
+		for _, pk := range pks {
+			if !removed && bytes.Equal(pk.KeyHash, keyBytes) && pk.ExpiresAtNano == item.expiresAtNano {
+				removed = true
 				continue
 			}
-			var keepKeys []*v1alpha1.PreAuthKeyRecord
-			changed := false
-			for _, pk := range s.payload.GetUsersPreAuthBucket().PreAuthKeys {
-				if evicted < capCount && pk.ExpiresAtNano > 0 && uint64(pk.ExpiresAtNano) <= tsNano {
-					evicted++
-					changed = true
-					continue
-				}
-				keepKeys = append(keepKeys, pk)
-			}
-			if changed {
-				users := s.payload.GetUsersPreAuthBucket().Users
-				if len(keepKeys) == 0 && len(users) == 0 {
-					sm.deleteShardLocked(k, op)
-				} else {
-					ms := sm.mutableShardLocked(k, op, func() *v1alpha1.ShardPayload {
-						return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_UsersPreAuthBucket{UsersPreAuthBucket: &v1alpha1.UsersPreAuthBucketShard{}}}
-					})
-					ms.payload.GetUsersPreAuthBucket().PreAuthKeys = keepKeys
-					ms.records = buildRecordsTree(DomainUsersGroupsAndPreAuth, ms.payload)
-				}
-			}
+			keep = append(keep, pk)
 		}
+		if !removed {
+			return false, nil
+		}
+		if len(keep) == 0 && len(s.payload.GetUsersPreAuthBucket().Users) == 0 {
+			sm.deleteShardLocked(k, op)
+		} else {
+			ms := sm.mutableShardLocked(k, op, func() *v1alpha1.ShardPayload {
+				return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_UsersPreAuthBucket{UsersPreAuthBucket: &v1alpha1.UsersPreAuthBucketShard{}}}
+			})
+			ms.payload.GetUsersPreAuthBucket().PreAuthKeys = keep
+			ms.records = buildRecordsTree(DomainUsersGroupsAndPreAuth, ms.payload)
+		}
+		return true, nil
 
-		// Domain 5: Expired IdempotencyIndex records (prune empty shard lazily).
-		for _, k := range sm.meshDomainKeysLocked(slot, DomainIdempotencyIndex) {
-			if evicted >= capCount {
+	case expiryIdempotency:
+		keyBytes := []byte(item.key)
+		bucket, _ := rt.dirs[DomainIdempotencyIndex].LookupKey(keyBytes)
+		k := MakeShardKey(DomainIdempotencyIndex, item.meshSlot, bucket)
+		s, ok := sm.shards.Get(k)
+		if !ok || s.payload.GetIdempotencyBucket() == nil {
+			return false, nil
+		}
+		recs := s.payload.GetIdempotencyBucket().Records
+		found := false
+		for _, r := range recs {
+			if bytes.Equal(r.ClientRequestId, keyBytes) && r.ExpiresAtNano == item.expiresAtNano {
+				found = true
 				break
 			}
-			s, ok := sm.shards.Get(k)
-			if !ok || s.payload.GetIdempotencyBucket() == nil {
+		}
+		if !found {
+			return false, nil
+		}
+		keep := make([]*v1alpha1.IdempotencyRecord, 0, len(recs)-1)
+		removed := false
+		for _, r := range recs {
+			if !removed && bytes.Equal(r.ClientRequestId, keyBytes) && r.ExpiresAtNano == item.expiresAtNano {
+				removed = true
 				continue
 			}
-			var keep []*v1alpha1.IdempotencyRecord
-			changed := false
-			for _, r := range s.payload.GetIdempotencyBucket().Records {
-				if evicted < capCount && r.ExpiresAtNano > 0 && uint64(r.ExpiresAtNano) <= tsNano {
-					evicted++
-					changed = true
-					continue
-				}
-				keep = append(keep, r)
-			}
-			if changed {
-				if len(keep) == 0 {
-					sm.deleteShardLocked(k, op)
-				} else {
-					ms := sm.mutableShardLocked(k, op, func() *v1alpha1.ShardPayload {
-						return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_IdempotencyBucket{IdempotencyBucket: &v1alpha1.IdempotencyBucketShard{}}}
-					})
-					ms.payload.GetIdempotencyBucket().Records = keep
-					ms.records = buildRecordsTree(DomainIdempotencyIndex, ms.payload)
-				}
-			}
+			keep = append(keep, r)
 		}
+		if !removed {
+			return false, nil
+		}
+		if len(keep) == 0 {
+			sm.deleteShardLocked(k, op)
+		} else {
+			ms := sm.mutableShardLocked(k, op, func() *v1alpha1.ShardPayload {
+				return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_IdempotencyBucket{IdempotencyBucket: &v1alpha1.IdempotencyBucketShard{}}}
+			})
+			ms.payload.GetIdempotencyBucket().Records = keep
+			ms.records = buildRecordsTree(DomainIdempotencyIndex, ms.payload)
+		}
+		return true, nil
 
-		// Domain 1: Expired unsealed specs.
-		if meta := sm.getMeshMetaLocked(slot); meta != nil && len(meta.UnsealedSpecs) > 0 && evicted < capCount {
-			var keep []*v1alpha1.UnsealedSpec
-			changed := false
-			for _, sp := range meta.UnsealedSpecs {
-				if evicted < capCount && sp.ExpiresAtNano > 0 && uint64(sp.ExpiresAtNano) <= tsNano {
-					evicted++
-					changed = true
-					continue
-				}
-				keep = append(keep, sp)
-			}
-			if changed {
-				mm := sm.mutableMeshMetaLocked(slot, op)
-				mm.UnsealedSpecs = keep
+	case expiryUnsealedSpec:
+		meta := sm.getMeshMetaLocked(item.meshSlot)
+		if meta == nil || len(meta.UnsealedSpecs) == 0 {
+			return false, nil
+		}
+		found := false
+		for _, sp := range meta.UnsealedSpecs {
+			if unsealedSpecKey(sp.Kind, sp.TargetId, sp.SerialOrEpoch) == item.key && sp.ExpiresAtNano == item.expiresAtNano {
+				found = true
+				break
 			}
 		}
+		if !found {
+			return false, nil
+		}
+		mm := sm.mutableMeshMetaLocked(item.meshSlot, op)
+		keep := make([]*v1alpha1.UnsealedSpec, 0, len(mm.UnsealedSpecs)-1)
+		removed := false
+		for _, sp := range mm.UnsealedSpecs {
+			if !removed && unsealedSpecKey(sp.Kind, sp.TargetId, sp.SerialOrEpoch) == item.key && sp.ExpiresAtNano == item.expiresAtNano {
+				removed = true
+				continue
+			}
+			keep = append(keep, sp)
+		}
+		if !removed {
+			return false, nil
+		}
+		mm.UnsealedSpecs = keep
+		return true, nil
 
-		if len(events) > 0 {
-			sm.bumpMeshRevisionLocked(slot, op)
-			sm.publishMeshUpdateLocked(slot, uint64(op), events, nil, nil)
-		}
+	default:
+		return false, nil
 	}
 }
 
@@ -1746,7 +1998,16 @@ func (sm *StateMachine) publishMeshUpdateLocked(
 		}
 	}
 	classes := prevSnap.PolicyClasses
-	if classes == nil || prevSnap.PolicyRevision != meta.CurrentPolicyEpoch {
+	needsACLRecompile := classes == nil || prevSnap.PolicyRevision != meta.CurrentPolicyEpoch
+	if !needsACLRecompile {
+		for _, ev := range events {
+			if ev.Kind == DeltaNodeAdded || ev.Kind == DeltaNodeUpdated || ev.Kind == DeltaNodeRemoved || ev.Kind == DeltaPolicyUpdated {
+				needsACLRecompile = true
+				break
+			}
+		}
+	}
+	if needsACLRecompile {
 		classes = compileACLFromPolicy(meta.CurrentPolicyEpoch, policySpec, sm.collectMeshNodesLocked(slot))
 	}
 	nextSnap := prevSnap.PublishClone(meta.MeshRevision, clusterOp, dirty, deleted, meta.CurrentPolicyEpoch, classes)
@@ -1767,7 +2028,8 @@ func (sm *StateMachine) publishMeshUpdateLocked(
 	})
 }
 
-func (sm *StateMachine) rebuildSecondaryIndexesLocked() {
+func (sm *StateMachine) rebuildSecondaryIndexesLocked(preserveDeltaChains bool) {
+	prevMeshes := sm.meshes
 	sm.meshIDToSlot = make(map[string]uint32)
 	sm.meshes = make(map[uint32]*meshRuntime)
 	sm.expiries = nil
@@ -1842,11 +2104,13 @@ func (sm *StateMachine) rebuildSecondaryIndexesLocked() {
 				return true
 			}
 			for _, e := range cb.Entries {
+				var serialBytes [8]byte
+				binary.BigEndian.PutUint64(serialBytes[:], e.CertSerial)
 				sm.expiries.pushItem(expiryItem{
 					expiresAtNano: e.CertNotAfterUnix * 1e9,
 					meshSlot:      k.MeshSlot(),
 					kind:          expiryCRL,
-					key:           idKey(e.NodeId),
+					key:           idKey(serialBytes[:]) + idKey(e.NodeId),
 				})
 			}
 
@@ -1880,6 +2144,25 @@ func (sm *StateMachine) rebuildSecondaryIndexesLocked() {
 		}
 		return true
 	})
+
+	// Preserve existing DeltaChain pointers on rollback (and wake subscribers via
+	// Reset() on removed meshes or full StartOpen rebuilds) so live SyncStream
+	// subscribers never block forever on orphaned channels.
+	for slot, oldRT := range prevMeshes {
+		if oldRT == nil || oldRT.delta == nil {
+			continue
+		}
+		if preserveDeltaChains {
+			if newRT, ok := sm.meshes[slot]; ok && newRT != nil {
+				newRT.delta = oldRT.delta
+				if snap := newRT.snap.Load(); snap != nil {
+					snap.DeltaChain = oldRT.delta
+				}
+				continue
+			}
+		}
+		oldRT.delta.Reset()
+	}
 
 	// Rebuild initial MeshReadSnapshots without appending phantom deltas.
 	for _, slot := range sm.sortedMeshSlotsLocked() {

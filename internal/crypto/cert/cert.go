@@ -50,6 +50,10 @@ var (
 	ErrImmutableFieldChanged = errors.New("cert: immutable identity field changed during renewal")
 	// ErrInvalidBundle indicates a malformed trust bundle or invalid quorum threshold.
 	ErrInvalidBundle = errors.New("cert: invalid trust bundle")
+	// ErrCertRollback indicates a renewed NodeCert rolled back Serial, KeyEpoch, or NotAfter.
+	ErrCertRollback = errors.New("cert: certificate renewal rollback detected")
+	// ErrInvalidEncoding indicates a malformed canonical binary payload.
+	ErrInvalidEncoding = errors.New("cert: malformed canonical encoding")
 )
 
 // QuorumSignature pairs a replica identifier with its signature over a canonical payload.
@@ -422,7 +426,7 @@ func VerifyTrustBundle(tb *ReplicaTrustBundle, rootSuiteID uint16, rootPub []byt
 	if tb == nil || tb.MeshID == "" || tb.RequiredQuorum == 0 {
 		return ErrInvalidBundle
 	}
-	if int(tb.RequiredQuorum) > len(tb.ActiveVotingReplicaCerts) {
+	if uint64(tb.RequiredQuorum) > uint64(len(tb.ActiveVotingReplicaCerts)) {
 		return fmt.Errorf("%w: Qr=%d > active voting replicas=%d", ErrInvalidBundle, tb.RequiredQuorum, len(tb.ActiveVotingReplicaCerts))
 	}
 	if tb.RootSuiteID != rootSuiteID {
@@ -539,6 +543,9 @@ func VerifyNodeCert(nc *NodeCert, tb *ReplicaTrustBundle, crl *CRL, nowUnix int6
 		return err
 	}
 	if crl != nil {
+		if crl.MeshID != tb.MeshID {
+			return ErrMeshMismatch
+		}
 		if crl.IsRevoked(nc.Serial, nc.NodeID) {
 			return ErrRevoked
 		}
@@ -546,8 +553,8 @@ func VerifyNodeCert(nc *NodeCert, tb *ReplicaTrustBundle, crl *CRL, nowUnix int6
 	return nil
 }
 
-// VerifyNodeCertRenewal checks that renewed keeps immutable identity fields from prev
-// and passes full quorum/CRL verification.
+// VerifyNodeCertRenewal checks that renewed keeps immutable identity fields from prev,
+// advances Serial/KeyEpoch monotonically without reducing NotAfter, and passes full quorum/CRL verification.
 func VerifyNodeCertRenewal(prev, renewed *NodeCert, tb *ReplicaTrustBundle, crl *CRL, nowUnix int64) error {
 	if prev == nil || renewed == nil {
 		return ErrInvalidBundle
@@ -558,6 +565,15 @@ func VerifyNodeCertRenewal(prev, renewed *NodeCert, tb *ReplicaTrustBundle, crl 
 		!bytes.Equal(prev.IdentityPubKey, renewed.IdentityPubKey) ||
 		prev.IVNPDestHash != renewed.IVNPDestHash {
 		return ErrImmutableFieldChanged
+	}
+	if renewed.NotAfter < prev.NotAfter {
+		return ErrCertRollback
+	}
+	if renewed.Serial < prev.Serial {
+		return ErrCertRollback
+	}
+	if renewed.Serial == prev.Serial && renewed.KeyEpoch <= prev.KeyEpoch {
+		return ErrCertRollback
 	}
 	return VerifyNodeCert(renewed, tb, crl, nowUnix)
 }
@@ -651,4 +667,240 @@ func FindReplicaCert(tb *ReplicaTrustBundle, replicaID string) (*ReplicaCert, bo
 		}
 	}
 	return nil, false
+}
+
+type dec struct {
+	b   []byte
+	pos int
+}
+
+func (d *dec) rem() int { return len(d.b) - d.pos }
+
+func (d *dec) u8() (uint8, error) {
+	if d.rem() < 1 {
+		return 0, ErrInvalidEncoding
+	}
+	v := d.b[d.pos]
+	d.pos++
+	return v, nil
+}
+
+func (d *dec) boolByte() (bool, error) {
+	v, err := d.u8()
+	if err != nil {
+		return false, err
+	}
+	switch v {
+	case 0:
+		return false, nil
+	case 1:
+		return true, nil
+	default:
+		return false, ErrInvalidEncoding
+	}
+}
+
+func (d *dec) u16() (uint16, error) {
+	if d.rem() < 2 {
+		return 0, ErrInvalidEncoding
+	}
+	v := binary.BigEndian.Uint16(d.b[d.pos : d.pos+2])
+	d.pos += 2
+	return v, nil
+}
+
+func (d *dec) u32() (uint32, error) {
+	if d.rem() < 4 {
+		return 0, ErrInvalidEncoding
+	}
+	v := binary.BigEndian.Uint32(d.b[d.pos : d.pos+4])
+	d.pos += 4
+	return v, nil
+}
+
+func (d *dec) u64() (uint64, error) {
+	if d.rem() < 8 {
+		return 0, ErrInvalidEncoding
+	}
+	v := binary.BigEndian.Uint64(d.b[d.pos : d.pos+8])
+	d.pos += 8
+	return v, nil
+}
+
+func (d *dec) i64() (int64, error) {
+	v, err := d.u64()
+	return int64(v), err
+}
+
+func (d *dec) raw(n int) ([]byte, error) {
+	if n < 0 || d.rem() < n {
+		return nil, ErrInvalidEncoding
+	}
+	out := make([]byte, n)
+	copy(out, d.b[d.pos:d.pos+n])
+	d.pos += n
+	return out, nil
+}
+
+func (d *dec) bytes() ([]byte, error) {
+	n, err := d.u32()
+	if err != nil {
+		return nil, err
+	}
+	if uint64(n) > uint64(d.rem()) {
+		return nil, ErrInvalidEncoding
+	}
+	return d.raw(int(n))
+}
+
+func (d *dec) str() (string, error) {
+	b, err := d.bytes()
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// UnmarshalNodeCertBody decodes canonical SigningBytes back into a NodeCert (without QuorumSigs).
+func UnmarshalNodeCertBody(body []byte) (*NodeCert, error) {
+	d := dec{b: body}
+	dom, err := d.str()
+	if err != nil || dom != domNodeCert {
+		return nil, ErrInvalidEncoding
+	}
+	nc := &NodeCert{}
+	if nc.MeshID, err = d.str(); err != nil {
+		return nil, err
+	}
+	nid, err := d.raw(NodeIDSize)
+	if err != nil {
+		return nil, err
+	}
+	copy(nc.NodeID[:], nid)
+	if nc.IdentitySuiteID, err = d.u16(); err != nil {
+		return nil, err
+	}
+	if nc.IdentityPubKey, err = d.bytes(); err != nil {
+		return nil, err
+	}
+	dh, err := d.raw(DestHashSize)
+	if err != nil {
+		return nil, err
+	}
+	copy(nc.IVNPDestHash[:], dh)
+	if nc.MeshIPv4, err = d.str(); err != nil {
+		return nil, err
+	}
+	if nc.MeshIPv6, err = d.str(); err != nil {
+		return nil, err
+	}
+	tagCount, err := d.u32()
+	if err != nil || tagCount > 4096 {
+		return nil, ErrInvalidEncoding
+	}
+	if tagCount > 0 {
+		nc.Tags = make([]string, tagCount)
+		for i := uint32(0); i < tagCount; i++ {
+			if nc.Tags[i], err = d.str(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	routeCount, err := d.u32()
+	if err != nil || routeCount > 8192 {
+		return nil, ErrInvalidEncoding
+	}
+	if routeCount > 0 {
+		nc.ApprovedRoutes = make([]ApprovedRoute, routeCount)
+		for i := uint32(0); i < routeCount; i++ {
+			var r ApprovedRoute
+			if r.CIDR, err = d.str(); err != nil {
+				return nil, err
+			}
+			if r.Kind, err = d.u8(); err != nil {
+				return nil, err
+			}
+			if r.ZoneName, err = d.str(); err != nil {
+				return nil, err
+			}
+			if r.NoSNAT, err = d.boolByte(); err != nil {
+				return nil, err
+			}
+			if r.RoutePriority, err = d.u32(); err != nil {
+				return nil, err
+			}
+			if r.AllowInteropDowngrade, err = d.boolByte(); err != nil {
+				return nil, err
+			}
+			nc.ApprovedRoutes[i] = r
+		}
+	}
+	if nc.NotBefore, err = d.i64(); err != nil {
+		return nil, err
+	}
+	if nc.NotAfter, err = d.i64(); err != nil {
+		return nil, err
+	}
+	if nc.Serial, err = d.u64(); err != nil {
+		return nil, err
+	}
+	if nc.KeyEpoch, err = d.u64(); err != nil {
+		return nil, err
+	}
+	if d.rem() != 0 {
+		return nil, ErrInvalidEncoding
+	}
+	return nc, nil
+}
+
+// UnmarshalCRLBody decodes canonical SigningBytes back into a CRL (without QuorumSigs).
+func UnmarshalCRLBody(body []byte) (*CRL, error) {
+	d := dec{b: body}
+	dom, err := d.str()
+	if err != nil || dom != domCRL {
+		return nil, ErrInvalidEncoding
+	}
+	c := &CRL{}
+	if c.MeshID, err = d.str(); err != nil {
+		return nil, err
+	}
+	if c.CRLEpoch, err = d.u64(); err != nil {
+		return nil, err
+	}
+	if c.IssuedAt, err = d.i64(); err != nil {
+		return nil, err
+	}
+	if c.ExpiresAt, err = d.i64(); err != nil {
+		return nil, err
+	}
+	serCount, err := d.u32()
+	if err != nil || serCount > 1<<20 || uint64(serCount)*8 > uint64(d.rem()) {
+		return nil, ErrInvalidEncoding
+	}
+	if serCount > 0 {
+		c.RevokedSerials = make([]uint64, serCount)
+		for i := uint32(0); i < serCount; i++ {
+			if c.RevokedSerials[i], err = d.u64(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	idCount, err := d.u32()
+	if err != nil || idCount > 1<<20 || uint64(idCount)*NodeIDSize > uint64(d.rem()) {
+		return nil, ErrInvalidEncoding
+	}
+	if idCount > 0 {
+		c.RevokedNodeIDs = make([][NodeIDSize]byte, idCount)
+		for i := uint32(0); i < idCount; i++ {
+			rawID, err := d.raw(NodeIDSize)
+			if err != nil {
+				return nil, err
+			}
+			copy(c.RevokedNodeIDs[i][:], rawID)
+		}
+	}
+	if d.rem() != 0 {
+		return nil, ErrInvalidEncoding
+	}
+	return c, nil
 }

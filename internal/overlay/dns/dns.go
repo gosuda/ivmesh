@@ -14,6 +14,8 @@ import (
 	"time"
 
 	mdns "github.com/miekg/dns"
+
+	"gosuda.org/ivmesh/internal/overlay/routing"
 )
 
 const (
@@ -109,6 +111,7 @@ type Responder struct {
 	mu sync.RWMutex
 
 	meshSlug          string
+	meshSlugReserved  bool
 	domainSuffix      string // canonical trailing-dot lowercase e.g. "ivmesh.internal."
 	meshFQDNSuffix    string // e.g. "ops.ivmesh.internal."
 	serviceIPv4       netip.Addr
@@ -126,6 +129,34 @@ type Responder struct {
 	forward           ForwardFunc
 }
 
+// IsReservedMeshSlug reports whether slug is reserved for bridged legacy providers ("ts", "nb").
+func IsReservedMeshSlug(slug string) bool {
+	switch strings.ToLower(strings.TrimSpace(slug)) {
+	case "ts", "nb":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidDNSLabel(label string) bool {
+	if len(label) == 0 || len(label) > 63 {
+		return false
+	}
+	if label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 // NewResponder creates a configured in-process miekg/dns Responder.
 func NewResponder(cfg Config) *Responder {
 	suffix := strings.TrimSpace(cfg.DomainSuffix)
@@ -134,8 +165,9 @@ func NewResponder(cfg Config) *Responder {
 	}
 	suffix = canonicalFQDN(suffix)
 	slug := strings.ToLower(strings.TrimSpace(cfg.MeshSlug))
+	reservedSlug := IsReservedMeshSlug(slug) || (slug != "" && !isValidDNSLabel(slug))
 	meshSuffix := suffix
-	if slug != "" {
+	if slug != "" && !reservedSlug {
 		meshSuffix = canonicalFQDN(slug + "." + strings.TrimSuffix(suffix, "."))
 	}
 	ttl := cfg.TTL
@@ -153,10 +185,11 @@ func NewResponder(cfg Config) *Responder {
 
 	r := &Responder{
 		meshSlug:          slug,
+		meshSlugReserved:  reservedSlug,
 		domainSuffix:      suffix,
 		meshFQDNSuffix:    meshSuffix,
-		serviceIPv4:       cfg.ServiceIPv4,
-		serviceIPv6:       cfg.ServiceIPv6,
+		serviceIPv4:       cfg.ServiceIPv4.WithZone("").Unmap(),
+		serviceIPv6:       cfg.ServiceIPv6.WithZone(""),
 		ttl:               ttl,
 		peers:             make(map[string]PeerRecord),
 		reverse:           make(map[netip.Addr]string),
@@ -168,8 +201,8 @@ func NewResponder(cfg Config) *Responder {
 		forward:           fwd,
 	}
 	for _, p := range cfg.InteropZoneCIDRs {
-		if p.IsValid() {
-			r.interopCIDRs = append(r.interopCIDRs, netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked())
+		if np, ok := routing.NormalizePrefix(p); ok {
+			r.interopCIDRs = append(r.interopCIDRs, np)
 		}
 	}
 	for _, sf := range cfg.SplitForwarders {
@@ -189,7 +222,7 @@ func (r *Responder) IsServiceIP(dst netip.Addr) bool {
 	if !dst.IsValid() {
 		return false
 	}
-	dst = dst.Unmap()
+	dst = dst.WithZone("").Unmap()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return (r.serviceIPv4.IsValid() && dst == r.serviceIPv4) ||
@@ -198,19 +231,27 @@ func (r *Responder) IsServiceIP(dst netip.Addr) bool {
 
 // SetPeers replaces the MagicDNS peer map (<node>.<mesh>.ivmesh.internal).
 func (r *Responder) SetPeers(records []PeerRecord) {
+	if r.meshSlugReserved {
+		r.mu.Lock()
+		r.peers = make(map[string]PeerRecord)
+		r.reverse = make(map[netip.Addr]string)
+		r.mu.Unlock()
+		return
+	}
 	peers := make(map[string]PeerRecord, len(records))
 	rev := make(map[netip.Addr]string, len(records)*2)
 	for _, rec := range records {
 		host := strings.ToLower(strings.TrimSpace(rec.Hostname))
-		if host == "" {
+		if !isValidDNSLabel(host) {
 			continue
 		}
 		fqdn := canonicalFQDN(host + "." + strings.TrimSuffix(r.meshFQDNSuffix, "."))
 		if rec.IPv4.IsValid() {
-			rec.IPv4 = rec.IPv4.Unmap()
+			rec.IPv4 = rec.IPv4.WithZone("").Unmap()
 			rev[rec.IPv4] = fqdn
 		}
 		if rec.IPv6.IsValid() {
+			rec.IPv6 = rec.IPv6.WithZone("")
 			rev[rec.IPv6] = fqdn
 		}
 		peers[fqdn] = rec
@@ -235,7 +276,7 @@ func (r *Responder) SetBridgedPeers(records []BridgedRecord) (dropped int) {
 			continue
 		}
 		host := strings.ToLower(strings.TrimSpace(rec.Hostname))
-		if host == "" {
+		if !isValidDNSLabel(host) {
 			continue
 		}
 		var kept BridgedRecord
@@ -243,7 +284,7 @@ func (r *Responder) SetBridgedPeers(records []BridgedRecord) (dropped int) {
 		kept.Hostname = host
 
 		if rec.IPv4.IsValid() {
-			v4 := rec.IPv4.Unmap()
+			v4 := rec.IPv4.WithZone("").Unmap()
 			if r.inInteropCIDRLocked(v4) {
 				kept.IPv4 = v4
 			} else {
@@ -251,8 +292,9 @@ func (r *Responder) SetBridgedPeers(records []BridgedRecord) (dropped int) {
 			}
 		}
 		if rec.IPv6.IsValid() {
-			if r.inInteropCIDRLocked(rec.IPv6) {
-				kept.IPv6 = rec.IPv6
+			v6 := rec.IPv6.WithZone("").Unmap()
+			if r.inInteropCIDRLocked(v6) {
+				kept.IPv6 = v6
 			} else {
 				dropped++
 			}
@@ -383,10 +425,14 @@ func (r *Responder) Resolve(ctx context.Context, req *mdns.Msg) *mdns.Msg {
 		}
 	}
 
+	// Enforce strict DNS-to-CIDR containment when forwarding bridged legacy zones
+	// (*.ts.net, *.netbird.cloud), even when Exit Node global DNS override is active.
+	enforceContainment := hasDomainSuffix(qname, "ts.net.") || hasDomainSuffix(qname, "netbird.cloud.")
+
 	// If Exit Node global DNS override is active, external DNS routes through Exit Node upstreams
 	// unless a split forwarder is explicitly scoped and Exit Node override is not active.
 	if exitActive && len(exitUpstreams) > 0 {
-		forwarded, err := r.forwardToList(ctx, exitUpstreams, req, false, nil)
+		forwarded, err := r.forwardToList(ctx, exitUpstreams, req, enforceContainment, interopCIDRs)
 		if err == nil && forwarded != nil {
 			forwarded.Id = req.Id
 			return forwarded
@@ -397,8 +443,6 @@ func (r *Responder) Resolve(ctx context.Context, req *mdns.Msg) *mdns.Msg {
 	}
 
 	if bestSplit != nil {
-		// Enforce strict DNS-to-CIDR containment when forwarding bridged legacy zones (*.ts.net, *.netbird.cloud).
-		enforceContainment := hasDomainSuffix(qname, "ts.net.") || hasDomainSuffix(qname, "netbird.cloud.")
 		forwarded, err := r.forwardToList(ctx, bestSplit.Upstreams, req, enforceContainment, interopCIDRs)
 		if err == nil && forwarded != nil {
 			forwarded.Id = req.Id
@@ -447,28 +491,37 @@ func (r *Responder) forwardToList(ctx context.Context, upstreams []string, req *
 }
 
 // filterAnswersByCIDR enforces strict DNS-to-CIDR containment by dropping any A or AAAA
-// record outside approved Interop Zone CIDRs.
+// record outside approved Interop Zone CIDRs across Answer, Ns, and Extra sections.
 func filterAnswersByCIDR(msg *mdns.Msg, cidrs []netip.Prefix) *mdns.Msg {
 	if msg == nil {
 		return nil
 	}
-	kept := make([]mdns.RR, 0, len(msg.Answer))
-	for _, rr := range msg.Answer {
+	msg.Answer = filterRRSliceByCIDR(msg.Answer, cidrs)
+	msg.Ns = filterRRSliceByCIDR(msg.Ns, cidrs)
+	msg.Extra = filterRRSliceByCIDR(msg.Extra, cidrs)
+	return msg
+}
+
+func filterRRSliceByCIDR(rrs []mdns.RR, cidrs []netip.Prefix) []mdns.RR {
+	if len(rrs) == 0 {
+		return rrs
+	}
+	kept := make([]mdns.RR, 0, len(rrs))
+	for _, rr := range rrs {
 		switch v := rr.(type) {
 		case *mdns.A:
-			if addr, ok := netip.AddrFromSlice(v.A); ok && containsAny(cidrs, addr.Unmap()) {
+			if addr, ok := netip.AddrFromSlice(v.A); ok && containsAny(cidrs, addr.WithZone("").Unmap()) {
 				kept = append(kept, rr)
 			}
 		case *mdns.AAAA:
-			if addr, ok := netip.AddrFromSlice(v.AAAA); ok && containsAny(cidrs, addr.Unmap()) {
+			if addr, ok := netip.AddrFromSlice(v.AAAA); ok && containsAny(cidrs, addr.WithZone("").Unmap()) {
 				kept = append(kept, rr)
 			}
 		default:
 			kept = append(kept, rr)
 		}
 	}
-	msg.Answer = kept
-	return msg
+	return kept
 }
 
 func (r *Responder) appendAddrAnswers(resp *mdns.Msg, q mdns.Question, v4, v6 netip.Addr) {
@@ -511,7 +564,7 @@ func containsAny(cidrs []netip.Prefix, ip netip.Addr) bool {
 	if !ip.IsValid() {
 		return false
 	}
-	ip = ip.Unmap()
+	ip = ip.WithZone("").Unmap()
 	for _, p := range cidrs {
 		if p.Contains(ip) {
 			return true

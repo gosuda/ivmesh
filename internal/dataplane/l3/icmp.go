@@ -5,6 +5,19 @@ import (
 	"net/netip"
 )
 
+var ipv4LimitedBroadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+
+func isEligibleICMPv4Addr(addr netip.Addr) bool {
+	if !addr.IsValid() || !addr.Is4() {
+		return false
+	}
+	u := addr.Unmap()
+	if u.IsMulticast() || u.IsUnspecified() || u == ipv4LimitedBroadcast {
+		return false
+	}
+	return true
+}
+
 // SynthesizeICMPv4FragNeeded builds a local ICMPv4 Destination Unreachable /
 // Fragmentation Needed (Type 3, Code 4) packet advertising nextHopMTU back to
 // the sender of an oversized DF IPv4 packet.
@@ -17,8 +30,17 @@ func SynthesizeICMPv4FragNeeded(dstBuf, origPkt []byte, origInfo PacketInfo, rou
 	if origInfo.IPVersion != 4 || !origInfo.DF {
 		return nil, ErrNotICMPError
 	}
-	// RFC 1122/1812: never send an ICMP error in response to an ICMP error.
-	if origInfo.IsICMPError() {
+	// RFC 1122/1812: never send an ICMP error in response to non-initial IPv4 fragments.
+	if origInfo.FragOffset != 0 || (len(origPkt) >= 8 && (binary.BigEndian.Uint16(origPkt[6:8])&0x1fff) != 0) {
+		return nil, ErrNotICMPError
+	}
+	// RFC 1122/1812: never send an ICMP error in response to ICMP errors or
+	// non-echo ICMP messages (such as Redirect type 5).
+	if origInfo.Proto == ProtoICMP && origInfo.ICMPType != 8 && origInfo.ICMPType != 0 {
+		return nil, ErrNotICMPError
+	}
+	// RFC 1122/1812: never send an ICMP error for multicast/broadcast/unspecified addresses.
+	if !isEligibleICMPv4Addr(origInfo.DstIP) || !isEligibleICMPv4Addr(origInfo.SrcIP) {
 		return nil, ErrNotICMPError
 	}
 	if origInfo.TotalLen < origInfo.IPHeaderLen || origInfo.TotalLen > len(origPkt) {

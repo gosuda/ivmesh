@@ -7,56 +7,455 @@
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-  <header>
-    <h1>ivmesh-control</h1>
-    <span id="status-badge">Ready</span>
-  </header>
-
-  <main>
-    <section class="card">
-      <h2>Admin Sign In / Unlock</h2>
-      <form id="auth-form" autocomplete="off">
-        <label for="admin-secret">Administrator Password or Pre-Auth Secret</label>
-        <div class="secret-wrap">
-          <input id="admin-secret" name="secret" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" data-vkb-input="true" placeholder="Enter secret">
-          <button type="button" class="vkb-toggle" data-vkb-for="admin-secret" aria-label="Toggle secure virtual keyboard" aria-pressed="false" title="Secure virtual keyboard">KB</button>
-        </div>
-        <div id="vkb-panel" class="vkb-panel" hidden>
-          <div class="vkb-toolbar">
-            <button type="button" id="vkb-shuffle" title="Rearrange keys">Shuffle</button>
-            <label class="vkb-auto"><input type="checkbox" id="vkb-auto-shuffle"> Auto-shuffle</label>
-            <button type="button" id="vkb-shift" aria-pressed="false">Shift</button>
-            <button type="button" id="vkb-backspace">Backspace</button>
-            <button type="button" id="vkb-clear">Clear</button>
-            <button type="button" id="vkb-done">Done</button>
+  <div class="app-shell">
+    <aside class="nav-rail" aria-label="Control plane navigation">
+      <div class="energy-rail" aria-hidden="true"></div>
+      <div class="nav-rail-inner">
+        <div class="brand">
+          <svg class="brand-mark" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+            <polygon data-clothoid-svg="true" data-x="2" data-y="2" data-w="20" data-h="20" data-r="6" points="16,2 22,8 22,16 16,22 8,22 2,16 2,8 8,2" fill="currentColor" opacity="0.12"></polygon>
+            <polygon data-clothoid-svg="true" data-x="6" data-y="6" data-w="6" data-h="6" data-r="2" points="6,6 12,6 12,12 6,12"></polygon>
+            <polygon data-clothoid-svg="true" data-x="12" data-y="12" data-w="6" data-h="6" data-r="2" points="12,12 18,12 18,18 12,18"></polygon>
+            <polyline points="12,9 15,9 15,12"></polyline>
+            <polyline points="9,12 9,15 12,15"></polyline>
+          </svg>
+          <div class="brand-text">
+            <span class="brand-name">ivmesh-control</span>
+            <span class="brand-sub">Control plane admin</span>
           </div>
-          <div id="vkb-grid" class="vkb-grid" role="group" aria-label="Secure virtual keyboard"></div>
         </div>
-        <button type="submit">Authenticate</button>
-      </form>
-      <p id="auth-msg" role="status"></p>
-    </section>
 
-    <section class="card">
-      <h2>Pending Node Approvals</h2>
-      <div id="approvals-list">Sign in to inspect pending nodes.</div>
-    </section>
+        <nav class="nav-list" role="tablist" aria-label="Admin sections">
+          <button type="button" class="nav-item clothoid-ctrl active" data-clothoid="12" role="tab" aria-selected="true" data-view="overview" id="tab-overview">
+            <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="7"></rect>
+              <rect x="14" y="3" width="7" height="7"></rect>
+              <rect x="3" y="14" width="7" height="7"></rect>
+              <rect x="14" y="14" width="7" height="7"></rect>
+            </svg>
+            <span>Cluster and meshes</span>
+          </button>
+          <button type="button" class="nav-item clothoid-ctrl" data-clothoid="12" role="tab" aria-selected="false" data-view="nodes" id="tab-nodes">
+            <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <rect x="9" y="3" width="6" height="5"></rect>
+              <rect x="3" y="16" width="6" height="5"></rect>
+              <rect x="15" y="16" width="6" height="5"></rect>
+              <polyline points="12,8 12,12 6,12 6,16"></polyline>
+              <polyline points="12,12 18,12 18,16"></polyline>
+            </svg>
+            <span>Nodes and approvals</span>
+          </button>
+          <button type="button" class="nav-item clothoid-ctrl" data-clothoid="12" role="tab" aria-selected="false" data-view="credentials" id="tab-credentials">
+            <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <polygon points="4,8 8,4 12,8 8,12"></polygon>
+              <polyline points="11,11 20,20"></polyline>
+              <line x1="16" y1="16" x2="19" y2="13"></line>
+              <line x1="18" y1="18" x2="21" y2="15"></line>
+            </svg>
+            <span>Pre-Auth and OIDC</span>
+          </button>
+          <button type="button" class="nav-item clothoid-ctrl" data-clothoid="12" role="tab" aria-selected="false" data-view="policies" id="tab-policies">
+            <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <polygon points="12,3 20,6 20,13 12,21 4,13 4,6"></polygon>
+              <polyline points="8,12 11,15 16,9"></polyline>
+            </svg>
+            <span>Policies and audit</span>
+          </button>
+        </nav>
 
-    <section class="card">
-      <h2>Pre-Auth Keys</h2>
-      <form id="preauth-form" autocomplete="off">
-        <label for="preauth-tags">Tags (comma-separated)</label>
-        <input id="preauth-tags" type="text" autocomplete="off" placeholder="tag:server">
-        <label for="preauth-pass">Key Label / Secret</label>
-        <div class="secret-wrap">
-          <input id="preauth-pass" name="preauth" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" data-vkb-input="true" placeholder="Optional label">
-          <button type="button" class="vkb-toggle" data-vkb-for="preauth-pass" aria-label="Toggle secure virtual keyboard" aria-pressed="false" title="Secure virtual keyboard">KB</button>
+        <div class="rail-footer">
+          <div class="trust-callout clothoid-panel" data-clothoid="14">
+            <div class="trust-heading">
+              <svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                <rect x="5" y="11" width="14" height="10"></rect>
+                <polyline points="8,11 8,5 16,5 16,11"></polyline>
+                <rect x="11" y="15" width="2" height="3" fill="currentColor" stroke="none"></rect>
+              </svg>
+              <span>Offline Root CA isolated</span>
+            </div>
+            <p class="trust-copy">Root signing keys are never unlocked or held on control replicas.</p>
+          </div>
+
+          <div class="theme-switch clothoid-ctrl" data-clothoid="12" role="group" aria-label="Color theme">
+            <button type="button" class="theme-btn clothoid-ctrl" data-clothoid="9" id="theme-light" data-theme-choice="light" aria-pressed="false">
+              <svg class="icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                <polygon data-clothoid-svg="true" data-x="8" data-y="8" data-w="8" data-h="8" data-r="3" points="10,8 14,8 16,10 16,14 14,16 10,16 8,14 8,10"></polygon>
+                <line x1="12" y1="2" x2="12" y2="5"></line>
+                <line x1="12" y1="19" x2="12" y2="22"></line>
+                <line x1="2" y1="12" x2="5" y2="12"></line>
+                <line x1="19" y1="12" x2="22" y2="12"></line>
+              </svg>
+              <span>Light</span>
+            </button>
+            <button type="button" class="theme-btn clothoid-ctrl" data-clothoid="9" id="theme-dark" data-theme-choice="dark" aria-pressed="false">
+              <svg class="icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                <polygon points="14,3 8,6 5,12 8,18 14,21 20,18 14,16 11,12 14,8 20,6"></polygon>
+              </svg>
+              <span>Dark</span>
+            </button>
+          </div>
         </div>
-        <button type="submit">Create Pre-Auth Key</button>
-      </form>
-    </section>
-  </main>
+      </div>
+    </aside>
 
+    <main class="workspace">
+      <header class="workspace-header">
+        <div class="header-title-block">
+          <h1 id="workspace-title">Control cluster and mesh admin</h1>
+          <p class="header-meta" id="cluster-summary">Authenticate an admin session to inspect live VSR cluster state</p>
+        </div>
+        <div class="header-actions">
+          <div class="session-indicator clothoid-ctrl" data-clothoid="11" id="session-indicator" role="status" aria-live="polite">
+            <span class="status-dot" data-clothoid="4" id="session-square" aria-hidden="true"></span>
+            <span id="session-label">Session locked</span>
+          </div>
+          <button type="button" class="btn-tonal clothoid-ctrl" data-clothoid="11" id="btn-refresh">
+            <svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <polyline points="4,10 4,5 20,5 20,9"></polyline>
+              <polyline points="17,7 20,9 22,6"></polyline>
+              <polyline points="20,14 20,19 4,19 4,15"></polyline>
+              <polyline points="2,18 4,15 7,17"></polyline>
+            </svg>
+            <span>Refresh</span>
+          </button>
+          <button type="button" class="btn-tonal clothoid-ctrl hidden" data-clothoid="11" id="btn-logout">Sign out</button>
+        </div>
+      </header>
+
+      <section class="telemetry-grid" aria-label="Cluster health summary">
+        <article class="metric-tile metric-energy clothoid-panel" data-clothoid="18">
+          <div class="metric-label">VSR quorum</div>
+          <div class="metric-value tabular" id="metric-quorum">--</div>
+          <div class="metric-detail tabular" id="metric-quorum-detail">Authentication required</div>
+          <div class="energy-meter" data-clothoid="3" aria-hidden="true">
+            <div class="energy-meter-fill" data-clothoid="3" id="quorum-meter-fill"></div>
+          </div>
+        </article>
+        <article class="metric-tile clothoid-panel" data-clothoid="18">
+          <div class="metric-label">Active meshes</div>
+          <div class="metric-value tabular" id="metric-meshes">--</div>
+          <div class="metric-detail tabular" id="metric-meshes-detail">Authentication required</div>
+        </article>
+        <article class="metric-tile clothoid-panel" data-clothoid="18">
+          <div class="metric-label">Policy epoch</div>
+          <div class="metric-value tabular" id="metric-epoch">--</div>
+          <div class="metric-detail">ML-DSA-87 + Ed448 quorum sealed</div>
+        </article>
+        <article class="metric-tile clothoid-panel" data-clothoid="18">
+          <div class="metric-label">Audit pipeline</div>
+          <div class="metric-value tabular" id="metric-audit">--</div>
+          <div class="metric-detail tabular" id="metric-audit-detail">Authentication required</div>
+        </article>
+      </section>
+
+      <section class="view-section" id="view-overview" role="tabpanel" aria-labelledby="tab-overview">
+        <div class="split-grid">
+          <div class="panel clothoid-panel" data-clothoid="20">
+            <div class="panel-header">
+              <h2>VSR consensus replicas</h2>
+              <span class="panel-meta tabular" id="cluster-id-label">--</span>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Replica</th>
+                    <th scope="col">Role</th>
+                    <th scope="col">Endpoint</th>
+                    <th scope="col">View</th>
+                    <th scope="col">Commit op</th>
+                    <th scope="col">Freshness</th>
+                  </tr>
+                </thead>
+                <tbody id="replicas-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel panel-auth clothoid-panel" data-clothoid="20">
+            <div class="panel-header">
+              <h2>Administrator authentication</h2>
+              <span class="panel-meta">Isolated listener</span>
+            </div>
+            <form id="auth-form" class="stack-form" autocomplete="off">
+              <div class="field">
+                <label for="admin-secret">Administrator passphrase</label>
+                <div class="input-frame secret-field clothoid-ctrl" data-clothoid="12">
+                  <input id="admin-secret" name="secret" type="password" class="clothoid-input" data-clothoid="10.5" autocomplete="current-password" spellcheck="false" autocapitalize="off" placeholder="Enter administrator passphrase" required>
+                  <button type="button" class="secret-reveal clothoid-ctrl" data-clothoid="8" data-reveal-for="admin-secret" aria-label="Show passphrase" aria-pressed="false">
+                    <svg class="icon icon-eye" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                      <polygon points="2,12 7,6 17,6 22,12 17,18 7,18"></polygon>
+                      <polygon data-clothoid-svg="true" data-x="9.5" data-y="9.5" data-w="5" data-h="5" data-r="2.2" points="10,10 14,10 14,14 10,14" fill="currentColor" stroke="none"></polygon>
+                    </svg>
+                    <svg class="icon icon-eye-off hidden" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                      <polygon points="2,12 7,6 17,6 22,12 17,18 7,18"></polygon>
+                      <line x1="3" y1="3" x2="21" y2="21"></line>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn-primary clothoid-ctrl" data-clothoid="12">Authenticate session</button>
+              </div>
+              <p id="auth-msg" class="form-status" role="status" aria-live="polite"></p>
+            </form>
+            <div class="posture-list">
+              <div class="posture-item clothoid-ctrl" data-clothoid="10">
+                <span class="posture-key">Session cookie</span>
+                <span class="posture-val mono">HttpOnly · SameSite=Strict</span>
+              </div>
+              <div class="posture-item clothoid-ctrl" data-clothoid="10">
+                <span class="posture-key">Mutation guard</span>
+                <span class="posture-val mono">X-CSRF-Token · Same-Origin</span>
+              </div>
+              <div class="posture-item clothoid-ctrl" data-clothoid="10">
+                <span class="posture-key">Root CA boundary</span>
+                <span class="posture-val">Offline only, never unlocked here</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel clothoid-panel" data-clothoid="20">
+          <div class="panel-header">
+            <h2>Managed meshes</h2>
+            <span class="panel-meta">Cat-5 hybrid KEM</span>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Mesh ID</th>
+                  <th scope="col">IPv4 / IPv6 CIDRs</th>
+                  <th scope="col">Nodes</th>
+                  <th scope="col">Revision</th>
+                  <th scope="col">Suite</th>
+                </tr>
+              </thead>
+              <tbody id="meshes-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel clothoid-panel" data-clothoid="20">
+          <div class="panel-header">
+            <h2>Pending node approvals</h2>
+            <button type="button" class="btn-link clothoid-ctrl" data-clothoid="9" data-jump="nodes">View all nodes</button>
+          </div>
+          <div id="pending-preview" class="stack-list"></div>
+        </div>
+
+        <div class="panel clothoid-panel" data-clothoid="20">
+          <div class="panel-header">
+            <h2>Recent audit events</h2>
+            <button type="button" class="btn-link clothoid-ctrl" data-clothoid="9" data-jump="policies">Full audit log</button>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Seq</th>
+                  <th scope="col">Timestamp</th>
+                  <th scope="col">Actor</th>
+                  <th scope="col">Action</th>
+                  <th scope="col">Target</th>
+                  <th scope="col">Outcome</th>
+                </tr>
+              </thead>
+              <tbody id="audit-preview-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="view-section hidden" id="view-nodes" role="tabpanel" aria-labelledby="tab-nodes">
+        <div class="panel clothoid-panel" data-clothoid="20">
+          <div class="panel-header">
+            <h2>Mesh nodes and pending approvals</h2>
+            <div class="inline-filter">
+              <label for="node-filter" class="sr-only">Filter nodes</label>
+              <div class="input-frame clothoid-ctrl" data-clothoid="12">
+                <input id="node-filter" type="search" class="clothoid-input" data-clothoid="10.5" placeholder="Filter by hostname, node ID, or mesh" autocomplete="off">
+              </div>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Hostname</th>
+                  <th scope="col">Node ID</th>
+                  <th scope="col">Mesh</th>
+                  <th scope="col">Mesh IP</th>
+                  <th scope="col">Tags</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="nodes-tbody"></tbody>
+            </table>
+          </div>
+          <p id="nodes-msg" class="form-status" role="status" aria-live="polite"></p>
+        </div>
+      </section>
+
+      <section class="view-section hidden" id="view-credentials" role="tabpanel" aria-labelledby="tab-credentials">
+        <div class="split-grid">
+          <div class="panel clothoid-panel" data-clothoid="20">
+            <div class="panel-header">
+              <h2>Create Pre-Auth key</h2>
+              <span class="panel-meta">Node enrollment</span>
+            </div>
+            <form id="preauth-form" class="stack-form" autocomplete="off">
+              <div class="field">
+                <label for="preauth-mesh">Target mesh</label>
+                <div class="input-frame clothoid-ctrl" data-clothoid="12">
+                  <input id="preauth-mesh" name="meshId" type="text" class="clothoid-input" data-clothoid="10.5" value="mesh-prod-core" autocomplete="off" required>
+                </div>
+              </div>
+              <div class="field">
+                <label for="preauth-tags">Enrollment tags (comma-separated)</label>
+                <div class="input-frame clothoid-ctrl" data-clothoid="12">
+                  <input id="preauth-tags" name="tags" type="text" class="clothoid-input" data-clothoid="10.5" placeholder="tag:server, tag:compute" autocomplete="off">
+                </div>
+              </div>
+              <div class="field">
+                <label for="preauth-secret">Pre-Auth key secret or seed</label>
+                <div class="input-frame secret-field clothoid-ctrl" data-clothoid="12">
+                  <input id="preauth-secret" name="secret" type="password" class="clothoid-input" data-clothoid="10.5" autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="Enter Pre-Auth key secret">
+                  <button type="button" class="secret-reveal clothoid-ctrl" data-clothoid="8" data-reveal-for="preauth-secret" aria-label="Show Pre-Auth secret" aria-pressed="false">
+                    <svg class="icon icon-eye" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                      <polygon points="2,12 7,6 17,6 22,12 17,18 7,18"></polygon>
+                      <polygon data-clothoid-svg="true" data-x="9.5" data-y="9.5" data-w="5" data-h="5" data-r="2.2" points="10,10 14,10 14,14 10,14" fill="currentColor" stroke="none"></polygon>
+                    </svg>
+                    <svg class="icon icon-eye-off hidden" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                      <polygon points="2,12 7,6 17,6 22,12 17,18 7,18"></polygon>
+                      <line x1="3" y1="3" x2="21" y2="21"></line>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn-primary clothoid-ctrl" data-clothoid="12">Create Pre-Auth key</button>
+              </div>
+              <p id="preauth-msg" class="form-status" role="status" aria-live="polite"></p>
+            </form>
+          </div>
+
+          <div class="panel clothoid-panel" data-clothoid="20">
+            <div class="panel-header">
+              <h2>OIDC enrollment provider</h2>
+              <span class="panel-meta">PKCE enforced</span>
+            </div>
+            <form id="oidc-form" class="stack-form" autocomplete="off">
+              <div class="field">
+                <label for="oidc-issuer">Issuer URL</label>
+                <div class="input-frame clothoid-ctrl" data-clothoid="12">
+                  <input id="oidc-issuer" name="issuer" type="text" class="clothoid-input" data-clothoid="10.5" autocomplete="off" spellcheck="false" required>
+                </div>
+              </div>
+              <div class="field">
+                <label for="oidc-client-id">Client ID</label>
+                <div class="input-frame clothoid-ctrl" data-clothoid="12">
+                  <input id="oidc-client-id" name="clientId" type="text" class="clothoid-input" data-clothoid="10.5" autocomplete="off" spellcheck="false" required>
+                </div>
+              </div>
+              <div class="field">
+                <label for="oidc-client-secret">OIDC client secret</label>
+                <div class="input-frame secret-field clothoid-ctrl" data-clothoid="12">
+                  <input id="oidc-client-secret" name="clientSecret" type="password" class="clothoid-input" data-clothoid="10.5" autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="Enter new OIDC client secret">
+                  <button type="button" class="secret-reveal clothoid-ctrl" data-clothoid="8" data-reveal-for="oidc-client-secret" aria-label="Show OIDC client secret" aria-pressed="false">
+                    <svg class="icon icon-eye" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                      <polygon points="2,12 7,6 17,6 22,12 17,18 7,18"></polygon>
+                      <polygon data-clothoid-svg="true" data-x="9.5" data-y="9.5" data-w="5" data-h="5" data-r="2.2" points="10,10 14,10 14,14 10,14" fill="currentColor" stroke="none"></polygon>
+                    </svg>
+                    <svg class="icon icon-eye-off hidden" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                      <polygon points="2,12 7,6 17,6 22,12 17,18 7,18"></polygon>
+                      <line x1="3" y1="3" x2="21" y2="21"></line>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn-primary clothoid-ctrl" data-clothoid="12">Save OIDC settings</button>
+              </div>
+              <p id="oidc-msg" class="form-status" role="status" aria-live="polite"></p>
+            </form>
+          </div>
+        </div>
+
+        <div class="panel clothoid-panel" data-clothoid="20">
+          <div class="panel-header">
+            <h2>Active Pre-Auth keys</h2>
+            <span class="panel-meta">Secret values never echoed</span>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Key ID</th>
+                  <th scope="col">Mesh</th>
+                  <th scope="col">Tags</th>
+                  <th scope="col">Scope</th>
+                  <th scope="col">Expires</th>
+                  <th scope="col">Status</th>
+                </tr>
+              </thead>
+              <tbody id="preauth-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="view-section hidden" id="view-policies" role="tabpanel" aria-labelledby="tab-policies">
+        <div class="panel clothoid-panel" data-clothoid="20">
+          <div class="panel-header">
+            <h2>Sealed mesh policy rules</h2>
+            <span class="panel-meta tabular" id="policy-epoch-label">Epoch --</span>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Rule</th>
+                  <th scope="col">Mesh</th>
+                  <th scope="col">Source</th>
+                  <th scope="col">Destination</th>
+                  <th scope="col">Ports</th>
+                  <th scope="col">Action</th>
+                </tr>
+              </thead>
+              <tbody id="policies-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel clothoid-panel" data-clothoid="20">
+          <div class="panel-header">
+            <h2>Control plane audit log</h2>
+            <span class="panel-meta">Idempotent async sink</span>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Seq</th>
+                  <th scope="col">Timestamp</th>
+                  <th scope="col">Actor</th>
+                  <th scope="col">Action</th>
+                  <th scope="col">Target</th>
+                  <th scope="col">Outcome</th>
+                </tr>
+              </thead>
+              <tbody id="audit-full-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/clothoid.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

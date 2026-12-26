@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	mdns "github.com/miekg/dns"
+
 	"gosuda.org/ivmesh/internal/crypto/kem"
 	"gosuda.org/ivmesh/internal/crypto/psk"
 	"gosuda.org/ivmesh/internal/crypto/sign"
@@ -149,5 +151,84 @@ func TestMDNSAdvertiseAndBrowseDiscovery(t *testing.T) {
 	}
 	if got.Endpoint() != "192.168.1.50:41234" {
 		t.Fatalf("unexpected endpoint: %s", got.Endpoint())
+	}
+}
+
+func TestMDNSParseRejectsSpoofedAddrsMixedRecordsAndOversizedTXT(t *testing.T) {
+	// 1. Reject loopback, multicast, unspecified, IMDS, and public internet addresses.
+	for _, badIP := range []string{"127.0.0.1", "8.8.8.8", "224.0.0.251", "0.0.0.0", "169.254.169.254", "::1", "2606:4700:4700::1111"} {
+		raw, err := BuildMDNSAnnouncement(DiscoveryRecord{
+			Instance: "spoof-node",
+			MeshID:   "ops",
+			NodeID:   "deadbeef",
+			Addr:     netip.MustParseAddr(badIP),
+			Port:     41234,
+		})
+		if err != nil {
+			t.Fatalf("BuildMDNSAnnouncement(%s): %v", badIP, err)
+		}
+		if rec, ok := ParseMDNSAnnouncement(raw); ok {
+			t.Fatalf("expected disallowed addr %s to be rejected, got %+v", badIP, rec)
+		}
+	}
+
+	// 2. Do not mix fields across distinct instance FQDNs in one packet.
+	msg := new(mdns.Msg)
+	msg.Response = true
+	msg.Answer = []mdns.RR{
+		&mdns.PTR{
+			Hdr: mdns.RR_Header{Name: MDNSServiceName, Rrtype: mdns.TypePTR, Class: mdns.ClassINET, Ttl: 120},
+			Ptr: "node-a." + MDNSServiceName,
+		},
+		&mdns.SRV{
+			Hdr:    mdns.RR_Header{Name: "node-a." + MDNSServiceName, Rrtype: mdns.TypeSRV, Class: mdns.ClassINET, Ttl: 120},
+			Port:   40001,
+			Target: "node-a.local.",
+		},
+		// TXT belongs to node-b, NOT node-a!
+		&mdns.TXT{
+			Hdr: mdns.RR_Header{Name: "node-b." + MDNSServiceName, Rrtype: mdns.TypeTXT, Class: mdns.ClassINET, Ttl: 120},
+			Txt: []string{"mesh=other-mesh", "node=node-b-id"},
+		},
+	}
+	msg.Extra = []mdns.RR{
+		&mdns.A{
+			Hdr: mdns.RR_Header{Name: "node-a.local.", Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 120},
+			A:   net.ParseIP("192.168.1.20"),
+		},
+	}
+	raw, err := msg.Pack()
+	if err != nil {
+		t.Fatalf("pack mixed msg: %v", err)
+	}
+	got, ok := ParseMDNSAnnouncement(raw)
+	if !ok {
+		t.Fatal("expected valid node-a record to parse")
+	}
+	if got.MeshID != "" || got.NodeID != "" {
+		t.Fatalf("fields from node-b TXT leaked into node-a record: %+v", got)
+	}
+
+	// 3. Reject excessive TXT entries.
+	manyTXT := make([]string, maxMDNSTXTEntries+1)
+	for i := range manyTXT {
+		manyTXT[i] = "k=v"
+	}
+	badTXT := new(mdns.Msg)
+	badTXT.Response = true
+	badTXT.Answer = []mdns.RR{
+		&mdns.PTR{Hdr: mdns.RR_Header{Name: MDNSServiceName, Rrtype: mdns.TypePTR, Class: mdns.ClassINET, Ttl: 120}, Ptr: "bad." + MDNSServiceName},
+		&mdns.SRV{Hdr: mdns.RR_Header{Name: "bad." + MDNSServiceName, Rrtype: mdns.TypeSRV, Class: mdns.ClassINET, Ttl: 120}, Port: 40002, Target: "bad.local."},
+		&mdns.TXT{Hdr: mdns.RR_Header{Name: "bad." + MDNSServiceName, Rrtype: mdns.TypeTXT, Class: mdns.ClassINET, Ttl: 120}, Txt: manyTXT},
+	}
+	badTXT.Extra = []mdns.RR{
+		&mdns.A{Hdr: mdns.RR_Header{Name: "bad.local.", Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 120}, A: net.ParseIP("192.168.1.21")},
+	}
+	rawBadTXT, err := badTXT.Pack()
+	if err != nil {
+		t.Fatalf("pack bad TXT msg: %v", err)
+	}
+	if rec, ok := ParseMDNSAnnouncement(rawBadTXT); ok {
+		t.Fatalf("expected oversized TXT entry count to be rejected, got %+v", rec)
 	}
 }

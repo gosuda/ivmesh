@@ -97,6 +97,7 @@ type PacketInfo struct {
 	TotalLen    int
 	DF          bool
 	IsFragment  bool
+	FragOffset  uint16
 	TCPFlags    uint8
 	ICMPType    uint8
 	ICMPCode    uint8
@@ -149,6 +150,7 @@ func parseIPv4(pkt []byte) (PacketInfo, error) {
 		TotalLen:    totalLen,
 		DF:          df,
 		IsFragment:  fragOffset != 0 || moreFrags,
+		FragOffset:  fragOffset,
 	}
 
 	// Non-initial fragments do not carry an L4 header.
@@ -179,6 +181,7 @@ func parseIPv6(pkt []byte) (PacketInfo, error) {
 	offset := 40
 	isFrag := false
 	nonInitialFrag := false
+	var fragOffset uint16
 
 	// Walk standard IPv6 extension headers with a strict loop bound.
 	for range 8 {
@@ -203,6 +206,7 @@ func parseIPv6(pkt []byte) (PacketInfo, error) {
 			isFrag = fragOff != 0 || more
 			if fragOff != 0 {
 				nonInitialFrag = true
+				fragOffset = fragOff
 			}
 			nextHdr = pkt[offset]
 			offset += 8
@@ -210,6 +214,7 @@ func parseIPv6(pkt []byte) (PacketInfo, error) {
 			goto doneExt
 		}
 	}
+	return PacketInfo{}, ErrMalformedIPHeader
 doneExt:
 	info := PacketInfo{
 		IPVersion:   6,
@@ -220,6 +225,7 @@ doneExt:
 		TotalLen:    totalLen,
 		DF:          true, // IPv6 never fragments in transit
 		IsFragment:  isFrag,
+		FragOffset:  fragOffset,
 	}
 	if nonInitialFrag || nextHdr == ipv6NextNoNextHdr {
 		return info, nil
@@ -354,6 +360,7 @@ func ParseICMPErrorEmbedded(pkt []byte, outer PacketInfo) (PacketInfo, bool) {
 				goto doneEmbExt
 			}
 		}
+		return PacketInfo{}, false
 	doneEmbExt:
 		inner := PacketInfo{
 			IPVersion:   6,

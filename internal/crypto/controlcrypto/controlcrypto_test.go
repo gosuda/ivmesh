@@ -92,3 +92,85 @@ func TestControlCryptoDirectionsAndAADBinding(t *testing.T) {
 		}
 	}
 }
+
+func TestControlCryptoSecurityRegressions(t *testing.T) {
+	var sid [SessionIDSize]byte
+	_, _ = rand.Read(sid[:])
+
+	// 1. Short/empty masterSecret rejected.
+	if _, err := NewSession(sid, aead.SuiteAES256GCM, nil, AuthModeNode, false); !errors.Is(err, ErrInvalidMasterSecret) {
+		t.Fatalf("expected ErrInvalidMasterSecret on nil secret, got %v", err)
+	}
+	if _, err := NewSession(sid, aead.SuiteAES256GCM, make([]byte, 31), AuthModeNode, false); !errors.Is(err, ErrInvalidMasterSecret) {
+		t.Fatalf("expected ErrInvalidMasterSecret on 31B secret, got %v", err)
+	}
+
+	ms := make([]byte, 64)
+	_, _ = rand.Read(ms)
+	cli, err := NewSession(sid, aead.SuiteAES256GCM, ms, AuthModeNode, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewSession(sid, aead.SuiteAES256GCM, ms, AuthModeNode, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	defer srv.Close()
+
+	// 2. Client OpenStreamCipher rejects unknown/mismatched streamReqSeq.
+	if _, err := cli.OpenStreamCipher("/ivmesh.v1alpha1.ControlService/Sync", 99); !errors.Is(err, ErrInvalidReqSeq) {
+		t.Fatalf("expected ErrInvalidReqSeq for unknown reqSeq, got %v", err)
+	}
+	req, err := cli.SealC2S("/ivmesh.v1alpha1.ControlService/Sync", []byte("sub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.OpenStreamCipher("/other/proc", req.Seq); !errors.Is(err, ErrInvalidReqSeq) {
+		t.Fatalf("expected ErrInvalidReqSeq for wrong procedure, got %v", err)
+	}
+	cStream, err := cli.OpenStreamCipher("/ivmesh.v1alpha1.ControlService/Sync", req.Seq)
+	if err != nil {
+		t.Fatalf("OpenStreamCipher valid: %v", err)
+	}
+	// Cache hit with mismatched procedure rejected.
+	if _, err := cli.OpenStreamCipher("/other/proc", req.Seq); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("expected ErrAuthFailed on cache-hit procedure mismatch, got %v", err)
+	}
+
+	// 3. StreamCipher.Close removes entry from parent map.
+	sStream, err := srv.OpenStreamCipher("/ivmesh.v1alpha1.ControlService/Sync", req.Seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sStream.Close()
+	srv.mu.Lock()
+	_, stillPresent := srv.streams[req.Seq]
+	srv.mu.Unlock()
+	if stillPresent {
+		t.Fatal("closed StreamCipher remained in parent streams map")
+	}
+
+	// 4. StreamCipher enforces MaxSessionDuration and MaxSessionFrames on Seal and Open.
+	cStream.expiresAt = cStream.expiresAt.Add(-2 * MaxSessionDuration)
+	if _, err := cStream.Seal([]byte("expired")); !errors.Is(err, ErrControlSessionExpired) {
+		t.Fatalf("expected ErrControlSessionExpired on expired stream Seal, got %v", err)
+	}
+	if _, err := cStream.Open(EncryptedFrame{SessionID: sid, Seq: 0}); !errors.Is(err, ErrControlSessionExpired) {
+		t.Fatalf("expected ErrControlSessionExpired on expired stream Open, got %v", err)
+	}
+	cStream.expiresAt = cStream.expiresAt.Add(4 * MaxSessionDuration)
+	cStream.nextSeq = MaxSessionFrames
+	if _, err := cStream.Open(EncryptedFrame{SessionID: sid, Seq: MaxSessionFrames}); !errors.Is(err, ErrControlSessionExpired) {
+		t.Fatalf("expected ErrControlSessionExpired on MaxSessionFrames Open, got %v", err)
+	}
+	cStream.Close()
+
+	// 5. Server C2S receive count trips MaxSessionFrames expiry.
+	srv.mu.Lock()
+	srv.c2sRxCount = MaxSessionFrames
+	srv.mu.Unlock()
+	if !srv.IsExpired(srv.createdAt) {
+		t.Fatal("expected server session expired when c2sRxCount reaches MaxSessionFrames")
+	}
+}

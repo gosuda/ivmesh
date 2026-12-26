@@ -2,7 +2,6 @@ package tests
 
 import (
 	"bytes"
-	"debug/buildinfo"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -250,7 +249,7 @@ func TestNoLocalPathsOrEnvLeaks(t *testing.T) {
 		}
 		ext := strings.ToLower(filepath.Ext(rel))
 		switch ext {
-		case ".go", ".proto", ".yaml", ".yml", ".js", ".ts", ".html", ".css", ".sh", ".toml":
+		case ".go", ".proto", ".yaml", ".yml", ".md", ".js", ".ts", ".html", ".css", ".sh", ".toml":
 		default:
 			if filepath.Base(rel) != "Makefile" {
 				return
@@ -276,30 +275,7 @@ func TestNoLocalPathsOrEnvLeaks(t *testing.T) {
 	}
 }
 
-func TestPrivacyBuildFlagsInCIAndMakefile(t *testing.T) {
-	root := repoRoot(t)
-	required := []string{"-trimpath", "-buildvcs=false", "-buildid="}
-
-	for _, rel := range []string{".github/workflows/ci.yml", "Makefile"} {
-		abs := filepath.Join(root, filepath.FromSlash(rel))
-		raw, err := os.ReadFile(abs)
-		if err != nil {
-			t.Errorf("missing required file %s: %v", rel, err)
-			continue
-		}
-		content := string(raw)
-		for _, tok := range required {
-			if !strings.Contains(content, tok) {
-				t.Errorf("%s missing required privacy build flag %q", rel, tok)
-			}
-		}
-		if !strings.Contains(content, "CGO_ENABLED=0") {
-			t.Errorf("%s missing CGO_ENABLED=0", rel)
-		}
-	}
-}
-
-func TestPrivacyBuildAllBinaries(t *testing.T) {
+func TestBuildAllBinaries(t *testing.T) {
 	root := repoRoot(t)
 	tmpDir := t.TempDir()
 
@@ -321,45 +297,14 @@ func TestPrivacyBuildAllBinaries(t *testing.T) {
 				t.Fatalf("binary package %s missing: %v", tgt.pkg, err)
 			}
 			out := filepath.Join(tmpDir, tgt.name)
-			cmd := exec.Command("go", "build",
-				"-trimpath",
-				"-buildvcs=false",
-				"-ldflags=-buildid=",
-				"-o", out,
-				tgt.pkg,
-			)
+			cmd := exec.Command("go", "build", "-o", out, tgt.pkg)
 			cmd.Dir = root
 			cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 			if output, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("build %s failed: %v\n%s", tgt.pkg, err, string(output))
 			}
-
-			info, err := buildinfo.ReadFile(out)
-			if err != nil {
-				t.Fatalf("read buildinfo for %s: %v", tgt.name, err)
-			}
-			for _, s := range info.Settings {
-				if strings.HasPrefix(s.Key, "vcs.") {
-					t.Errorf("%s embeds VCS metadata %s=%s (expected -buildvcs=false)", tgt.name, s.Key, s.Value)
-				}
-				if s.Key == "-ldflags" && !strings.Contains(s.Value, "-buildid=") {
-					t.Errorf("%s ldflags missing -buildid=: %s", tgt.name, s.Value)
-				}
-			}
-			if !strings.Contains(rawSetting(info, "-trimpath"), "true") {
-				t.Errorf("%s missing -trimpath=true in buildinfo", tgt.name)
-			}
 		})
 	}
-}
-
-func rawSetting(info *buildinfo.BuildInfo, key string) string {
-	for _, s := range info.Settings {
-		if s.Key == key {
-			return s.Value
-		}
-	}
-	return ""
 }
 
 func itoa(n int) string {

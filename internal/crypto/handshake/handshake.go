@@ -11,13 +11,14 @@ import (
 	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"time"
 
+	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
 	"gosuda.org/ivmesh/internal/crypto/aead"
 	"gosuda.org/ivmesh/internal/crypto/cert"
 	"gosuda.org/ivmesh/internal/crypto/envelope"
@@ -80,6 +81,10 @@ var (
 	ErrInvalidSessionID = errors.New("handshake: invalid session index")
 	// ErrPeerCertExpired indicates the peer certificate expired before rekey completion.
 	ErrPeerCertExpired = errors.New("handshake: peer cert expired")
+	// ErrRekeyCommitDropped indicates RekeyCommit was not received after RekeyResp was sent.
+	ErrRekeyCommitDropped = errors.New("handshake: rekey commit not received")
+	// ErrMalformedWireFrame indicates a port-1 vtprotobuf frame failed validation.
+	ErrMalformedWireFrame = errors.New("handshake: malformed wire frame")
 )
 
 // ShouldKeepDial resolves simultaneous-dial glare by keeping the stream initiated
@@ -180,6 +185,8 @@ type RekeyResp struct {
 	CTPQ             []byte         `json:"ct_pq,omitempty"`
 	NewSessionIDR    uint32         `json:"new_session_id_r"`
 	UpdatedNodeCertR *cert.NodeCert `json:"updated_node_cert_r,omitempty"`
+	CRLEpoch         uint64         `json:"crl_epoch"`
+	CRLDigest        [32]byte       `json:"crl_digest"`
 	ConfirmR         [32]byte       `json:"confirm_r"`
 }
 
@@ -196,12 +203,550 @@ type CRLSyncResp struct {
 	CRL *cert.CRL `json:"crl"`
 }
 
+func encodeQuorumSigs(sigs []cert.QuorumSignature) []*v1alpha1.QuorumSignature {
+	if len(sigs) == 0 {
+		return nil
+	}
+	out := make([]*v1alpha1.QuorumSignature, len(sigs))
+	for i, s := range sigs {
+		out[i] = &v1alpha1.QuorumSignature{
+			SignerReplicaId: []byte(s.SignerReplicaID),
+			SignSuiteId:     uint32(s.SuiteID),
+			Signature:       s.Signature,
+		}
+	}
+	return out
+}
+
+func decodeQuorumSigs(sigs []*v1alpha1.QuorumSignature) ([]cert.QuorumSignature, error) {
+	if len(sigs) == 0 {
+		return nil, nil
+	}
+	if len(sigs) > 64 {
+		return nil, ErrMalformedWireFrame
+	}
+	out := make([]cert.QuorumSignature, len(sigs))
+	for i, s := range sigs {
+		if s == nil || s.SignSuiteId > 0xffff {
+			return nil, ErrMalformedWireFrame
+		}
+		out[i] = cert.QuorumSignature{
+			SignerReplicaID: string(s.SignerReplicaId),
+			SuiteID:         uint16(s.SignSuiteId),
+			Signature:       s.Signature,
+		}
+	}
+	return out, nil
+}
+
+func encodeSignedNodeCert(nc *cert.NodeCert) *v1alpha1.SignedNodeCert {
+	if nc == nil {
+		return nil
+	}
+	return &v1alpha1.SignedNodeCert{
+		BodyBytes:        nc.SigningBytes(),
+		QuorumSignatures: encodeQuorumSigs(nc.QuorumSigs),
+	}
+}
+
+func decodeSignedNodeCert(snc *v1alpha1.SignedNodeCert) (*cert.NodeCert, error) {
+	if snc == nil {
+		return nil, nil
+	}
+	nc, err := cert.UnmarshalNodeCertBody(snc.BodyBytes)
+	if err != nil {
+		return nil, err
+	}
+	sigs, err := decodeQuorumSigs(snc.QuorumSignatures)
+	if err != nil {
+		return nil, err
+	}
+	nc.QuorumSigs = sigs
+	return nc, nil
+}
+
+func encodeSignedCRL(c *cert.CRL) *v1alpha1.SignedCRL {
+	if c == nil {
+		return nil
+	}
+	return &v1alpha1.SignedCRL{
+		BodyBytes:        c.SigningBytes(),
+		QuorumSignatures: encodeQuorumSigs(c.QuorumSigs),
+	}
+}
+
+func decodeSignedCRL(sc *v1alpha1.SignedCRL) (*cert.CRL, error) {
+	if sc == nil {
+		return nil, nil
+	}
+	c, err := cert.UnmarshalCRLBody(sc.BodyBytes)
+	if err != nil {
+		return nil, err
+	}
+	sigs, err := decodeQuorumSigs(sc.QuorumSignatures)
+	if err != nil {
+		return nil, err
+	}
+	c.QuorumSigs = sigs
+	return c, nil
+}
+
+func encodePSKMeta(raw [25]byte) *v1alpha1.PskMeta {
+	fp := make([]byte, 16)
+	copy(fp, raw[9:25])
+	return &v1alpha1.PskMeta{
+		Mode:        uint32(raw[0]),
+		Epoch:       binary.BigEndian.Uint64(raw[1:9]),
+		Fingerprint: fp,
+	}
+}
+
+func decodePSKMeta(pm *v1alpha1.PskMeta) ([25]byte, error) {
+	var out [25]byte
+	if pm == nil {
+		return out, nil
+	}
+	if pm.Mode > 0xff {
+		return out, ErrMalformedWireFrame
+	}
+	if len(pm.Fingerprint) != 0 && len(pm.Fingerprint) != 16 {
+		return out, ErrMalformedWireFrame
+	}
+	out[0] = uint8(pm.Mode)
+	binary.BigEndian.PutUint64(out[1:9], pm.Epoch)
+	copy(out[9:25], pm.Fingerprint)
+	return out, nil
+}
+
+func copyDigest32(in []byte) ([32]byte, error) {
+	var out [32]byte
+	if len(in) == 0 {
+		return out, nil
+	}
+	if len(in) != 32 {
+		return out, ErrMalformedWireFrame
+	}
+	copy(out[:], in)
+	return out, nil
+}
+
+func copyExact32(in []byte) ([32]byte, error) {
+	var out [32]byte
+	if len(in) != 32 {
+		return out, ErrMalformedWireFrame
+	}
+	copy(out[:], in)
+	return out, nil
+}
+
+func copyExact64(in []byte) ([64]byte, error) {
+	var out [64]byte
+	if len(in) != 64 {
+		return out, ErrMalformedWireFrame
+	}
+	copy(out[:], in)
+	return out, nil
+}
+
+func copyNodeID(in []byte) ([cert.NodeIDSize]byte, error) {
+	var out [cert.NodeIDSize]byte
+	if len(in) != cert.NodeIDSize {
+		return out, ErrMalformedWireFrame
+	}
+	copy(out[:], in)
+	return out, nil
+}
+
+func toProtoFrame(msgType uint8, v any) (*v1alpha1.PeerStreamFrame, error) {
+	switch msgType {
+	case MsgHandshakeInit:
+		m, ok := v.(*HandshakeInit)
+		if !ok || m == nil {
+			return nil, ErrMalformedWireFrame
+		}
+		offered := make([]uint32, len(m.OfferedAEADs))
+		for i, id := range m.OfferedAEADs {
+			offered[i] = uint32(id)
+		}
+		var digest []byte
+		if m.CRLDigest != ([32]byte{}) {
+			digest = append([]byte(nil), m.CRLDigest[:]...)
+		}
+		return &v1alpha1.PeerStreamFrame{
+			Payload: &v1alpha1.PeerStreamFrame_HandshakeInit{
+				HandshakeInit: &v1alpha1.HandshakeInit{
+					ProtocolVersion:   uint32(m.ProtocolVersion),
+					MeshId:            m.MeshID,
+					KemSuiteId:        uint32(m.KEMSuiteID),
+					OfferedAeads:      offered,
+					EphemPubClassical: m.EphemPubC,
+					EphemPubPq:        m.EphemPubPQ,
+					SessionIdI:        m.SessionIDI,
+					NodeCertI:         encodeSignedNodeCert(m.NodeCertI),
+					CrlEpoch:          m.CRLEpoch,
+					PskMeta:           encodePSKMeta(m.PSKMeta),
+					CrlDigest:         digest,
+				},
+			},
+		}, nil
+	case MsgHandshakeResp:
+		m, ok := v.(*HandshakeResp)
+		if !ok || m == nil {
+			return nil, ErrMalformedWireFrame
+		}
+		var digest []byte
+		if m.CRLDigest != ([32]byte{}) {
+			digest = append([]byte(nil), m.CRLDigest[:]...)
+		}
+		return &v1alpha1.PeerStreamFrame{
+			Payload: &v1alpha1.PeerStreamFrame_HandshakeResp{
+				HandshakeResp: &v1alpha1.HandshakeResp{
+					SelectedAead:        uint32(m.SelectedAEAD),
+					PskApplied:          uint32(m.PSKApplied),
+					CiphertextClassical: m.CTClassical,
+					CiphertextPq:        m.CTPQ,
+					SessionIdR:          m.SessionIDR,
+					NodeCertR:           encodeSignedNodeCert(m.NodeCertR),
+					ResponderSignature:  m.Signature,
+					ConfirmR:            append([]byte(nil), m.ConfirmR[:]...),
+					CrlEpoch:            m.CRLEpoch,
+					CrlDigest:           digest,
+				},
+			},
+		}, nil
+	case MsgHandshakeCommit:
+		m, ok := v.(*HandshakeCommit)
+		if !ok || m == nil {
+			return nil, ErrMalformedWireFrame
+		}
+		return &v1alpha1.PeerStreamFrame{
+			Payload: &v1alpha1.PeerStreamFrame_HandshakeCommit{
+				HandshakeCommit: &v1alpha1.HandshakeCommit{
+					InitiatorSignature: m.Signature,
+					ConfirmI:           append([]byte(nil), m.ConfirmI[:]...),
+				},
+			},
+		}, nil
+	case MsgRekeyInit:
+		m, ok := v.(*RekeyInit)
+		if !ok || m == nil {
+			return nil, ErrMalformedWireFrame
+		}
+		var digest []byte
+		if m.CRLDigest != ([32]byte{}) {
+			digest = append([]byte(nil), m.CRLDigest[:]...)
+		}
+		return &v1alpha1.PeerStreamFrame{
+			Payload: &v1alpha1.PeerStreamFrame_RekeyInit{
+				RekeyInit: &v1alpha1.RekeyInit{
+					SenderNodeId:          append([]byte(nil), m.SenderNodeID[:]...),
+					ReceiverNodeId:        append([]byte(nil), m.ReceiverNodeID[:]...),
+					PrevLocalRxSessionId:  m.PrevLocalRxSessionID,
+					PrevRemoteRxSessionId: m.PrevRemoteRxSessionID,
+					RekeyEpoch:            m.RekeyEpoch,
+					NewSessionIdI:         m.NewSessionIDI,
+					EphemPubClassical:     m.EphemPubC,
+					EphemPubPq:            m.EphemPubPQ,
+					PskMeta:               encodePSKMeta(m.PSKMeta),
+					UpdatedNodeCertI:      encodeSignedNodeCert(m.UpdatedNodeCertI),
+					CrlEpoch:              m.CRLEpoch,
+					AuthMac:               append([]byte(nil), m.MAC[:]...),
+					CrlDigest:             digest,
+				},
+			},
+		}, nil
+	case MsgRekeyResp:
+		m, ok := v.(*RekeyResp)
+		if !ok || m == nil {
+			return nil, ErrMalformedWireFrame
+		}
+		var digest []byte
+		if m.CRLDigest != ([32]byte{}) {
+			digest = append([]byte(nil), m.CRLDigest[:]...)
+		}
+		return &v1alpha1.PeerStreamFrame{
+			Payload: &v1alpha1.PeerStreamFrame_RekeyResp{
+				RekeyResp: &v1alpha1.RekeyResp{
+					CiphertextClassical: m.CTClassical,
+					CiphertextPq:        m.CTPQ,
+					NewSessionIdR:       m.NewSessionIDR,
+					UpdatedNodeCertR:    encodeSignedNodeCert(m.UpdatedNodeCertR),
+					ConfirmR:            append([]byte(nil), m.ConfirmR[:]...),
+					CrlEpoch:            m.CRLEpoch,
+					CrlDigest:           digest,
+				},
+			},
+		}, nil
+	case MsgRekeyCommit:
+		m, ok := v.(*RekeyCommit)
+		if !ok || m == nil {
+			return nil, ErrMalformedWireFrame
+		}
+		return &v1alpha1.PeerStreamFrame{
+			Payload: &v1alpha1.PeerStreamFrame_RekeyCommit{
+				RekeyCommit: &v1alpha1.RekeyCommit{
+					ConfirmI: append([]byte(nil), m.ConfirmI[:]...),
+				},
+			},
+		}, nil
+	case MsgCRLSyncReq:
+		m, ok := v.(*CRLSyncReq)
+		if !ok || m == nil {
+			return nil, ErrMalformedWireFrame
+		}
+		return &v1alpha1.PeerStreamFrame{
+			Payload: &v1alpha1.PeerStreamFrame_CrlSyncReq{
+				CrlSyncReq: &v1alpha1.CRLSyncReq{
+					MeshId:        m.MeshID,
+					KnownCrlEpoch: m.HaveEpoch,
+				},
+			},
+		}, nil
+	case MsgCRLSyncResp:
+		m, ok := v.(*CRLSyncResp)
+		if !ok || m == nil {
+			return nil, ErrMalformedWireFrame
+		}
+		return &v1alpha1.PeerStreamFrame{
+			Payload: &v1alpha1.PeerStreamFrame_CrlSyncResp{
+				CrlSyncResp: &v1alpha1.CRLSyncResp{
+					Crl: encodeSignedCRL(m.CRL),
+				},
+			},
+		}, nil
+	default:
+		return nil, ErrUnexpectedMessage
+	}
+}
+
+func fromProtoFrame(wantType uint8, frame *v1alpha1.PeerStreamFrame, out any) error {
+	if frame == nil {
+		return ErrMalformedWireFrame
+	}
+	switch wantType {
+	case MsgHandshakeInit:
+		p := frame.GetHandshakeInit()
+		dst, ok := out.(*HandshakeInit)
+		if p == nil || !ok || dst == nil {
+			return ErrUnexpectedMessage
+		}
+		if p.ProtocolVersion > 0xffff || p.KemSuiteId > 0xffff || len(p.OfferedAeads) > 32 {
+			return ErrMalformedWireFrame
+		}
+		offered := make([]uint16, len(p.OfferedAeads))
+		for i, a := range p.OfferedAeads {
+			if a > 0xffff {
+				return ErrMalformedWireFrame
+			}
+			offered[i] = uint16(a)
+		}
+		nc, err := decodeSignedNodeCert(p.NodeCertI)
+		if err != nil {
+			return err
+		}
+		pm, err := decodePSKMeta(p.PskMeta)
+		if err != nil {
+			return err
+		}
+		dig, err := copyDigest32(p.CrlDigest)
+		if err != nil {
+			return err
+		}
+		*dst = HandshakeInit{
+			ProtocolVersion: uint16(p.ProtocolVersion),
+			MeshID:          p.MeshId,
+			KEMSuiteID:      uint16(p.KemSuiteId),
+			OfferedAEADs:    offered,
+			EphemPubC:       p.EphemPubClassical,
+			EphemPubPQ:      p.EphemPubPq,
+			SessionIDI:      p.SessionIdI,
+			NodeCertI:       nc,
+			CRLEpoch:        p.CrlEpoch,
+			CRLDigest:       dig,
+			PSKMeta:         pm,
+		}
+		return nil
+	case MsgHandshakeResp:
+		p := frame.GetHandshakeResp()
+		dst, ok := out.(*HandshakeResp)
+		if p == nil || !ok || dst == nil {
+			return ErrUnexpectedMessage
+		}
+		if p.SelectedAead > 0xffff || p.PskApplied > 0xff {
+			return ErrMalformedWireFrame
+		}
+		nc, err := decodeSignedNodeCert(p.NodeCertR)
+		if err != nil {
+			return err
+		}
+		conf, err := copyExact32(p.ConfirmR)
+		if err != nil {
+			return err
+		}
+		dig, err := copyDigest32(p.CrlDigest)
+		if err != nil {
+			return err
+		}
+		*dst = HandshakeResp{
+			SelectedAEAD: uint16(p.SelectedAead),
+			PSKApplied:   uint8(p.PskApplied),
+			CTClassical:  p.CiphertextClassical,
+			CTPQ:         p.CiphertextPq,
+			SessionIDR:   p.SessionIdR,
+			NodeCertR:    nc,
+			CRLEpoch:     p.CrlEpoch,
+			CRLDigest:    dig,
+			Signature:    p.ResponderSignature,
+			ConfirmR:     conf,
+		}
+		return nil
+	case MsgHandshakeCommit:
+		p := frame.GetHandshakeCommit()
+		dst, ok := out.(*HandshakeCommit)
+		if p == nil || !ok || dst == nil {
+			return ErrUnexpectedMessage
+		}
+		conf, err := copyExact32(p.ConfirmI)
+		if err != nil {
+			return err
+		}
+		*dst = HandshakeCommit{
+			Signature: p.InitiatorSignature,
+			ConfirmI:  conf,
+		}
+		return nil
+	case MsgRekeyInit:
+		p := frame.GetRekeyInit()
+		dst, ok := out.(*RekeyInit)
+		if p == nil || !ok || dst == nil {
+			return ErrUnexpectedMessage
+		}
+		snd, err := copyNodeID(p.SenderNodeId)
+		if err != nil {
+			return err
+		}
+		rcv, err := copyNodeID(p.ReceiverNodeId)
+		if err != nil {
+			return err
+		}
+		pm, err := decodePSKMeta(p.PskMeta)
+		if err != nil {
+			return err
+		}
+		nc, err := decodeSignedNodeCert(p.UpdatedNodeCertI)
+		if err != nil {
+			return err
+		}
+		mac, err := copyExact64(p.AuthMac)
+		if err != nil {
+			return err
+		}
+		dig, err := copyDigest32(p.CrlDigest)
+		if err != nil {
+			return err
+		}
+		*dst = RekeyInit{
+			SenderNodeID:          snd,
+			ReceiverNodeID:        rcv,
+			PrevLocalRxSessionID:  p.PrevLocalRxSessionId,
+			PrevRemoteRxSessionID: p.PrevRemoteRxSessionId,
+			RekeyEpoch:            p.RekeyEpoch,
+			NewSessionIDI:         p.NewSessionIdI,
+			EphemPubC:             p.EphemPubClassical,
+			EphemPubPQ:            p.EphemPubPq,
+			PSKMeta:               pm,
+			UpdatedNodeCertI:      nc,
+			CRLEpoch:              p.CrlEpoch,
+			CRLDigest:             dig,
+			MAC:                   mac,
+		}
+		return nil
+	case MsgRekeyResp:
+		p := frame.GetRekeyResp()
+		dst, ok := out.(*RekeyResp)
+		if p == nil || !ok || dst == nil {
+			return ErrUnexpectedMessage
+		}
+		nc, err := decodeSignedNodeCert(p.UpdatedNodeCertR)
+		if err != nil {
+			return err
+		}
+		conf, err := copyExact32(p.ConfirmR)
+		if err != nil {
+			return err
+		}
+		dig, err := copyDigest32(p.CrlDigest)
+		if err != nil {
+			return err
+		}
+		*dst = RekeyResp{
+			CTClassical:      p.CiphertextClassical,
+			CTPQ:             p.CiphertextPq,
+			NewSessionIDR:    p.NewSessionIdR,
+			UpdatedNodeCertR: nc,
+			CRLEpoch:         p.CrlEpoch,
+			CRLDigest:        dig,
+			ConfirmR:         conf,
+		}
+		return nil
+	case MsgRekeyCommit:
+		p := frame.GetRekeyCommit()
+		dst, ok := out.(*RekeyCommit)
+		if p == nil || !ok || dst == nil {
+			return ErrUnexpectedMessage
+		}
+		conf, err := copyExact32(p.ConfirmI)
+		if err != nil {
+			return err
+		}
+		*dst = RekeyCommit{ConfirmI: conf}
+		return nil
+	case MsgCRLSyncReq:
+		p := frame.GetCrlSyncReq()
+		dst, ok := out.(*CRLSyncReq)
+		if p == nil || !ok || dst == nil {
+			return ErrUnexpectedMessage
+		}
+		*dst = CRLSyncReq{
+			MeshID:    p.MeshId,
+			HaveEpoch: p.KnownCrlEpoch,
+		}
+		return nil
+	case MsgCRLSyncResp:
+		p := frame.GetCrlSyncResp()
+		dst, ok := out.(*CRLSyncResp)
+		if p == nil || !ok || dst == nil {
+			return ErrUnexpectedMessage
+		}
+		c, err := decodeSignedCRL(p.Crl)
+		if err != nil {
+			return err
+		}
+		*dst = CRLSyncResp{CRL: c}
+		return nil
+	default:
+		return ErrUnexpectedMessage
+	}
+}
+
 func marshalMsg(w io.Writer, msgType uint8, v any) error {
-	b, err := json.Marshal(v)
+	pf, err := toProtoFrame(msgType, v)
+	if err != nil {
+		return err
+	}
+	b, err := pf.MarshalVT()
 	if err != nil {
 		return err
 	}
 	return WriteFrame(w, msgType, b)
+}
+
+func unmarshalPayload(wantType uint8, payload []byte, out any) error {
+	var pf v1alpha1.PeerStreamFrame
+	if err := pf.UnmarshalVT(payload); err != nil {
+		return fmt.Errorf("%w: %v", ErrMalformedWireFrame, err)
+	}
+	return fromProtoFrame(wantType, &pf, out)
 }
 
 func unmarshalMsg(r io.Reader, wantType uint8, out any) error {
@@ -212,7 +757,7 @@ func unmarshalMsg(r io.Reader, wantType uint8, out any) error {
 	if gotType != wantType {
 		return fmt.Errorf("%w: got 0x%02x, want 0x%02x", ErrUnexpectedMessage, gotType, wantType)
 	}
-	return json.Unmarshal(payload, out)
+	return unmarshalPayload(wantType, payload, out)
 }
 
 // --- Transcript and chained HKDF-Extract combiner ---
@@ -485,6 +1030,12 @@ type Config struct {
 
 	// PSKLookup returns the RatchetSlot for pairID, or nil if no PSK is persisted.
 	PSKLookup func(pairID []byte) *psk.RatchetSlot
+
+	// OnProvisionalRekey, when non-nil, is invoked by RespondRekey immediately
+	// before sending MsgRekeyResp so the caller can install (NewSessionID_R, NewRxKey)
+	// provisionally and promote on either MsgRekeyCommit or the first authenticated
+	// Cat-5 packet carrying NewSessionID_R.
+	OnProvisionalRekey func(provisional *SessionState)
 }
 
 func (c *Config) nowUnix() int64 {
@@ -510,21 +1061,55 @@ func (c *Config) randReader() io.Reader {
 
 // SessionState holds the established Cat-5 session cipher and rekey material.
 type SessionState struct {
-	Cipher        *envelope.SessionCipher
-	PeerCert      *cert.NodeCert
-	LocalCert     *cert.NodeCert
-	SelectedAEAD  uint16
-	KEMSuiteID    uint16
-	PSKApplied    bool
-	RekeyEpoch    uint64
-	RekeyAuthKey  [RekeyAuthKeySize]byte
-	NextChainKey  [ChainKeySize]byte
-	RemoteCRLEpoch uint64
+	Cipher          *envelope.SessionCipher
+	PeerCert        *cert.NodeCert
+	LocalCert       *cert.NodeCert
+	SelectedAEAD    uint16
+	KEMSuiteID      uint16
+	PSKApplied      bool
+	RekeyEpoch      uint64
+	RekeyAuthKey    [RekeyAuthKeySize]byte
+	NextChainKey    [ChainKeySize]byte
+	RemoteCRLEpoch  uint64
 	RemoteCRLDigest [32]byte
+
+	provisionalOnce sync.Once
+	commitPSK       func()
+	abortPSK        func()
+}
+
+// ConfirmProvisional commits any tentative +1 PSK ratchet step associated with
+// a provisional rekey session (idempotent).
+func (s *SessionState) ConfirmProvisional() {
+	if s == nil {
+		return
+	}
+	s.provisionalOnce.Do(func() {
+		if s.commitPSK != nil {
+			s.commitPSK()
+		}
+	})
+}
+
+// AbortProvisional aborts any unconfirmed tentative +1 PSK ratchet step associated
+// with a provisional rekey session (idempotent).
+func (s *SessionState) AbortProvisional() {
+	if s == nil {
+		return
+	}
+	s.provisionalOnce.Do(func() {
+		if s.abortPSK != nil {
+			s.abortPSK()
+		}
+	})
 }
 
 // Clear wipes sensitive rekeying keys and closes the underlying SessionCipher.
 func (s *SessionState) Clear() {
+	if s == nil {
+		return
+	}
+	s.AbortProvisional()
 	if s.Cipher != nil {
 		s.Cipher.Close()
 	}
@@ -751,13 +1336,14 @@ func InitiateWithPSK(stream io.ReadWriter, cfg Config, peerNodeID [cert.NodeIDSi
 	if cfg.PSKLookup != nil {
 		pairID := psk.PairID(cfg.MeshID, cfg.LocalCert.NodeID, peerNodeID)
 		if localSlot = cfg.PSKLookup(pairID); localSlot != nil {
-			m, err := localSlot.Meta(pairID)
+			m, keyCopy, err := localSlot.SnapshotMetaAndKey(pairID)
 			if err != nil {
 				return nil, err
 			}
 			pskMeta = m
 			localPSKBytes = make([]byte, psk.PSKSize)
-			copy(localPSKBytes, localSlot.CurrPSK[:])
+			copy(localPSKBytes, keyCopy[:])
+			clear(keyCopy[:])
 			defer clear(localPSKBytes)
 		}
 	}
@@ -938,17 +1524,17 @@ func Respond(stream io.ReadWriter, cfg Config, localSessionID uint32) (*SessionS
 	}
 	var slot *psk.RatchetSlot
 	var pskBytes []byte
-	var isTentative bool
+	var tentToken uint64
 	pskApplied := psk.ModeNone
 	if cfg.PSKLookup != nil {
 		pairID := psk.PairID(cfg.MeshID, cfg.LocalCert.NodeID, initMsg.NodeCertI.NodeID)
 		slot = cfg.PSKLookup(pairID)
 		if slot != nil {
-			matched, tent, err := slot.ResolveForPeer(pairID, peerMeta)
+			matched, tok, err := slot.ResolveForPeerToken(pairID, peerMeta)
 			if err != nil {
 				return nil, err
 			}
-			isTentative = tent
+			tentToken = tok
 			pskBytes = matched[:]
 			defer clear(matched[:])
 			pskApplied = psk.ModeRequired
@@ -958,12 +1544,15 @@ func Respond(stream io.ReadWriter, cfg Config, localSessionID uint32) (*SessionS
 	} else if peerMeta.Mode == psk.ModeRequired {
 		return nil, psk.ErrPSKRequired
 	}
+	committedPSK := false
+	defer func() {
+		if !committedPSK && tentToken != 0 && slot != nil {
+			slot.AbortTentativeToken(tentToken)
+		}
+	}()
 
 	encap, err := kemSuite.EncapsulateSplit(cfg.randReader(), initMsg.EphemPubC, initMsg.EphemPubPQ)
 	if err != nil {
-		if isTentative {
-			slot.AbortTentative()
-		}
 		return nil, err
 	}
 	defer encap.Clear()
@@ -977,24 +1566,15 @@ func Respond(stream io.ReadWriter, cfg Config, localSessionID uint32) (*SessionS
 
 	sigSuite, err := sign.Lookup(cfg.LocalCert.IdentitySuiteID)
 	if err != nil {
-		if isTentative {
-			slot.AbortTentative()
-		}
 		return nil, err
 	}
 	respSig, err := sigSuite.Sign(cfg.randReader(), cfg.LocalPrivKey, sigInput("ivmesh-cat5-sig-resp-v1", th))
 	if err != nil {
-		if isTentative {
-			slot.AbortTentative()
-		}
 		return nil, err
 	}
 
 	dm, err := deriveSessionKeys(aeadSuite, kemSuite.IsHybrid(), chainKey0(cfg.MeshID), encap.SSClassical, encap.SSPQ, pskBytes, th)
 	if err != nil {
-		if isTentative {
-			slot.AbortTentative()
-		}
 		return nil, err
 	}
 	defer dm.Clear()
@@ -1019,42 +1599,28 @@ func Respond(stream io.ReadWriter, cfg Config, localSessionID uint32) (*SessionS
 		ConfirmR:     dm.confirmR,
 	}
 	if err := marshalMsg(stream, MsgHandshakeResp, &resp); err != nil {
-		if isTentative {
-			slot.AbortTentative()
-		}
 		return nil, err
 	}
 
 	var commit HandshakeCommit
 	if err := unmarshalMsg(stream, MsgHandshakeCommit, &commit); err != nil {
-		if isTentative {
-			slot.AbortTentative()
-		}
 		return nil, err
 	}
 	if subtle.ConstantTimeCompare(dm.confirmI[:], commit.ConfirmI[:]) != 1 {
-		if isTentative {
-			slot.AbortTentative()
-		}
 		return nil, ErrInvalidConfirmation
 	}
 	peerSigSuite, err := sign.Lookup(initMsg.NodeCertI.IdentitySuiteID)
 	if err != nil {
-		if isTentative {
-			slot.AbortTentative()
-		}
 		return nil, err
 	}
 	if !peerSigSuite.Verify(initMsg.NodeCertI.IdentityPubKey, sigInput("ivmesh-cat5-sig-init-v1", th), commit.Signature) {
-		if isTentative {
-			slot.AbortTentative()
-		}
 		return nil, ErrInvalidSignature
 	}
 
 	// Commit tentative +1 PSK ratchet step strictly on authenticated HandshakeCommit.
-	if isTentative {
-		slot.CommitTentative()
+	if tentToken != 0 && slot != nil {
+		slot.CommitTentativeToken(tentToken)
+		committedPSK = true
 	}
 
 	sc, err := envelope.NewSessionCipher(envelope.SessionKeys{
@@ -1104,6 +1670,14 @@ func InitiateRekey(
 	if nowUnix >= prev.PeerCert.NotAfter {
 		return nil, ErrPeerCertExpired
 	}
+	if cfg.CRL != nil {
+		if cfg.CRL.MeshID != cfg.MeshID {
+			return nil, cert.ErrMeshMismatch
+		}
+		if cfg.CRL.IsRevoked(prev.PeerCert.Serial, prev.PeerCert.NodeID) {
+			return nil, cert.ErrRevoked
+		}
+	}
 	if conn, ok := stream.(net.Conn); ok {
 		_ = conn.SetDeadline(time.Now().Add(StreamTimeout))
 		defer conn.SetDeadline(time.Time{})
@@ -1127,13 +1701,14 @@ func InitiateRekey(
 	if cfg.PSKLookup != nil {
 		pairID := psk.PairID(cfg.MeshID, cfg.LocalCert.NodeID, prev.PeerCert.NodeID)
 		if slot := cfg.PSKLookup(pairID); slot != nil {
-			m, err := slot.Meta(pairID)
+			m, keyCopy, err := slot.SnapshotMetaAndKey(pairID)
 			if err != nil {
 				return nil, err
 			}
 			pskMeta = m
 			pskBytes = make([]byte, psk.PSKSize)
-			copy(pskBytes, slot.CurrPSK[:])
+			copy(pskBytes, keyCopy[:])
+			clear(keyCopy[:])
 			defer clear(pskBytes)
 		}
 	}
@@ -1248,16 +1823,24 @@ func InitiateRekey(
 	if updatedLocalCert != nil {
 		localCert = updatedLocalCert
 	}
+	remoteCRLEpoch := prev.RemoteCRLEpoch
+	remoteCRLDigest := prev.RemoteCRLDigest
+	if resp.CRLEpoch > remoteCRLEpoch || (resp.CRLEpoch == remoteCRLEpoch && resp.CRLDigest != ([32]byte{})) {
+		remoteCRLEpoch = resp.CRLEpoch
+		remoteCRLDigest = resp.CRLDigest
+	}
 	return &SessionState{
-		Cipher:       sc,
-		PeerCert:     peerCert,
-		LocalCert:    localCert,
-		SelectedAEAD: aeadSuite.ID(),
-		KEMSuiteID:   kemSuite.ID(),
-		PSKApplied:   pskMeta.Mode == psk.ModeRequired,
-		RekeyEpoch:   nextEpoch,
-		RekeyAuthKey: dm.rekeyAuthKey,
-		NextChainKey: dm.nextChainKey,
+		Cipher:          sc,
+		PeerCert:        peerCert,
+		LocalCert:       localCert,
+		SelectedAEAD:    aeadSuite.ID(),
+		KEMSuiteID:      kemSuite.ID(),
+		PSKApplied:      pskMeta.Mode == psk.ModeRequired,
+		RekeyEpoch:      nextEpoch,
+		RekeyAuthKey:    dm.rekeyAuthKey,
+		NextChainKey:    dm.nextChainKey,
+		RemoteCRLEpoch:  remoteCRLEpoch,
+		RemoteCRLDigest: remoteCRLDigest,
 	}, nil
 }
 
@@ -1275,6 +1858,14 @@ func RespondRekey(
 	nowUnix := cfg.nowUnix()
 	if nowUnix >= prev.PeerCert.NotAfter {
 		return nil, ErrPeerCertExpired
+	}
+	if cfg.CRL != nil {
+		if cfg.CRL.MeshID != cfg.MeshID {
+			return nil, cert.ErrMeshMismatch
+		}
+		if cfg.CRL.IsRevoked(prev.PeerCert.Serial, prev.PeerCert.NodeID) {
+			return nil, cert.ErrRevoked
+		}
 	}
 	if conn, ok := stream.(net.Conn); ok {
 		_ = conn.SetDeadline(time.Now().Add(StreamTimeout))
@@ -1340,16 +1931,16 @@ func RespondRekey(
 	}
 	var slot *psk.RatchetSlot
 	var pskBytes []byte
-	var isTentative bool
+	var tentToken uint64
 	if cfg.PSKLookup != nil {
 		pairID := psk.PairID(cfg.MeshID, cfg.LocalCert.NodeID, peerCert.NodeID)
 		slot = cfg.PSKLookup(pairID)
 		if slot != nil {
-			matched, tent, err := slot.ResolveForPeer(pairID, peerMeta)
+			matched, tok, err := slot.ResolveForPeerToken(pairID, peerMeta)
 			if err != nil {
 				return nil, err
 			}
-			isTentative = tent
+			tentToken = tok
 			pskBytes = matched[:]
 			defer clear(matched[:])
 		} else if peerMeta.Mode == psk.ModeRequired {
@@ -1358,12 +1949,15 @@ func RespondRekey(
 	} else if peerMeta.Mode == psk.ModeRequired {
 		return nil, psk.ErrPSKRequired
 	}
+	abortTokenOnReturn := true
+	defer func() {
+		if abortTokenOnReturn && tentToken != 0 && slot != nil {
+			slot.AbortTentativeToken(tentToken)
+		}
+	}()
 
 	encap, err := kemSuite.EncapsulateSplit(cfg.randReader(), req.EphemPubC, req.EphemPubPQ)
 	if err != nil {
-		if isTentative {
-			slot.AbortTentative()
-		}
 		return nil, err
 	}
 	defer encap.Clear()
@@ -1383,43 +1977,9 @@ func RespondRekey(
 
 	dm, err := deriveSessionKeys(aeadSuite, kemSuite.IsHybrid(), prev.NextChainKey, encap.SSClassical, encap.SSPQ, pskBytes, th)
 	if err != nil {
-		if isTentative {
-			slot.AbortTentative()
-		}
 		return nil, err
 	}
 	defer dm.Clear()
-
-	resp := RekeyResp{
-		CTClassical:      encap.CTClassical,
-		CTPQ:             encap.CTPQ,
-		NewSessionIDR:    newLocalSessionID,
-		UpdatedNodeCertR: updatedLocalCert,
-		ConfirmR:         dm.confirmR,
-	}
-	if err := marshalMsg(stream, MsgRekeyResp, &resp); err != nil {
-		if isTentative {
-			slot.AbortTentative()
-		}
-		return nil, err
-	}
-
-	var commit RekeyCommit
-	if err := unmarshalMsg(stream, MsgRekeyCommit, &commit); err != nil {
-		if isTentative {
-			slot.AbortTentative()
-		}
-		return nil, err
-	}
-	if subtle.ConstantTimeCompare(dm.confirmI[:], commit.ConfirmI[:]) != 1 {
-		if isTentative {
-			slot.AbortTentative()
-		}
-		return nil, ErrInvalidConfirmation
-	}
-	if isTentative {
-		slot.CommitTentative()
-	}
 
 	sc, err := envelope.NewSessionCipher(envelope.SessionKeys{
 		SuiteID:       aeadSuite.ID(),
@@ -1439,17 +1999,81 @@ func RespondRekey(
 	if updatedLocalCert != nil {
 		localCert = updatedLocalCert
 	}
-	return &SessionState{
-		Cipher:       sc,
-		PeerCert:     peerCert,
-		LocalCert:    localCert,
-		SelectedAEAD: aeadSuite.ID(),
-		KEMSuiteID:   kemSuite.ID(),
-		PSKApplied:   peerMeta.Mode == psk.ModeRequired,
-		RekeyEpoch:   req.RekeyEpoch,
-		RekeyAuthKey: dm.rekeyAuthKey,
-		NextChainKey: dm.nextChainKey,
-	}, nil
+	remoteCRLEpoch := prev.RemoteCRLEpoch
+	remoteCRLDigest := prev.RemoteCRLDigest
+	if req.CRLEpoch > remoteCRLEpoch || (req.CRLEpoch == remoteCRLEpoch && req.CRLDigest != ([32]byte{})) {
+		remoteCRLEpoch = req.CRLEpoch
+		remoteCRLDigest = req.CRLDigest
+	}
+	nextState := &SessionState{
+		Cipher:          sc,
+		PeerCert:        peerCert,
+		LocalCert:       localCert,
+		SelectedAEAD:    aeadSuite.ID(),
+		KEMSuiteID:      kemSuite.ID(),
+		PSKApplied:      peerMeta.Mode == psk.ModeRequired,
+		RekeyEpoch:      req.RekeyEpoch,
+		RekeyAuthKey:    dm.rekeyAuthKey,
+		NextChainKey:    dm.nextChainKey,
+		RemoteCRLEpoch:  remoteCRLEpoch,
+		RemoteCRLDigest: remoteCRLDigest,
+	}
+	if tentToken != 0 && slot != nil {
+		tok := tentToken
+		s := slot
+		nextState.commitPSK = func() { s.CommitTentativeToken(tok) }
+		nextState.abortPSK = func() { s.AbortTentativeToken(tok) }
+	}
+
+	var crlEpoch uint64
+	var crlDigest [32]byte
+	if cfg.CRL != nil {
+		crlEpoch = cfg.CRL.CRLEpoch
+		crlDigest = cfg.CRL.SummaryDigest()
+	}
+
+	// Install provisional RX session BEFORE transmitting RekeyResp so an initiator
+	// sending Cat-5 packets under NewSessionID_R immediately never races.
+	if cfg.OnProvisionalRekey != nil {
+		cfg.OnProvisionalRekey(nextState)
+	}
+
+	resp := RekeyResp{
+		CTClassical:      encap.CTClassical,
+		CTPQ:             encap.CTPQ,
+		NewSessionIDR:    newLocalSessionID,
+		UpdatedNodeCertR: updatedLocalCert,
+		CRLEpoch:         crlEpoch,
+		CRLDigest:        crlDigest,
+		ConfirmR:         dm.confirmR,
+	}
+	if err := marshalMsg(stream, MsgRekeyResp, &resp); err != nil {
+		if cfg.OnProvisionalRekey == nil {
+			nextState.Clear()
+		}
+		return nil, err
+	}
+
+	var commit RekeyCommit
+	if err := unmarshalMsg(stream, MsgRekeyCommit, &commit); err != nil {
+		if cfg.OnProvisionalRekey != nil {
+			// RekeyCommit was lost or timed out; leave provisional RX live for the
+			// caller to promote upon first authenticated packet on NewSessionID_R.
+			abortTokenOnReturn = false
+			return nil, fmt.Errorf("%w: %v", ErrRekeyCommitDropped, err)
+		}
+		nextState.Clear()
+		return nil, err
+	}
+	if subtle.ConstantTimeCompare(dm.confirmI[:], commit.ConfirmI[:]) != 1 {
+		if cfg.OnProvisionalRekey == nil {
+			nextState.Clear()
+		}
+		return nil, ErrInvalidConfirmation
+	}
+	abortTokenOnReturn = false
+	nextState.ConfirmProvisional()
+	return nextState, nil
 }
 
 // WriteCRLSyncReq writes a CRLSyncReq frame on stream.
@@ -1460,4 +2084,32 @@ func WriteCRLSyncReq(w io.Writer, req CRLSyncReq) error {
 // WriteCRLSyncResp writes a CRLSyncResp frame on stream.
 func WriteCRLSyncResp(w io.Writer, resp CRLSyncResp) error {
 	return marshalMsg(w, MsgCRLSyncResp, &resp)
+}
+
+// ReadCRLSyncReq reads a vtprotobuf-encoded CRLSyncReq frame from r.
+func ReadCRLSyncReq(r io.Reader) (CRLSyncReq, error) {
+	var req CRLSyncReq
+	err := unmarshalMsg(r, MsgCRLSyncReq, &req)
+	return req, err
+}
+
+// ReadCRLSyncResp reads a vtprotobuf-encoded CRLSyncResp frame from r.
+func ReadCRLSyncResp(r io.Reader) (CRLSyncResp, error) {
+	var resp CRLSyncResp
+	err := unmarshalMsg(r, MsgCRLSyncResp, &resp)
+	return resp, err
+}
+
+// UnmarshalCRLSyncReq decodes a vtprotobuf CRLSyncReq frame payload.
+func UnmarshalCRLSyncReq(payload []byte) (CRLSyncReq, error) {
+	var req CRLSyncReq
+	err := unmarshalPayload(MsgCRLSyncReq, payload, &req)
+	return req, err
+}
+
+// UnmarshalCRLSyncResp decodes a vtprotobuf CRLSyncResp frame payload.
+func UnmarshalCRLSyncResp(payload []byte) (CRLSyncResp, error) {
+	var resp CRLSyncResp
+	err := unmarshalPayload(MsgCRLSyncResp, payload, &resp)
+	return resp, err
 }

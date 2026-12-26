@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 )
@@ -42,6 +43,8 @@ var (
 	ErrEmptyID = errors.New("keystore: empty key id")
 	// ErrPlatformUnsupported indicates an OS hardware sealer plugin is not registered.
 	ErrPlatformUnsupported = errors.New("keystore: platform KEK sealer not registered")
+	// ErrInsecurePermissions indicates an existing keystore file is a symlink or has overly permissive mode.
+	ErrInsecurePermissions = errors.New("keystore: insecure file permissions")
 )
 
 // KeyStore persists named secret byte slices with explicit wiping on delete/close.
@@ -279,10 +282,20 @@ func OpenFileKeyStore(path string, sealer KEKSealer) (*FileKeyStore, error) {
 		sealer:  sealer,
 		entries: make(map[string][]byte),
 	}
-	data, err := os.ReadFile(path)
+	fi, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return fs, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: non-regular keystore path", ErrInsecurePermissions)
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("%w: mode %04o exceeds 0600", ErrInsecurePermissions, fi.Mode().Perm())
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -301,10 +314,11 @@ func (f *FileKeyStore) loadBytes(data []byte) error {
 	if string(data[:8]) != fileMagic {
 		return ErrInvalidFormat
 	}
-	idLen := int(binary.BigEndian.Uint32(data[8:12]))
-	if idLen < 0 || fileHeader+idLen > len(data) {
+	idLenU32 := binary.BigEndian.Uint32(data[8:12])
+	if uint64(idLenU32) > uint64(len(data)-fileHeader) {
 		return ErrInvalidFormat
 	}
+	idLen := int(idLenU32)
 	sealerID := string(data[fileHeader : fileHeader+idLen])
 	if sealerID != f.sealer.ID() {
 		return fmt.Errorf("%w: file uses %q, sealer is %q", ErrSealerMismatch, sealerID, f.sealer.ID())
@@ -501,31 +515,34 @@ func unmarshalEntries(data []byte) (map[string][]byte, error) {
 	if len(data) < 4 {
 		return nil, ErrInvalidFormat
 	}
-	count := int(binary.BigEndian.Uint32(data[:4]))
+	countU32 := binary.BigEndian.Uint32(data[:4])
 	pos := 4
-	if count < 0 || count > 1<<20 {
+	if countU32 > 1<<20 {
 		return nil, ErrInvalidFormat
 	}
+	count := int(countU32)
 	entries := make(map[string][]byte, count)
 	for i := 0; i < count; i++ {
-		if pos+4 > len(data) {
+		if len(data)-pos < 4 {
 			return nil, ErrInvalidFormat
 		}
-		kLen := int(binary.BigEndian.Uint32(data[pos : pos+4]))
+		kLenU32 := binary.BigEndian.Uint32(data[pos : pos+4])
 		pos += 4
-		if kLen <= 0 || pos+kLen > len(data) {
+		if kLenU32 == 0 || uint64(kLenU32) > uint64(len(data)-pos) {
 			return nil, ErrInvalidFormat
 		}
+		kLen := int(kLenU32)
 		key := string(data[pos : pos+kLen])
 		pos += kLen
-		if pos+4 > len(data) {
+		if len(data)-pos < 4 {
 			return nil, ErrInvalidFormat
 		}
-		vLen := int(binary.BigEndian.Uint32(data[pos : pos+4]))
+		vLenU32 := binary.BigEndian.Uint32(data[pos : pos+4])
 		pos += 4
-		if vLen < 0 || pos+vLen > len(data) {
+		if uint64(vLenU32) > uint64(len(data)-pos) {
 			return nil, ErrInvalidFormat
 		}
+		vLen := int(vLenU32)
 		val := make([]byte, vLen)
 		copy(val, data[pos:pos+vLen])
 		pos += vLen

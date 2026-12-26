@@ -134,10 +134,10 @@ func BuildLinuxExitNodePlan(cfg ExitNodeConfig) (LinuxExitNodePlan, error) {
 	// Ensure all mounted mesh CIDRs and approved Subnet Routes stay reachable inside table 5300.
 	seen := make(map[netip.Prefix]struct{})
 	addRoute := func(p netip.Prefix) {
-		if !p.IsValid() {
+		p, ok := NormalizePrefix(p)
+		if !ok {
 			return
 		}
-		p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked()
 		if p.Bits() == 0 {
 			return
 		}

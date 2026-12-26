@@ -47,7 +47,7 @@ func (r CoexistenceReport) Err() error {
 	return fmt.Errorf("%w: %s", ErrCoexistenceConflict, strings.Join(r.Errors, "; "))
 }
 
-// CheckLevel1Coexistence enforces Level 1 zero-conflict host coexistence guards alongside
+// CheckLevel1Coexistence enforces Level 1 host coexistence guards alongside
 // tailscaled and netbird.
 func CheckLevel1Coexistence(in CoexistenceCheckInput) CoexistenceReport {
 	var rep CoexistenceReport

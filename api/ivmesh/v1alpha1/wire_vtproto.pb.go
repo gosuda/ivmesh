@@ -69,6 +69,11 @@ func (m *HandshakeInit) CloneVT() *HandshakeInit {
 		copy(tmpBytes, rhs)
 		r.EphemPubPq = tmpBytes
 	}
+	if rhs := m.CrlDigest; rhs != nil {
+		tmpBytes := make([]byte, len(rhs))
+		copy(tmpBytes, rhs)
+		r.CrlDigest = tmpBytes
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -109,6 +114,11 @@ func (m *HandshakeResp) CloneVT() *HandshakeResp {
 		tmpBytes := make([]byte, len(rhs))
 		copy(tmpBytes, rhs)
 		r.ConfirmR = tmpBytes
+	}
+	if rhs := m.CrlDigest; rhs != nil {
+		tmpBytes := make([]byte, len(rhs))
+		copy(tmpBytes, rhs)
+		r.CrlDigest = tmpBytes
 	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
@@ -184,6 +194,11 @@ func (m *RekeyInit) CloneVT() *RekeyInit {
 		copy(tmpBytes, rhs)
 		r.AuthMac = tmpBytes
 	}
+	if rhs := m.CrlDigest; rhs != nil {
+		tmpBytes := make([]byte, len(rhs))
+		copy(tmpBytes, rhs)
+		r.CrlDigest = tmpBytes
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -217,6 +232,11 @@ func (m *RekeyResp) CloneVT() *RekeyResp {
 		tmpBytes := make([]byte, len(rhs))
 		copy(tmpBytes, rhs)
 		r.ConfirmR = tmpBytes
+	}
+	if rhs := m.CrlDigest; rhs != nil {
+		tmpBytes := make([]byte, len(rhs))
+		copy(tmpBytes, rhs)
+		r.CrlDigest = tmpBytes
 	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
@@ -594,6 +614,9 @@ func (this *HandshakeInit) EqualVT(that *HandshakeInit) bool {
 	if !this.PskMeta.EqualVT(that.PskMeta) {
 		return false
 	}
+	if string(this.CrlDigest) != string(that.CrlDigest) {
+		return false
+	}
 	return string(this.unknownFields) == string(that.unknownFields)
 }
 
@@ -635,6 +658,9 @@ func (this *HandshakeResp) EqualVT(that *HandshakeResp) bool {
 		return false
 	}
 	if this.CrlEpoch != that.CrlEpoch {
+		return false
+	}
+	if string(this.CrlDigest) != string(that.CrlDigest) {
 		return false
 	}
 	return string(this.unknownFields) == string(that.unknownFields)
@@ -711,6 +737,9 @@ func (this *RekeyInit) EqualVT(that *RekeyInit) bool {
 	if string(this.AuthMac) != string(that.AuthMac) {
 		return false
 	}
+	if string(this.CrlDigest) != string(that.CrlDigest) {
+		return false
+	}
 	return string(this.unknownFields) == string(that.unknownFields)
 }
 
@@ -743,6 +772,9 @@ func (this *RekeyResp) EqualVT(that *RekeyResp) bool {
 		return false
 	}
 	if this.CrlEpoch != that.CrlEpoch {
+		return false
+	}
+	if string(this.CrlDigest) != string(that.CrlDigest) {
 		return false
 	}
 	return string(this.unknownFields) == string(that.unknownFields)
@@ -1250,6 +1282,13 @@ func (m *HandshakeInit) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if len(m.CrlDigest) > 0 {
+		i -= len(m.CrlDigest)
+		copy(dAtA[i:], m.CrlDigest)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.CrlDigest)))
+		i--
+		dAtA[i] = 0x5a
+	}
 	if m.PskMeta != nil {
 		size, err := m.PskMeta.MarshalToSizedBufferVT(dAtA[:i])
 		if err != nil {
@@ -1363,6 +1402,13 @@ func (m *HandshakeResp) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if len(m.CrlDigest) > 0 {
+		i -= len(m.CrlDigest)
+		copy(dAtA[i:], m.CrlDigest)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.CrlDigest)))
+		i--
+		dAtA[i] = 0x52
 	}
 	if m.CrlEpoch != 0 {
 		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.CrlEpoch))
@@ -1502,6 +1548,13 @@ func (m *RekeyInit) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if len(m.CrlDigest) > 0 {
+		i -= len(m.CrlDigest)
+		copy(dAtA[i:], m.CrlDigest)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.CrlDigest)))
+		i--
+		dAtA[i] = 0x6a
+	}
 	if len(m.AuthMac) > 0 {
 		i -= len(m.AuthMac)
 		copy(dAtA[i:], m.AuthMac)
@@ -1614,6 +1667,13 @@ func (m *RekeyResp) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if len(m.CrlDigest) > 0 {
+		i -= len(m.CrlDigest)
+		copy(dAtA[i:], m.CrlDigest)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.CrlDigest)))
+		i--
+		dAtA[i] = 0x3a
 	}
 	if m.CrlEpoch != 0 {
 		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.CrlEpoch))
@@ -2322,6 +2382,10 @@ func (m *HandshakeInit) SizeVT() (n int) {
 		l = m.PskMeta.SizeVT()
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
+	l = len(m.CrlDigest)
+	if l > 0 {
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -2363,6 +2427,10 @@ func (m *HandshakeResp) SizeVT() (n int) {
 	}
 	if m.CrlEpoch != 0 {
 		n += 1 + protohelpers.SizeOfVarint(uint64(m.CrlEpoch))
+	}
+	l = len(m.CrlDigest)
+	if l > 0 {
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	n += len(m.unknownFields)
 	return n
@@ -2435,6 +2503,10 @@ func (m *RekeyInit) SizeVT() (n int) {
 	if l > 0 {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
+	l = len(m.CrlDigest)
+	if l > 0 {
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -2466,6 +2538,10 @@ func (m *RekeyResp) SizeVT() (n int) {
 	}
 	if m.CrlEpoch != 0 {
 		n += 1 + protohelpers.SizeOfVarint(uint64(m.CrlEpoch))
+	}
+	l = len(m.CrlDigest)
+	if l > 0 {
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	n += len(m.unknownFields)
 	return n
@@ -3221,6 +3297,40 @@ func (m *HandshakeInit) UnmarshalVT(dAtA []byte) error {
 				return err
 			}
 			iNdEx = postIndex
+		case 11:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field CrlDigest", wireType)
+			}
+			var byteLen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				byteLen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if byteLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + byteLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.CrlDigest = append(m.CrlDigest[:0], dAtA[iNdEx:postIndex]...)
+			if m.CrlDigest == nil {
+				m.CrlDigest = []byte{}
+			}
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -3520,6 +3630,40 @@ func (m *HandshakeResp) UnmarshalVT(dAtA []byte) error {
 					break
 				}
 			}
+		case 10:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field CrlDigest", wireType)
+			}
+			var byteLen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				byteLen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if byteLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + byteLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.CrlDigest = append(m.CrlDigest[:0], dAtA[iNdEx:postIndex]...)
+			if m.CrlDigest == nil {
+				m.CrlDigest = []byte{}
+			}
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -4027,6 +4171,40 @@ func (m *RekeyInit) UnmarshalVT(dAtA []byte) error {
 				m.AuthMac = []byte{}
 			}
 			iNdEx = postIndex
+		case 13:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field CrlDigest", wireType)
+			}
+			var byteLen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				byteLen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if byteLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + byteLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.CrlDigest = append(m.CrlDigest[:0], dAtA[iNdEx:postIndex]...)
+			if m.CrlDigest == nil {
+				m.CrlDigest = []byte{}
+			}
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -4254,6 +4432,40 @@ func (m *RekeyResp) UnmarshalVT(dAtA []byte) error {
 					break
 				}
 			}
+		case 7:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field CrlDigest", wireType)
+			}
+			var byteLen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				byteLen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if byteLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + byteLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.CrlDigest = append(m.CrlDigest[:0], dAtA[iNdEx:postIndex]...)
+			if m.CrlDigest == nil {
+				m.CrlDigest = []byte{}
+			}
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

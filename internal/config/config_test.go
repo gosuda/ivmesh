@@ -317,4 +317,54 @@ spec:
 	if _, err := config.LoadControlServerConfig([]byte(badCtrl)); err == nil {
 		t.Fatal("expected control server to reject classical P-521 KEM")
 	}
+
+	// Non-loopback metricsListenAddr must be rejected.
+	badMetrics := `
+apiVersion: ivmesh.gosuda.org/v1alpha1
+kind: NodeConfig
+spec:
+  metricsListenAddr: "0.0.0.0:9090"
+`
+	if _, err := config.LoadNodeConfig([]byte(badMetrics)); err == nil {
+		t.Fatal("expected non-loopback metricsListenAddr to be rejected")
+	}
+	goodMetrics := `
+apiVersion: ivmesh.gosuda.org/v1alpha1
+kind: NodeConfig
+spec:
+  metricsListenAddr: "127.0.0.1:9090"
+`
+	if _, err := config.LoadNodeConfig([]byte(goodMetrics)); err != nil {
+		t.Fatalf("expected loopback metricsListenAddr to pass: %v", err)
+	}
+
+	// Invalid VSR bounds must be rejected.
+	invalidVSRSpecs := []struct {
+		name   string
+		mutate func(v *v1alpha1.VsrTuningConfig)
+	}{
+		{"quorum_below_majority", func(v *v1alpha1.VsrTuningConfig) { v.ActiveCount = 5; v.ReplicationQuorumMax = 2 }},
+		{"quorum_above_active", func(v *v1alpha1.VsrTuningConfig) { v.ActiveCount = 3; v.ReplicationQuorumMax = 4 }},
+		{"journal_not_pow2", func(v *v1alpha1.VsrTuningConfig) { v.JournalSlots = 100 }},
+		{"journal_too_small", func(v *v1alpha1.VsrTuningConfig) { v.CompactionOps = 32; v.PipelineMax = 8; v.JournalSlots = 32 }},
+		{"checkpoint_zero", func(v *v1alpha1.VsrTuningConfig) { v.CheckpointMax = 0 }},
+		{"primary_queue_zero", func(v *v1alpha1.VsrTuningConfig) { v.PrimaryRequestQueueMax = 0 }},
+		{"repair_queue_zero", func(v *v1alpha1.VsrTuningConfig) { v.RepairRequestsMax = 0 }},
+		{"unaligned_storage", func(v *v1alpha1.VsrTuningConfig) { v.StorageSizeLimit = uint64(v.BlockSize) + 1 }},
+	}
+	for _, tc := range invalidVSRSpecs {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			c := &v1alpha1.ControlServerConfig{
+				ApiVersion: v1alpha1.APIVersion,
+				Kind:       v1alpha1.KindControlServerConfig,
+				Spec:       &v1alpha1.ControlServerSpec{ClusterId: 1001},
+			}
+			config.ApplyControlServerConfigDefaults(c)
+			tc.mutate(c.Spec.Vsr)
+			if err := config.ValidateControlServerConfig(c); err == nil {
+				t.Fatalf("expected ValidateControlServerConfig error for %s", tc.name)
+			}
+		})
+	}
 }

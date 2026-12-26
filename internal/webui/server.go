@@ -22,25 +22,18 @@ import (
 //go:embed assets/*
 var embeddedAssets embed.FS
 
-// VirtualKeyboardAssets returns the embedded static filesystem (vkb.js, app.js, style.css, index.html)
-// so other local UIs (such as ivmesh-control Admin WebUI) can reuse the exact same 95-slot keyboard.
-func VirtualKeyboardAssets() fs.FS {
-	sub, err := fs.Sub(embeddedAssets, "assets")
-	if err != nil {
-		panic(err)
-	}
-	return sub
-}
-
 const (
 	sessionCookieName = "ivmesh_session"
 	csrfHeaderName    = "X-IVMesh-CSRF"
 	maxSecretBodySize = 4096
+	maxPendingNonces  = 64
+	maxActiveSessions = 64
 	strictCSPHeader   = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"
 )
 
 var (
 	ErrNonLoopbackAddress = errors.New("webui: bind address must be strictly loopback (127.0.0.1 or ::1)")
+	ErrTooManyNonces      = errors.New("webui: pending launch nonce capacity exceeded")
 )
 
 // SecretHandlers receives raw secret byte slices submitted by the WebUI.
@@ -52,7 +45,7 @@ type SecretHandlers struct {
 	OnStatus         func() (any, error)
 }
 
-// Config configures the hardened loopback WebUI server.
+// Config configures the loopback WebUI server.
 type Config struct {
 	// ListenAddr must be a loopback host:port (defaults to "127.0.0.1:0").
 	ListenAddr string
@@ -73,9 +66,8 @@ type sessionRecord struct {
 	expiresAt time.Time
 }
 
-// Server implements the hardened loopback WebUI server with single-use launch nonces,
-// HttpOnly + SameSite=Strict cookies, Host/Origin/Sec-Fetch-Site validation, strict CSP,
-// and the embedded Optional Secure Virtual Keyboard.
+// Server implements the loopback WebUI server with single-use launch nonces,
+// HttpOnly + SameSite=Strict cookies, Host/Origin/Sec-Fetch-Site validation, and strict CSP.
 type Server struct {
 	cfg          Config
 	allowedHosts map[string]struct{}
@@ -88,7 +80,7 @@ type Server struct {
 	nowFunc  func() time.Time
 }
 
-// NewServer constructs a hardened loopback WebUI server bound to allowedHost
+// NewServer constructs a loopback WebUI server bound to allowedHost
 // (e.g. "127.0.0.1:43123" or "[::1]:43123").
 func NewServer(allowedHost string, cfg Config) (*Server, error) {
 	if err := validateLoopbackHostPort(allowedHost); err != nil {
@@ -122,7 +114,7 @@ func NewServer(allowedHost string, cfg Config) (*Server, error) {
 	return s, nil
 }
 
-// ListenAndServe binds a loopback TCP listener and starts serving the hardened WebUI.
+// ListenAndServe binds a loopback TCP listener and configures the WebUI HTTP server.
 func ListenAndServe(cfg Config) (*Server, net.Listener, *http.Server, error) {
 	addr := cfg.ListenAddr
 	if addr == "" {
@@ -160,15 +152,20 @@ func (s *Server) IssueLaunchNonce() (string, error) {
 	}
 	s.mu.Lock()
 	s.pruneExpiredLocked()
+	if len(s.nonces) >= maxPendingNonces {
+		s.mu.Unlock()
+		return "", ErrTooManyNonces
+	}
 	s.nonces[tok] = launchNonce{expiresAt: s.nowFunc().Add(s.cfg.NonceTTL)}
 	s.mu.Unlock()
 	return tok, nil
 }
 
-// Handler returns the hardened http.Handler with all security middleware active.
+// Handler returns the http.Handler with Host, Origin, Sec-Fetch-Site, and CSP checks active.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /auth/launch", s.handleLaunch)
+	mux.HandleFunc("GET /favicon.ico", s.handleFavicon)
 	mux.HandleFunc("GET /", s.handleIndex)
 	mux.HandleFunc("GET /static/", s.handleStatic)
 	mux.HandleFunc("GET /api/status", s.handleStatus)
@@ -258,6 +255,12 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	s.pruneExpiredLocked()
+	if len(s.sessions) >= maxActiveSessions {
+		s.mu.Unlock()
+		http.Error(w, "too many active sessions", http.StatusServiceUnavailable)
+		return
+	}
 	s.sessions[sessID] = sessionRecord{
 		csrfToken: csrfTok,
 		expiresAt: s.nowFunc().Add(s.cfg.SessionTTL),
@@ -295,6 +298,10 @@ func (s *Server) requireSession(r *http.Request, checkCSRF bool) (sessionRecord,
 		}
 	}
 	return rec, c.Value, true
+}
+
+func (s *Server) handleFavicon(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -343,24 +350,40 @@ func (s *Server) handleSecretSubmit(cb func([]byte) error) http.HandlerFunc {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		raw, err := io.ReadAll(io.LimitReader(r.Body, maxSecretBodySize+1))
-		defer clear(raw)
+		var buf [maxSecretBodySize + 1]byte
+		defer clear(buf[:])
+		n, err := readIntoFixedBuffer(r.Body, buf[:])
 		if err != nil {
 			http.Error(w, "read failed", http.StatusBadRequest)
 			return
 		}
-		if len(raw) == 0 || len(raw) > maxSecretBodySize {
+		if n == 0 || n > maxSecretBodySize {
 			http.Error(w, "invalid secret length", http.StatusBadRequest)
 			return
 		}
 		if cb != nil {
-			if err := cb(raw); err != nil {
+			if err := cb(buf[:n]); err != nil {
 				http.Error(w, "handler rejected secret", http.StatusUnprocessableEntity)
 				return
 			}
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+func readIntoFixedBuffer(r io.Reader, dst []byte) (int, error) {
+	total := 0
+	for total < len(dst) {
+		n, err := r.Read(dst[total:])
+		total += n
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return total, nil
+			}
+			return total, err
+		}
+	}
+	return total, nil
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {

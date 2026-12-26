@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gosuda.org/ivmesh/internal/crypto/aead"
@@ -58,6 +59,8 @@ var (
 	ErrSessionClosed = errors.New("controlcrypto: session closed")
 	// ErrModeDenied indicates an RPC was attempted under the wrong AuthMode.
 	ErrModeDenied = errors.New("controlcrypto: auth mode denied")
+	// ErrInvalidMasterSecret indicates the master secret is shorter than 32 bytes.
+	ErrInvalidMasterSecret = errors.New("controlcrypto: master secret must be at least 32 bytes")
 )
 
 // EncryptedFrame mirrors api/ivmesh/v1alpha1 EncryptedEnvelope.
@@ -110,12 +113,14 @@ type Session struct {
 	masterSecret []byte
 	createdAt    time.Time
 	closed       bool
+	closedFlag   atomic.Bool
 
-	c2sAEAD cipher.AEAD
-	c2sKey  []byte
-	c2sIV   []byte
-	c2sSeq  uint64 // client TX
-	c2sWin  envelope.ReplayWindow
+	c2sAEAD    cipher.AEAD
+	c2sKey     []byte
+	c2sIV      []byte
+	c2sSeq     uint64 // client TX
+	c2sRxCount uint64 // server RX
+	c2sWin     envelope.ReplayWindow
 
 	s2cUnaryAEAD cipher.AEAD
 	s2cUnaryKey  []byte
@@ -130,6 +135,9 @@ type Session struct {
 func NewSession(sessionID [SessionIDSize]byte, aeadSuiteID uint16, masterSecret []byte, mode AuthMode, isServer bool) (*Session, error) {
 	if mode != AuthModeEnroll && mode != AuthModeNode {
 		return nil, ErrModeDenied
+	}
+	if len(masterSecret) < 32 {
+		return nil, ErrInvalidMasterSecret
 	}
 	suite, err := aead.Lookup(aeadSuiteID)
 	if err != nil {
@@ -207,7 +215,7 @@ func (s *Session) isExpiredLocked(now time.Time) bool {
 	if now.Sub(s.createdAt) >= MaxSessionDuration {
 		return true
 	}
-	if s.c2sSeq >= MaxSessionFrames || s.s2cUnarySeq >= MaxSessionFrames {
+	if s.c2sSeq >= MaxSessionFrames || s.c2sRxCount >= MaxSessionFrames || s.s2cUnarySeq >= MaxSessionFrames {
 		return true
 	}
 	return false
@@ -267,6 +275,7 @@ func (s *Session) OpenC2S(procedure string, frame EncryptedFrame) ([]byte, error
 		clear(pt)
 		return nil, ErrReplayDetected
 	}
+	s.c2sRxCount++
 	return pt, nil
 }
 
@@ -325,6 +334,9 @@ func (s *Session) OpenS2CUnary(procedure string, reqSeq uint64, frame EncryptedF
 // with strictly monotonic 0, 1, 2, ... sequence numbers.
 type StreamCipher struct {
 	mu           sync.Mutex
+	parent       *Session
+	parentClosed *atomic.Bool
+	expiresAt    time.Time
 	sessionID    [SessionIDSize]byte
 	streamReqSeq uint64
 	procedure    string
@@ -347,7 +359,16 @@ func (s *Session) OpenStreamCipher(procedure string, streamReqSeq uint64) (*Stre
 		return nil, ErrControlSessionExpired
 	}
 	if sc, ok := s.streams[streamReqSeq]; ok {
+		if sc.procedure != procedure {
+			return nil, ErrAuthFailed
+		}
 		return sc, nil
+	}
+	if !s.isServer {
+		expectedProc, ok := s.inFlight[streamReqSeq]
+		if !ok || expectedProc != procedure {
+			return nil, ErrInvalidReqSeq
+		}
 	}
 	info := make([]byte, len("ivmesh-ctrl-s2c-stream-v1")+8)
 	copy(info, "ivmesh-ctrl-s2c-stream-v1")
@@ -363,6 +384,9 @@ func (s *Session) OpenStreamCipher(procedure string, streamReqSeq uint64) (*Stre
 		return nil, err
 	}
 	sc := &StreamCipher{
+		parent:       s,
+		parentClosed: &s.closedFlag,
+		expiresAt:    s.createdAt.Add(MaxSessionDuration),
 		sessionID:    s.sessionID,
 		streamReqSeq: streamReqSeq,
 		procedure:    procedure,
@@ -377,12 +401,23 @@ func (s *Session) OpenStreamCipher(procedure string, streamReqSeq uint64) (*Stre
 	return sc, nil
 }
 
+func (s *Session) removeStream(streamReqSeq uint64, sc *StreamCipher) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur, ok := s.streams[streamReqSeq]; ok && cur == sc {
+		delete(s.streams, streamReqSeq)
+	}
+}
+
 // Seal encrypts the next monotonic S2CStream message.
 func (sc *StreamCipher) Seal(plaintext []byte) (EncryptedFrame, error) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	if sc.closed {
+	if sc.closed || (sc.parentClosed != nil && sc.parentClosed.Load()) {
 		return EncryptedFrame{}, ErrSessionClosed
+	}
+	if !sc.expiresAt.IsZero() && !time.Now().Before(sc.expiresAt) {
+		return EncryptedFrame{}, ErrControlSessionExpired
 	}
 	seq := sc.nextSeq
 	if seq >= MaxSessionFrames {
@@ -402,8 +437,14 @@ func (sc *StreamCipher) Seal(plaintext []byte) (EncryptedFrame, error) {
 func (sc *StreamCipher) Open(frame EncryptedFrame) ([]byte, error) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	if sc.closed {
+	if sc.closed || (sc.parentClosed != nil && sc.parentClosed.Load()) {
 		return nil, ErrSessionClosed
+	}
+	if !sc.expiresAt.IsZero() && !time.Now().Before(sc.expiresAt) {
+		return nil, ErrControlSessionExpired
+	}
+	if sc.nextSeq >= MaxSessionFrames {
+		return nil, ErrControlSessionExpired
 	}
 	if frame.SessionID != sc.sessionID {
 		return nil, ErrInvalidSessionID
@@ -424,8 +465,7 @@ func (sc *StreamCipher) Open(frame EncryptedFrame) ([]byte, error) {
 	return pt, nil
 }
 
-// Close explicitly zeroes the stream key and IV.
-func (sc *StreamCipher) Close() {
+func (sc *StreamCipher) closeWithoutDetach() {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	sc.closed = true
@@ -434,14 +474,23 @@ func (sc *StreamCipher) Close() {
 	sc.aead = nil
 }
 
+// Close explicitly zeroes the stream key and IV and detaches it from the parent session.
+func (sc *StreamCipher) Close() {
+	sc.closeWithoutDetach()
+	if sc.parent != nil {
+		sc.parent.removeStream(sc.streamReqSeq, sc)
+	}
+}
+
 // Close explicitly zeroes all session keys, IVs, master secret, and child streams.
 func (s *Session) Close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return
 	}
 	s.closed = true
+	s.closedFlag.Store(true)
 	clear(s.masterSecret)
 	clear(s.c2sKey)
 	clear(s.c2sIV)
@@ -450,9 +499,15 @@ func (s *Session) Close() {
 	s.c2sAEAD = nil
 	s.s2cUnaryAEAD = nil
 	s.c2sWin.Reset()
+	streams := make([]*StreamCipher, 0, len(s.streams))
 	for k, sc := range s.streams {
-		sc.Close()
+		streams = append(streams, sc)
 		delete(s.streams, k)
 	}
 	clear(s.inFlight)
+	s.mu.Unlock()
+
+	for _, sc := range streams {
+		sc.closeWithoutDetach()
+	}
 }

@@ -8,53 +8,240 @@
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-  <main>
-    <h1>ivmesh Local Console</h1>
-
-    <section class="card">
-      <h2>KeyStore Unlock</h2>
-      <form id="form-unlock" autocomplete="off">
-        <label for="keystore-passphrase">KeyStore Passphrase</label>
-        <div class="secret-field">
-          <input id="keystore-passphrase" type="password" autocomplete="off" data-default-placeholder="Enter KeyStore passphrase" placeholder="Enter KeyStore passphrase">
-          <button type="button" class="vkb-inline-toggle" title="Toggle Secure Virtual Keyboard" aria-label="Toggle Secure Virtual Keyboard">KB</button>
-          <span class="vkb-bullet-mirror" aria-hidden="true"></span>
+  <div class="console-shell">
+    <header class="console-header clothoid-panel" data-clothoid="24">
+      <div class="brand-cluster">
+        <div class="brand-mark clothoid-tile" data-clothoid="14" aria-hidden="true">
+          <svg class="icon-brand" width="28" height="28" viewBox="0 0 28 28" fill="none">
+            <polygon data-clothoid-rect="2,2,10,10,3.5" points="4,2 10,2 12,4 12,10 10,12 4,12 2,10 2,4" stroke="currentColor" stroke-width="2" stroke-linejoin="miter"/>
+            <polygon data-clothoid-rect="16,2,10,10,3.5" points="18,2 24,2 26,4 26,10 24,12 18,12 16,10 16,4" fill="currentColor"/>
+            <polygon data-clothoid-rect="2,16,10,10,3.5" points="4,16 10,16 12,18 12,24 10,26 4,26 2,24 2,18" fill="currentColor" opacity="0.42"/>
+            <polygon data-clothoid-rect="16,16,10,10,3.5" points="18,16 24,16 26,18 26,24 24,26 18,26 16,24 16,18" stroke="currentColor" stroke-width="2" stroke-linejoin="miter"/>
+            <line x1="12" y1="7" x2="16" y2="7" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+            <line x1="7" y1="12" x2="7" y2="16" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+            <line x1="21" y1="12" x2="21" y2="16" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+            <line x1="12" y1="21" x2="16" y2="21" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+          </svg>
         </div>
-        <button type="submit">Unlock KeyStore</button>
-        <div id="status-unlock" class="status-msg"></div>
-      </form>
+        <div class="brand-copy">
+          <h1>ivmesh Local Console</h1>
+          <p class="header-subtitle">Loopback daemon credentials and enrollment</p>
+        </div>
+      </div>
+
+      <div class="header-actions" role="toolbar" aria-label="Console actions">
+        <button type="button" id="btn-refresh" class="btn-tonal clothoid-btn" data-clothoid="16">
+          <svg class="icon-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <polyline data-clothoid-arch="4,20,10,4" points="4,10 4,4 20,4 20,10" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+            <polyline points="17,7 20,10 23,7" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+            <polyline points="20,14 20,20 4,20 4,14" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+            <polyline points="1,17 4,14 7,17" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+          </svg>
+          <span>Refresh status</span>
+        </button>
+
+        <button type="button" id="btn-theme" class="btn-tonal clothoid-btn" data-clothoid="16" aria-label="Switch color theme">
+          <svg class="icon-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <polygon data-clothoid-rect="3,3,18,18,6" points="7,3 17,3 21,7 21,17 17,21 7,21 3,17 3,7" stroke="currentColor" stroke-width="2" stroke-linejoin="miter"/>
+            <polygon data-clothoid-rect="12,3,9,18,4" points="12,3 18,3 21,6 21,18 18,21 12,21" fill="currentColor"/>
+          </svg>
+          <span id="theme-label">Dark theme</span>
+        </button>
+
+        <button type="button" id="btn-logout" class="btn-tonal btn-danger-tonal clothoid-btn" data-clothoid="16">
+          <svg class="icon-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <polyline points="11,4 4,4 4,20 11,20" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+            <line x1="10" y1="12" x2="20" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+            <polyline points="16,8 20,12 16,16" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+          </svg>
+          <span>End session</span>
+        </button>
+      </div>
+    </header>
+
+    <section id="session-banner" class="session-banner clothoid-panel hidden" data-clothoid="20" role="alert">
+      <div class="session-banner-body">
+        <h2>Session ended</h2>
+        <p>The loopback session cookie has been revoked. Launch a new one-time link from ivmesh-tray or the CLI to reconnect.</p>
+      </div>
     </section>
 
-    <section class="card">
-      <h2>Pre-Auth Enrollment Key</h2>
-      <form id="form-preauth" autocomplete="off">
-        <label for="preauth-key">Pre-Auth Key</label>
-        <div class="secret-field">
-          <input id="preauth-key" type="password" autocomplete="off" data-default-placeholder="Enter Pre-Auth key" placeholder="Enter Pre-Auth key">
-          <button type="button" class="vkb-inline-toggle" title="Toggle Secure Virtual Keyboard" aria-label="Toggle Secure Virtual Keyboard">KB</button>
-          <span class="vkb-bullet-mirror" aria-hidden="true"></span>
+    <section id="status-strip" class="status-strip" data-state="connecting" aria-label="Daemon status">
+      <div class="metric-tile metric-state clothoid-tile" data-clothoid="20">
+        <span class="metric-label">Daemon status</span>
+        <div class="metric-value-row">
+          <span class="status-indicator clothoid-dot" data-clothoid="6" aria-hidden="true"></span>
+          <span id="metric-daemon-state" class="metric-value">Connecting</span>
         </div>
-        <button type="submit">Enroll Node</button>
-        <div id="status-preauth" class="status-msg"></div>
-      </form>
+        <span id="metric-daemon-detail" class="metric-detail">Checking loopback status</span>
+      </div>
+
+      <div class="metric-tile clothoid-tile" data-clothoid="20">
+        <span class="metric-label">Daemon version</span>
+        <div class="metric-value-row">
+          <span id="metric-daemon-version" class="metric-value mono">Pending</span>
+        </div>
+        <span class="metric-detail">LocalAPI status</span>
+      </div>
+
+      <div class="metric-tile clothoid-tile" data-clothoid="20">
+        <span class="metric-label">Active meshes</span>
+        <div class="metric-value-row">
+          <span id="metric-mesh-count" class="metric-value mono">0</span>
+        </div>
+        <span class="metric-detail">Mounted meshes</span>
+      </div>
     </section>
 
-    <section class="card">
-      <h2>Manual 512-Byte Peer PSK</h2>
-      <form id="form-psk" autocomplete="off">
-        <label for="manual-psk">Peer PSK</label>
-        <div class="secret-field">
-          <input id="manual-psk" type="password" autocomplete="off" data-default-placeholder="Enter peer PSK secret" placeholder="Enter peer PSK secret">
-          <button type="button" class="vkb-inline-toggle" title="Toggle Secure Virtual Keyboard" aria-label="Toggle Secure Virtual Keyboard">KB</button>
-          <span class="vkb-bullet-mirror" aria-hidden="true"></span>
+    <main id="workspace-main" class="workspace-grid">
+      <section class="panel panel-primary clothoid-panel" data-clothoid="24" aria-labelledby="heading-unlock">
+        <div class="panel-head">
+          <div class="panel-icon clothoid-tile" data-clothoid="14" aria-hidden="true">
+            <svg class="icon-svg" width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <polygon data-clothoid-rect="4,11,16,10,3.5" points="6,11 18,11 20,13 20,19 18,21 6,21 4,19 4,13" stroke="currentColor" stroke-width="2" stroke-linejoin="miter"/>
+              <polyline data-clothoid-arch="8,16,11,4" points="8,11 8,5 16,5 16,11" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+              <polygon data-clothoid-rect="11,14.5,2,3.5,1" points="11,14.5 13,14.5 13,18 11,18" fill="currentColor"/>
+            </svg>
+          </div>
+          <div class="panel-title-group">
+            <h2 id="heading-unlock">KeyStore unlock</h2>
+            <p class="panel-desc">Unlock the local node KeyStore in memory. Submitted bytes are zeroed immediately after transfer.</p>
+          </div>
         </div>
-        <button type="submit">Save Peer PSK</button>
-        <div id="status-psk" class="status-msg"></div>
-      </form>
-    </section>
-  </main>
 
-  <script src="/static/vkb.js"></script>
+        <form id="form-unlock" class="secret-form" autocomplete="off">
+          <div class="field-group">
+            <label for="keystore-passphrase">KeyStore passphrase</label>
+            <div class="secret-field clothoid-input" data-clothoid="16">
+              <div class="secret-field-inner clothoid-input" data-clothoid="14">
+                <input id="keystore-passphrase" name="keystore-passphrase" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" placeholder="Enter KeyStore passphrase" required>
+                <button type="button" class="secret-vis-toggle clothoid-btn" data-clothoid="11" data-target="keystore-passphrase" aria-label="Show KeyStore passphrase" aria-pressed="false">
+                  <svg class="icon-svg icon-eye-open" width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <polygon data-clothoid-eye="12,12,10,6" points="2,12 8,6 16,6 22,12 16,18 8,18" stroke="currentColor" stroke-width="2" stroke-linejoin="miter"/>
+                    <polygon data-clothoid-rect="9.5,9.5,5,5,2.5" points="10,10 14,10 14,14 10,14" fill="currentColor"/>
+                  </svg>
+                  <svg class="icon-svg icon-eye-closed hidden" width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <polygon data-clothoid-eye="12,12,10,6" points="2,12 8,6 16,6 22,12 16,18 8,18" stroke="currentColor" stroke-width="2" stroke-linejoin="miter"/>
+                    <line x1="4" y1="4" x2="20" y2="20" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" class="btn-primary clothoid-btn" data-clothoid="18">Unlock KeyStore</button>
+            <div id="status-unlock" class="status-msg" role="status" aria-live="polite"></div>
+          </div>
+        </form>
+      </section>
+
+      <section class="panel clothoid-panel" data-clothoid="24" aria-labelledby="heading-preauth">
+        <div class="panel-head">
+          <div class="panel-icon clothoid-tile" data-clothoid="14" aria-hidden="true">
+            <svg class="icon-svg" width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <polygon data-clothoid-rect="3,7.5,9,9,4.5" points="5,7.5 10,7.5 12,9.5 12,14.5 10,16.5 5,16.5 3,14.5 3,9.5" stroke="currentColor" stroke-width="2" stroke-linejoin="miter"/>
+              <line x1="12" y1="12" x2="21" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+              <line x1="17" y1="12" x2="17" y2="16" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+              <line x1="21" y1="12" x2="21" y2="16" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+            </svg>
+          </div>
+          <div class="panel-title-group">
+            <h2 id="heading-preauth">Pre-Auth enrollment key</h2>
+            <p class="panel-desc">Enroll this node into a mesh using a control-issued Pre-Auth key.</p>
+          </div>
+        </div>
+
+        <form id="form-preauth" class="secret-form" autocomplete="off">
+          <div class="field-group">
+            <label for="preauth-key">Pre-Auth key</label>
+            <div class="secret-field clothoid-input" data-clothoid="16">
+              <div class="secret-field-inner clothoid-input" data-clothoid="14">
+                <input id="preauth-key" name="preauth-key" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="Enter Pre-Auth key" required>
+                <button type="button" class="secret-vis-toggle clothoid-btn" data-clothoid="11" data-target="preauth-key" aria-label="Show Pre-Auth key" aria-pressed="false">
+                  <svg class="icon-svg icon-eye-open" width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <polygon data-clothoid-eye="12,12,10,6" points="2,12 8,6 16,6 22,12 16,18 8,18" stroke="currentColor" stroke-width="2" stroke-linejoin="miter"/>
+                    <polygon data-clothoid-rect="9.5,9.5,5,5,2.5" points="10,10 14,10 14,14 10,14" fill="currentColor"/>
+                  </svg>
+                  <svg class="icon-svg icon-eye-closed hidden" width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <polygon data-clothoid-eye="12,12,10,6" points="2,12 8,6 16,6 22,12 16,18 8,18" stroke="currentColor" stroke-width="2" stroke-linejoin="miter"/>
+                    <line x1="4" y1="4" x2="20" y2="20" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" class="btn-primary clothoid-btn" data-clothoid="18">Enroll node</button>
+            <div id="status-preauth" class="status-msg" role="status" aria-live="polite"></div>
+          </div>
+        </form>
+      </section>
+
+      <section class="panel clothoid-panel" data-clothoid="24" aria-labelledby="heading-psk">
+        <div class="panel-head">
+          <div class="panel-icon clothoid-tile" data-clothoid="14" aria-hidden="true">
+            <svg class="icon-svg" width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <polygon points="12,3 20,6 20,14 12,21 4,14 4,6" stroke="currentColor" stroke-width="2" stroke-linejoin="miter"/>
+              <polygon data-clothoid-rect="9.5,9.5,5,5,2.5" points="10,10 14,10 14,14 10,14" fill="currentColor"/>
+            </svg>
+          </div>
+          <div class="panel-title-group">
+            <h2 id="heading-psk">Manual 512-byte peer PSK</h2>
+            <p class="panel-desc">Provide an out-of-band pre-shared key for direct peer session hardening.</p>
+          </div>
+        </div>
+
+        <form id="form-psk" class="secret-form" autocomplete="off">
+          <div class="field-group">
+            <label for="manual-psk">Peer PSK</label>
+            <div class="secret-field clothoid-input" data-clothoid="16">
+              <div class="secret-field-inner clothoid-input" data-clothoid="14">
+                <input id="manual-psk" name="manual-psk" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="Enter peer PSK secret" required>
+                <button type="button" class="secret-vis-toggle clothoid-btn" data-clothoid="11" data-target="manual-psk" aria-label="Show Peer PSK" aria-pressed="false">
+                  <svg class="icon-svg icon-eye-open" width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <polygon data-clothoid-eye="12,12,10,6" points="2,12 8,6 16,6 22,12 16,18 8,18" stroke="currentColor" stroke-width="2" stroke-linejoin="miter"/>
+                    <polygon data-clothoid-rect="9.5,9.5,5,5,2.5" points="10,10 14,10 14,14 10,14" fill="currentColor"/>
+                  </svg>
+                  <svg class="icon-svg icon-eye-closed hidden" width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <polygon data-clothoid-eye="12,12,10,6" points="2,12 8,6 16,6 22,12 16,18 8,18" stroke="currentColor" stroke-width="2" stroke-linejoin="miter"/>
+                    <line x1="4" y1="4" x2="20" y2="20" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" class="btn-primary clothoid-btn" data-clothoid="18">Save peer PSK</button>
+            <div id="status-psk" class="status-msg" role="status" aria-live="polite"></div>
+          </div>
+        </form>
+      </section>
+    </main>
+
+    <footer class="console-footer clothoid-panel" data-clothoid="22" aria-label="Transport security summary">
+      <div class="footer-cell">
+        <span class="footer-key">Transport</span>
+        <span class="footer-val mono">Loopback only</span>
+      </div>
+      <div class="footer-cell">
+        <span class="footer-key">Session cookie</span>
+        <span class="footer-val mono">HttpOnly SameSite=Strict</span>
+      </div>
+      <div class="footer-cell">
+        <span class="footer-key">Mutation guard</span>
+        <span class="footer-val mono">Origin + X-IVMesh-CSRF</span>
+      </div>
+      <div class="footer-cell">
+        <span class="footer-key">Payload memory</span>
+        <span class="footer-val mono">Zeroed after submit</span>
+      </div>
+    </footer>
+  </div>
+
+  <script src="/static/clothoid.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

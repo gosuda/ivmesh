@@ -29,7 +29,7 @@ type TrayApp struct {
 	BrowserFn  func(url string) error
 }
 
-// Start launches the hardened loopback WebUI backed by ivmeshd LocalAPI and
+// Start launches the loopback WebUI backed by ivmeshd LocalAPI and
 // returns the single-use launch URL plus a shutdown function.
 func (a *TrayApp) Start(ctx context.Context) (launchURL string, shutdown func(context.Context) error, err error) {
 	logger := a.Logger

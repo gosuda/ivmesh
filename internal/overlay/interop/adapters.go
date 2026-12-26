@@ -15,6 +15,8 @@ import (
 	"gosuda.org/ivmesh/internal/overlay/dns"
 )
 
+const maxAdapterStatusBytes = 8 << 20
+
 // LegacyPeer represents a discovered Tailscale or NetBird peer from read-only status adapters.
 type LegacyPeer struct {
 	Provider string // "ts" or "nb"
@@ -110,9 +112,12 @@ func (a *TailscaleAdapter) DiscoverPeers(ctx context.Context) ([]LegacyPeer, boo
 	if resp.StatusCode != http.StatusOK {
 		return nil, false, fmt.Errorf("interop/tailscale: unexpected status %d", resp.StatusCode)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAdapterStatusBytes+1))
 	if err != nil {
 		return nil, false, err
+	}
+	if len(raw) > maxAdapterStatusBytes {
+		return nil, false, fmt.Errorf("interop/tailscale: status output exceeds %d bytes", maxAdapterStatusBytes)
 	}
 	return ParseTailscaleStatusJSON(raw)
 }
@@ -187,16 +192,41 @@ func (a *NetBirdAdapter) DiscoverPeers(ctx context.Context) ([]LegacyPeer, bool,
 	var err error
 	if a.RunFunc != nil {
 		raw, err = a.RunFunc(ctx)
+		if err != nil {
+			return nil, false, fmt.Errorf("interop/netbird: status: %w", err)
+		}
+		if len(raw) > maxAdapterStatusBytes {
+			return nil, false, fmt.Errorf("interop/netbird: status output exceeds %d bytes", maxAdapterStatusBytes)
+		}
 	} else {
 		bin := a.BinaryPath
 		if bin == "" {
 			bin = "netbird"
 		}
 		cmd := exec.CommandContext(ctx, bin, "status", "--json")
-		raw, err = cmd.Output()
-	}
-	if err != nil {
-		return nil, false, fmt.Errorf("interop/netbird: status: %w", err)
+		stdout, pipeErr := cmd.StdoutPipe()
+		if pipeErr != nil {
+			return nil, false, fmt.Errorf("interop/netbird: stdout pipe: %w", pipeErr)
+		}
+		if startErr := cmd.Start(); startErr != nil {
+			return nil, false, fmt.Errorf("interop/netbird: start: %w", startErr)
+		}
+		var readErr error
+		raw, readErr = io.ReadAll(io.LimitReader(stdout, maxAdapterStatusBytes+1))
+		if len(raw) > maxAdapterStatusBytes {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			_ = cmd.Wait()
+			return nil, false, fmt.Errorf("interop/netbird: status output exceeds %d bytes", maxAdapterStatusBytes)
+		}
+		waitErr := cmd.Wait()
+		if readErr != nil {
+			return nil, false, fmt.Errorf("interop/netbird: read status: %w", readErr)
+		}
+		if waitErr != nil {
+			return nil, false, fmt.Errorf("interop/netbird: status: %w", waitErr)
+		}
 	}
 	return ParseNetBirdStatusJSON(raw)
 }

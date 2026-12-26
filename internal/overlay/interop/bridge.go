@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 
 	"gosuda.org/ivmesh/internal/dataplane/acl"
 	"gosuda.org/ivmesh/internal/dataplane/l3"
@@ -15,9 +15,16 @@ import (
 	"gosuda.org/ivmesh/internal/overlay/routing"
 )
 
+const (
+	defaultMaxInboundConns = 256
+	defaultBridgeDialTTL   = 10 * time.Second
+	defaultBridgeIdleTTL   = 2 * time.Minute
+)
+
 var (
 	ErrSourceOutsideInteropCIDR = errors.New("interop/bridge: remote address outside approved interop zone CIDR")
 	ErrInteropDowngradeDenied   = errors.New("interop/bridge: ACL denied flow (allowInteropDowngrade required)")
+	ErrUnsupportedProtocol      = errors.New("interop/bridge: unsupported transport protocol")
 )
 
 // BridgeConfig configures a Level 2 dual-homed gateway bridge between an ivmesh mesh
@@ -35,6 +42,12 @@ type BridgeConfig struct {
 	DialLegacy func(ctx context.Context, network, address string) (net.Conn, error)
 	// DialMesh dials the ivmesh overlay target carrying the legacy RemoteAddr principal.
 	DialMesh func(ctx context.Context, srcIP netip.Addr, dstAddr netip.AddrPort) (net.Conn, error)
+	// MaxInboundConns caps concurrent ServeInboundForwarder connections (default 256).
+	MaxInboundConns int
+	// DialTimeout bounds inbound DialMesh attempts (default 10s).
+	DialTimeout time.Duration
+	// IdleTimeout bounds per-connection read/write idle periods (default 2m).
+	IdleTimeout time.Duration
 }
 
 // GatewayBridge implements Level 2 cross-platform gvisor/explicit-listener bridging
@@ -54,6 +67,35 @@ func NewGatewayBridge(cfg BridgeConfig) (*GatewayBridge, error) {
 	}
 	if len(cfg.InteropZoneCIDRs) == 0 {
 		return nil, fmt.Errorf("interop/bridge: at least one approved InteropZoneCIDR is required")
+	}
+	normInterop := make([]netip.Prefix, 0, len(cfg.InteropZoneCIDRs))
+	for _, p := range cfg.InteropZoneCIDRs {
+		np, ok := routing.NormalizePrefix(p)
+		if !ok {
+			return nil, fmt.Errorf("interop/bridge: invalid InteropZoneCIDR %q", p)
+		}
+		normInterop = append(normInterop, np)
+	}
+	cfg.InteropZoneCIDRs = normInterop
+	if len(cfg.MeshCIDRs) > 0 {
+		normMesh := make([]netip.Prefix, 0, len(cfg.MeshCIDRs))
+		for _, p := range cfg.MeshCIDRs {
+			np, ok := routing.NormalizePrefix(p)
+			if !ok {
+				return nil, fmt.Errorf("interop/bridge: invalid MeshCIDR %q", p)
+			}
+			normMesh = append(normMesh, np)
+		}
+		cfg.MeshCIDRs = normMesh
+	}
+	if cfg.MaxInboundConns <= 0 {
+		cfg.MaxInboundConns = defaultMaxInboundConns
+	}
+	if cfg.DialTimeout <= 0 {
+		cfg.DialTimeout = defaultBridgeDialTTL
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = defaultBridgeIdleTTL
 	}
 	if cfg.DialLegacy == nil {
 		var d net.Dialer
@@ -83,31 +125,40 @@ func (b *GatewayBridge) UpdatePolicy(p *acl.CompiledPolicy) {
 //  2. Verifies destination IP passes the pre-connect EgressFilter (addr.Unmap + InteropZoneCIDR).
 //  3. Dials the legacy endpoint (SNATed by gvisor/host socket unless NonSNATOutbound is enabled).
 func (b *GatewayBridge) DialOutbound(ctx context.Context, src acl.Principal, proto routing.EgressProto, dst netip.AddrPort) (net.Conn, error) {
-	ipProto := l3.ProtoTCP
-	netName := "tcp"
-	if proto == routing.EgressProtoUDP {
+	var ipProto uint8
+	var netName string
+	switch proto {
+	case routing.EgressProtoTCP:
+		ipProto = l3.ProtoTCP
+		netName = "tcp"
+	case routing.EgressProtoUDP:
 		ipProto = l3.ProtoUDP
 		netName = "udp"
+	case routing.EgressProtoICMP:
+		return nil, fmt.Errorf("%w: %s not supported by GatewayBridge.DialOutbound", ErrUnsupportedProtocol, proto)
+	default:
+		return nil, fmt.Errorf("%w: %d", ErrUnsupportedProtocol, proto)
 	}
 
-	dstIP := dst.Addr().Unmap()
-	if err := b.egressFilter.Check(proto, dstIP); err != nil {
+	if err := b.egressFilter.Check(proto, dst.Addr()); err != nil {
 		return nil, err
 	}
+	dstIP := dst.Addr().WithZone("").Unmap()
 
 	b.mu.RLock()
 	pol := b.policy
 	b.mu.RUnlock()
 
-	if pol != nil {
-		dstPrincipal := acl.Principal{
-			IP:   dstIP,
-			Zone: b.cfg.ZoneName,
-		}
-		dec := pol.Evaluate(src, dstPrincipal, ipProto, dst.Port())
-		if !dec.Allowed {
-			return nil, fmt.Errorf("%w: rule=%s", ErrInteropDowngradeDenied, dec.MatchedRuleID)
-		}
+	if pol == nil {
+		return nil, ErrInteropDowngradeDenied
+	}
+	dstPrincipal := acl.Principal{
+		IP:   dstIP,
+		Zone: b.cfg.ZoneName,
+	}
+	dec := pol.Evaluate(src, dstPrincipal, ipProto, dst.Port())
+	if !dec.Allowed {
+		return nil, fmt.Errorf("%w: rule=%s", ErrInteropDowngradeDenied, dec.MatchedRuleID)
 	}
 
 	return b.cfg.DialLegacy(ctx, netName, netip.AddrPortFrom(dstIP, dst.Port()).String())
@@ -118,10 +169,10 @@ func (b *GatewayBridge) DialOutbound(ctx context.Context, src acl.Principal, pro
 //   - Strips any host tags and classifies source strictly as zone:<name>.
 //   - Enforces allowInteropDowngrade: true against target MeshPrincipal.
 func (b *GatewayBridge) AuthorizeInbound(remoteIP netip.Addr, target acl.Principal, ipProto uint8, dstPort uint16) error {
-	if !remoteIP.IsValid() {
+	if !remoteIP.IsValid() || remoteIP.Zone() != "" {
 		return ErrSourceOutsideInteropCIDR
 	}
-	remoteIP = remoteIP.Unmap()
+	remoteIP = remoteIP.WithZone("").Unmap()
 	inZone := false
 	for _, pfx := range b.cfg.InteropZoneCIDRs {
 		if pfx.Contains(remoteIP) {
@@ -158,6 +209,7 @@ func (b *GatewayBridge) ServeInboundForwarder(ctx context.Context, ln net.Listen
 	if b.cfg.DialMesh == nil {
 		return fmt.Errorf("interop/bridge: DialMesh callback is required")
 	}
+	sem := make(chan struct{}, b.cfg.MaxInboundConns)
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
@@ -170,7 +222,15 @@ func (b *GatewayBridge) ServeInboundForwarder(ctx context.Context, ln net.Listen
 			}
 			return err
 		}
-		go b.handleInboundConn(ctx, conn, target, targetAddr)
+		select {
+		case sem <- struct{}{}:
+			go func(c net.Conn) {
+				defer func() { <-sem }()
+				b.handleInboundConn(ctx, c, target, targetAddr)
+			}(conn)
+		default:
+			_ = conn.Close()
+		}
 	}
 }
 
@@ -185,21 +245,23 @@ func (b *GatewayBridge) handleInboundConn(ctx context.Context, client net.Conn, 
 	if !ok {
 		return
 	}
-	remoteIP = remoteIP.Unmap()
+	remoteIP = remoteIP.WithZone("").Unmap()
 	if err := b.AuthorizeInbound(remoteIP, target, l3.ProtoTCP, targetAddr.Port()); err != nil {
 		return
 	}
-	meshConn, err := b.cfg.DialMesh(ctx, remoteIP, targetAddr)
+	dialCtx, cancel := context.WithTimeout(ctx, b.cfg.DialTimeout)
+	defer cancel()
+	meshConn, err := b.cfg.DialMesh(dialCtx, remoteIP, targetAddr)
 	if err != nil {
 		return
 	}
 	defer meshConn.Close()
-	relayBidirectional(client, meshConn)
+	relayBidirectionalWithTimeout(ctx, client, meshConn, b.cfg.IdleTimeout)
 }
 
 // BuildLinuxBridgeNftables generates the paired Linux `table inet ivmesh` stateful return
 // rules (for IPv4 `ip` and, when present, IPv6 `ip6`) alongside default-drop isolation.
-func (b *GatewayBridge) BuildLinuxBridgeNftables() multimesh.NftablesPlan {
+func (b *GatewayBridge) BuildLinuxBridgeNftables() (multimesh.NftablesPlan, error) {
 	var specs []multimesh.BridgeRuleSpec
 	for _, ic := range b.cfg.InteropZoneCIDRs {
 		for _, mc := range b.cfg.MeshCIDRs {
@@ -219,21 +281,53 @@ func (b *GatewayBridge) BuildLinuxBridgeNftables() multimesh.NftablesPlan {
 }
 
 func relayBidirectional(a, b net.Conn) {
+	relayBidirectionalWithTimeout(context.Background(), a, b, defaultBridgeIdleTTL)
+}
+
+func relayBidirectionalWithTimeout(ctx context.Context, a, b net.Conn, idleTimeout time.Duration) {
+	if idleTimeout <= 0 {
+		idleTimeout = defaultBridgeIdleTTL
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = a.Close()
+			_ = b.Close()
+		case <-done:
+		}
+	}()
+	defer close(done)
+
+	copyLoop := func(dst, src net.Conn) {
+		buf := make([]byte, 32*1024)
+		for {
+			_ = src.SetReadDeadline(time.Now().Add(idleTimeout))
+			n, rerr := src.Read(buf)
+			if n > 0 {
+				_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
+				if _, werr := dst.Write(buf[:n]); werr != nil {
+					break
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(b, a)
-		if cw, ok := b.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		}
+		copyLoop(b, a)
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(a, b)
-		if cw, ok := a.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		}
+		copyLoop(a, b)
 	}()
 	wg.Wait()
 }

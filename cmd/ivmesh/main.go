@@ -386,7 +386,7 @@ func newAdminCmd(opts *cliOptions) *cobra.Command {
 	var listenAddr string
 	cmd := &cobra.Command{
 		Use:   "admin",
-		Short: "Start a hardened local loopback WebUI admin console",
+		Short: "Start the local loopback WebUI admin console",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			srv, ln, httpSrv, err := webui.ListenAndServe(webui.Config{
 				ListenAddr: listenAddr,

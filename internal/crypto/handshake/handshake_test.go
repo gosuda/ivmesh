@@ -292,3 +292,179 @@ func TestHandshakeRejectsSelfReflection(t *testing.T) {
 		t.Fatalf("expected ErrReflection on InitiateWithPSK responder, got %v (I=%v)", errR, errI)
 	}
 }
+
+func TestRekeyCRLRevocationPreservationProvisionalAndWireSize(t *testing.T) {
+	fix := makeFixture(t)
+
+	// 1. Large 3-of-5 SLH-DSA-256f HandshakeResp must fit within MaxFrameSize (256 KiB) with vtprotobuf.
+	largeCert := *fix.certB
+	largeCert.QuorumSigs = []cert.QuorumSignature{
+		{SignerReplicaID: "r1", SuiteID: sign.SuiteSLHDSASHAKE256f, Signature: bytes.Repeat([]byte{0x11}, 49856)},
+		{SignerReplicaID: "r2", SuiteID: sign.SuiteSLHDSASHAKE256f, Signature: bytes.Repeat([]byte{0x22}, 49856)},
+		{SignerReplicaID: "r3", SuiteID: sign.SuiteSLHDSASHAKE256f, Signature: bytes.Repeat([]byte{0x33}, 49856)},
+	}
+	bigResp := HandshakeResp{
+		SelectedAEAD: aead.SuiteAES256GCM,
+		CTClassical:  make([]byte, 133),
+		CTPQ:         make([]byte, 1568),
+		SessionIDR:   77,
+		NodeCertR:    &largeCert,
+		Signature:    bytes.Repeat([]byte{0x44}, 49856),
+	}
+	var wireBuf bytes.Buffer
+	if err := marshalMsg(&wireBuf, MsgHandshakeResp, &bigResp); err != nil {
+		t.Fatalf("SLH-DSA-256f 3-of-5 HandshakeResp exceeded MaxFrameSize: %v", err)
+	}
+	var decodedResp HandshakeResp
+	if err := unmarshalMsg(&wireBuf, MsgHandshakeResp, &decodedResp); err != nil {
+		t.Fatalf("unmarshalMsg SLH-DSA-256f HandshakeResp: %v", err)
+	}
+	if len(decodedResp.NodeCertR.QuorumSigs) != 3 || len(decodedResp.Signature) != 49856 {
+		t.Fatalf("unexpected decoded SLH-DSA-256f frame sizes")
+	}
+
+	// 2. Establish baseline session and verify soft rekey preserves CRL epoch/digest
+	//    and rejects revoked unchanged peer certs.
+	crlA := &cert.CRL{MeshID: "ops", CRLEpoch: 4, IssuedAt: fix.now, ExpiresAt: fix.now + 3600}
+	crlB := &cert.CRL{MeshID: "ops", CRLEpoch: 6, IssuedAt: fix.now, ExpiresAt: fix.now + 3600}
+
+	cfgA := Config{
+		MeshID: "ops", KEMSuiteID: kem.SuiteP521MLKEM1024, OfferedAEADs: aead.SupportedIDs(),
+		LocalCert: fix.certA, LocalPrivKey: fix.privA, TrustBundle: fix.tb, CRL: crlA, Rand: rand.Reader,
+	}
+	cfgB := Config{
+		MeshID: "ops", KEMSuiteID: kem.SuiteP521MLKEM1024, PreferredAEADs: aead.SupportedIDs(),
+		LocalCert: fix.certB, LocalPrivKey: fix.privB, TrustBundle: fix.tb, CRL: crlB, Rand: rand.Reader,
+	}
+	c1, c2 := net.Pipe()
+	var sessA, sessB *SessionState
+	var errA, errB error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sessB, errB = Respond(c2, cfgB, 200)
+	}()
+	sessA, errA = Initiate(c1, cfgA, 100)
+	<-done
+	if errA != nil || errB != nil {
+		t.Fatalf("initial handshake: A=%v B=%v", errA, errB)
+	}
+
+	// Soft rekey with bumped CRL epochs preserves/updates RemoteCRLEpoch/RemoteCRLDigest.
+	cfgA.CRL = &cert.CRL{MeshID: "ops", CRLEpoch: 5, IssuedAt: fix.now, ExpiresAt: fix.now + 3600}
+	cfgB.CRL = &cert.CRL{MeshID: "ops", CRLEpoch: 8, IssuedAt: fix.now, ExpiresAt: fix.now + 3600}
+	var rkA, rkB *SessionState
+	done = make(chan struct{})
+	go func() {
+		defer close(done)
+		rkB, errB = RespondRekey(c2, cfgB, sessB, 201, nil)
+	}()
+	rkA, errA = InitiateRekey(c1, cfgA, sessA, 101, nil)
+	<-done
+	if errA != nil || errB != nil {
+		t.Fatalf("rekey: A=%v B=%v", errA, errB)
+	}
+	if rkA.RemoteCRLEpoch != 8 || rkA.RemoteCRLDigest != cfgB.CRL.SummaryDigest() {
+		t.Fatalf("initiator RemoteCRL lost on rekey: epoch=%d", rkA.RemoteCRLEpoch)
+	}
+	if rkB.RemoteCRLEpoch != 5 || rkB.RemoteCRLDigest != cfgA.CRL.SummaryDigest() {
+		t.Fatalf("responder RemoteCRL lost on rekey: epoch=%d", rkB.RemoteCRLEpoch)
+	}
+	sessA.Clear()
+	sessB.Clear()
+	_ = c1.Close()
+	_ = c2.Close()
+
+	// 3. Revoked unchanged peer cert must fail rekey immediately.
+	cfgBRevoked := cfgB
+	cfgBRevoked.CRL = &cert.CRL{
+		MeshID: "ops", CRLEpoch: 9, IssuedAt: fix.now, ExpiresAt: fix.now + 3600,
+		RevokedSerials: []uint64{fix.certA.Serial},
+	}
+	p1, p2 := net.Pipe()
+	_, errRev := RespondRekey(p2, cfgBRevoked, rkB, 202, nil)
+	_ = p1.Close()
+	_ = p2.Close()
+	if !errors.Is(errRev, cert.ErrRevoked) {
+		t.Fatalf("expected cert.ErrRevoked on revoked peer rekey, got %v", errRev)
+	}
+
+	// 4. Dropped RekeyCommit with OnProvisionalRekey installs provisional RX cipher
+	//    that authenticates initiator's first data packet on NewSessionID_R.
+	iConn, iProxy := net.Pipe()
+	rProxy, rConn := net.Pipe()
+	go func() {
+		defer rProxy.Close()
+		defer iProxy.Close()
+		// Forward RekeyInit I -> R
+		mt, pl, err := ReadFrame(iProxy)
+		if err != nil {
+			return
+		}
+		_ = WriteFrame(rProxy, mt, pl)
+		// Forward RekeyResp R -> I
+		mt, pl, err = ReadFrame(rProxy)
+		if err != nil {
+			return
+		}
+		_ = WriteFrame(iProxy, mt, pl)
+		// Drop RekeyCommit from I and close R side so RespondRekey sees EOF.
+		_, _, _ = ReadFrame(iProxy)
+	}()
+
+	var provisional *SessionState
+	cfgBProv := cfgB
+	cfgBProv.OnProvisionalRekey = func(s *SessionState) {
+		provisional = s
+	}
+	done = make(chan struct{})
+	var rkA2 *SessionState
+	var errA2, errB2 error
+	go func() {
+		defer close(done)
+		_, errB2 = RespondRekey(rConn, cfgBProv, rkB, 203, nil)
+	}()
+	rkA2, errA2 = InitiateRekey(iConn, cfgA, rkA, 103, nil)
+	<-done
+	_ = iConn.Close()
+	_ = rConn.Close()
+	if errA2 != nil {
+		t.Fatalf("initiator rekey failed: %v", errA2)
+	}
+	if !errors.Is(errB2, ErrRekeyCommitDropped) {
+		t.Fatalf("expected ErrRekeyCommitDropped on responder, got %v", errB2)
+	}
+	if provisional == nil {
+		t.Fatal("expected OnProvisionalRekey to receive provisional session")
+	}
+	pkt, _, err := rkA2.Cipher.SealFrame(nil, envelope.FrameData, []byte("hello-after-dropped-commit"))
+	if err != nil {
+		t.Fatalf("SealFrame on initiator new session: %v", err)
+	}
+	ft, pt, _, err := provisional.Cipher.OpenFrame(nil, pkt)
+	if err != nil || ft != envelope.FrameData || string(pt) != "hello-after-dropped-commit" {
+		t.Fatalf("provisional RX failed to decrypt first packet: ft=%d pt=%q err=%v", ft, string(pt), err)
+	}
+	provisional.ConfirmProvisional()
+	provisional.Clear()
+	rkA2.Clear()
+	rkA.Clear()
+	rkB.Clear()
+
+	// 5. CRLSync vtprotobuf round-trip.
+	var crlBuf bytes.Buffer
+	if err := WriteCRLSyncReq(&crlBuf, CRLSyncReq{MeshID: "ops", HaveEpoch: 3}); err != nil {
+		t.Fatalf("WriteCRLSyncReq: %v", err)
+	}
+	gotReq, err := ReadCRLSyncReq(&crlBuf)
+	if err != nil || gotReq.MeshID != "ops" || gotReq.HaveEpoch != 3 {
+		t.Fatalf("ReadCRLSyncReq: %+v err=%v", gotReq, err)
+	}
+	if err := WriteCRLSyncResp(&crlBuf, CRLSyncResp{CRL: cfgB.CRL}); err != nil {
+		t.Fatalf("WriteCRLSyncResp: %v", err)
+	}
+	gotResp, err := ReadCRLSyncResp(&crlBuf)
+	if err != nil || gotResp.CRL == nil || gotResp.CRL.CRLEpoch != 8 {
+		t.Fatalf("ReadCRLSyncResp: %+v err=%v", gotResp, err)
+	}
+}

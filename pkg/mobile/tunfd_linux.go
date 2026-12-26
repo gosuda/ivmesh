@@ -18,5 +18,10 @@ func wrapUnmonitoredTUNFD(tunFD int, _ int) (device.PacketDevice, error) {
 	if err != nil {
 		return nil, fmt.Errorf("mobile: CreateUnmonitoredTUNFromFD(%d): %w", tunFD, err)
 	}
-	return device.WrapTUNDevice(tdev)
+	dev, err := device.WrapTUNDevice(tdev)
+	if err != nil {
+		_ = tdev.Close()
+		return nil, err
+	}
+	return dev, nil
 }

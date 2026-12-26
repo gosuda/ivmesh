@@ -135,7 +135,10 @@ func TestBuildIsolationNftablesAndBridgeExceptions(t *testing.T) {
 		t.Fatalf("AddBridgeException IPv6 failed: %v", err)
 	}
 
-	plan := mgr.BuildIsolationNftables()
+	plan, err := mgr.BuildIsolationNftables()
+	if err != nil {
+		t.Fatalf("BuildIsolationNftables failed: %v", err)
+	}
 	rendered := plan.Render()
 
 	required := []string{
@@ -161,5 +164,109 @@ func TestBuildIsolationNftablesAndBridgeExceptions(t *testing.T) {
 	idxDrop := strings.Index(rendered, `iifname "tailscale0" oifname "ivm*" drop`)
 	if idxAccept < 0 || idxDrop < 0 || idxAccept > idxDrop {
 		t.Fatalf("bridge accept rule must precede default-drop rule")
+	}
+}
+
+func TestMultiMeshSecurityGuardsPrefixInjectionAndCrossOverlap(t *testing.T) {
+	mgr := NewManager("tailscale0", "wt0")
+
+	// Reject invalid primary CIDR and invalid IPv4-mapped IPv6 prefix.
+	if err := mgr.Mount(MeshMount{
+		MeshID:       "m-bad-pfx",
+		Slug:         "bad",
+		TUNName:      "ivm0",
+		PrimaryCIDRs: []netip.Prefix{{}},
+	}); !errors.Is(err, ErrInvalidPrefix) {
+		t.Fatalf("expected ErrInvalidPrefix for zero prefix, got %v", err)
+	}
+	if err := mgr.Mount(MeshMount{
+		MeshID:       "m-bad-4in6",
+		Slug:         "bad4in6",
+		TUNName:      "ivm0",
+		PrimaryCIDRs: []netip.Prefix{netip.MustParsePrefix("::ffff:10.0.0.0/64")},
+	}); !errors.Is(err, ErrInvalidPrefix) {
+		t.Fatalf("expected ErrInvalidPrefix for ::ffff:10.0.0.0/64, got %v", err)
+	}
+
+	// Reject reserved slugs ts / nb.
+	for _, slug := range []string{"ts", "nb", "TS"} {
+		if err := mgr.Mount(MeshMount{
+			MeshID:       "m-res-" + slug,
+			Slug:         slug,
+			TUNName:      "ivm0",
+			PrimaryCIDRs: []netip.Prefix{netip.MustParsePrefix("10.240.0.0/16")},
+		}); !errors.Is(err, ErrReservedMeshSlug) {
+			t.Fatalf("expected ErrReservedMeshSlug for %q, got %v", slug, err)
+		}
+	}
+
+	// Mount first mesh with primary 10.240.0.0/16 and subnet route 10.42.0.0/16.
+	if err := mgr.Mount(MeshMount{
+		MeshID:       "m1",
+		Slug:         "ops",
+		TUNName:      "ivm0",
+		PrimaryCIDRs: []netip.Prefix{netip.MustParsePrefix("10.240.0.0/16")},
+		SubnetRoutes: []SubnetRouteSpec{
+			{Prefix: netip.MustParsePrefix("10.42.0.0/16"), HasPriority: true, RoutePriority: 100},
+		},
+	}); err != nil {
+		t.Fatalf("mount m1: %v", err)
+	}
+
+	// Reject new mesh whose SubnetRoute overlaps existing PrimaryCIDR.
+	if err := mgr.Mount(MeshMount{
+		MeshID:       "m2",
+		Slug:         "corp",
+		TUNName:      "ivm1",
+		PrimaryCIDRs: []netip.Prefix{netip.MustParsePrefix("10.241.0.0/16")},
+		SubnetRoutes: []SubnetRouteSpec{
+			{Prefix: netip.MustParsePrefix("10.240.1.0/24"), HasPriority: true, RoutePriority: 50},
+		},
+	}); !errors.Is(err, ErrPrimaryCIDROverlap) {
+		t.Fatalf("expected ErrPrimaryCIDROverlap for subnet overlapping primary, got %v", err)
+	}
+
+	// Reject new mesh whose PrimaryCIDR overlaps existing SubnetRoute.
+	if err := mgr.Mount(MeshMount{
+		MeshID:       "m3",
+		Slug:         "dev",
+		TUNName:      "ivm2",
+		PrimaryCIDRs: []netip.Prefix{netip.MustParsePrefix("10.42.10.0/24")},
+	}); !errors.Is(err, ErrPrimaryCIDROverlap) {
+		t.Fatalf("expected ErrPrimaryCIDROverlap for primary overlapping subnet, got %v", err)
+	}
+
+	// Reject nftables rule injection in interface names via AddBridgeException and BuildIsolationNftables.
+	badIfaces := []string{
+		`eth0" accept; #`,
+		"eth0\naccept",
+		"ivm*",
+		"toolonginterfacename16",
+		"..",
+		"eth 0",
+	}
+	for _, bad := range badIfaces {
+		err := mgr.AddBridgeException(BridgeRuleSpec{
+			LegacyInterface: bad,
+			MeshInterface:   "ivm0",
+			InteropCIDR:     netip.MustParsePrefix("100.100.10.0/24"),
+			MeshCIDR:        netip.MustParsePrefix("10.240.0.0/16"),
+		})
+		if !errors.Is(err, ErrInvalidInterfaceName) {
+			t.Fatalf("AddBridgeException(%q): expected ErrInvalidInterfaceName, got %v", bad, err)
+		}
+		_, err = BuildIsolationNftables([]string{bad}, nil)
+		if !errors.Is(err, ErrInvalidInterfaceName) {
+			t.Fatalf("BuildIsolationNftables(legacy=%q): expected ErrInvalidInterfaceName, got %v", bad, err)
+		}
+		_, err = BuildIsolationNftables([]string{"tailscale0"}, []BridgeRuleSpec{{
+			LegacyInterface: "tailscale0",
+			MeshInterface:   bad,
+			InteropCIDR:     netip.MustParsePrefix("100.100.10.0/24"),
+			MeshCIDR:        netip.MustParsePrefix("10.240.0.0/16"),
+		}})
+		if !errors.Is(err, ErrInvalidInterfaceName) {
+			t.Fatalf("BuildIsolationNftables(mesh=%q): expected ErrInvalidInterfaceName, got %v", bad, err)
+		}
 	}
 }

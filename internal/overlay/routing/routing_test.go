@@ -313,3 +313,100 @@ func TestBuildLinuxExitNodePlanDualStackAndIPv4OnlyBlackhole(t *testing.T) {
 		t.Fatalf("expected 2 rp_filter advisories, got %d", len(warns))
 	}
 }
+
+func TestEgressFilterRejectsIPv6Zones(t *testing.T) {
+	f := NewEgressFilter(EgressFilterConfig{
+		Mode: EgressModeExitNode,
+		VPNInterfaceCIDRs: []netip.Prefix{
+			netip.MustParsePrefix("203.0.113.0/24"),
+			netip.MustParsePrefix("::ffff:198.18.0.0/112"),
+		},
+		HostLocalIPs: []netip.Addr{
+			netip.MustParseAddr("2001:db8:1::10%eth0"),
+		},
+	})
+
+	zonedTargets := []string{
+		"::1%lo0",
+		"fe80::1%eth0",
+		"fd00:ec2::254%eth0",
+		"::ffff:169.254.169.254%eth0",
+		"2001:db8:1::10%eth0",
+		"2606:4700:4700::1111%eth0",
+	}
+	for _, raw := range zonedTargets {
+		ip := netip.MustParseAddr(raw)
+		for _, proto := range []EgressProto{EgressProtoTCP, EgressProtoUDP, EgressProtoICMP} {
+			if err := f.Check(proto, ip); !errors.Is(err, ErrEgressDenied) {
+				t.Fatalf("expected zoned %s %s to be denied, got err=%v", proto, raw, err)
+			}
+		}
+	}
+
+	// Verify IPv4-mapped IPv6 VPN CIDR (::ffff:198.18.0.0/112 -> 198.18.0.0/16) is normalized.
+	if err := f.Check(EgressProtoTCP, netip.MustParseAddr("198.18.1.5")); !errors.Is(err, ErrEgressDenied) {
+		t.Fatalf("expected IPv4-mapped VPN CIDR to block 198.18.1.5, got %v", err)
+	}
+}
+
+func TestNormalizePrefixAndIPv4MappedIPv6Safety(t *testing.T) {
+	if _, ok := NormalizePrefix(netip.Prefix{}); ok {
+		t.Fatal("expected invalid zero prefix to fail NormalizePrefix")
+	}
+	if _, ok := NormalizePrefix(netip.MustParsePrefix("::ffff:10.0.0.0/64")); ok {
+		t.Fatal("expected ::ffff:10.0.0.0/64 (bits < 96) to fail NormalizePrefix")
+	}
+	got, ok := NormalizePrefix(netip.MustParsePrefix("::ffff:10.1.2.3/104"))
+	if !ok || got != netip.MustParsePrefix("10.0.0.0/8") {
+		t.Fatalf("NormalizePrefix(::ffff:10.1.2.3/104) = (%v, %v), want 10.0.0.0/8", got, ok)
+	}
+
+	// LPMTable must not panic on IPv4-mapped IPv6 prefixes and must match unmapped IPv4 addresses.
+	tbl := NewLPMTable[string]()
+	tbl.Insert(netip.MustParsePrefix("::ffff:10.0.0.0/104"), "v4-mapped")
+	tbl.Insert(netip.MustParsePrefix("::ffff:10.0.0.0/64"), "invalid-ignored")
+	if v, pfx, found := tbl.Lookup(netip.MustParseAddr("10.5.6.7")); !found || v != "v4-mapped" || pfx != netip.MustParsePrefix("10.0.0.0/8") {
+		t.Fatalf("LPM lookup after 4in6 insert = (%q, %v, %v)", v, pfx, found)
+	}
+	if !tbl.Delete(netip.MustParsePrefix("::ffff:10.0.0.0/104")) {
+		t.Fatal("LPM Delete on normalized 4in6 prefix returned false")
+	}
+	tbl.ReplaceAll([]Entry[string]{
+		{Prefix: netip.MustParsePrefix("::ffff:192.0.2.0/120"), Value: "doc"},
+		{Prefix: netip.MustParsePrefix("::ffff:192.0.2.0/64"), Value: "bad"},
+	})
+	if v, _, found := tbl.Lookup(netip.MustParseAddr("192.0.2.42")); !found || v != "doc" {
+		t.Fatalf("LPM ReplaceAll lookup = (%q, %v), want doc", v, found)
+	}
+
+	// Failover selector rejects invalid prefix and normalizes 4in6 prefix.
+	sel := NewSubnetRouterSelector()
+	if _, ok := sel.Upsert(SubnetCandidate{NodeID: "bad", Prefix: netip.Prefix{}, RouteInfo: PeerRouteInfo{Alive: true}}); ok {
+		t.Fatal("expected invalid prefix Upsert to be ignored")
+	}
+	if _, ok := sel.Upsert(SubnetCandidate{NodeID: "n1", Prefix: netip.MustParsePrefix("::ffff:10.42.0.0/112"), RouteInfo: PeerRouteInfo{Alive: true}}); !ok {
+		t.Fatal("expected valid 4in6 Upsert to succeed")
+	}
+	if active, ok := sel.Active(netip.MustParsePrefix("10.42.0.0/16")); !ok || active.NodeID != "n1" {
+		t.Fatalf("Active(10.42.0.0/16) = (%+v, %v), want n1", active, ok)
+	}
+
+	// BuildLinuxExitNodePlan normalizes 4in6 mounted CIDRs.
+	plan, err := BuildLinuxExitNodePlan(ExitNodeConfig{
+		TUNName:          "ivm0",
+		HasIPv4:          true,
+		MountedMeshCIDRs: []netip.Prefix{netip.MustParsePrefix("::ffff:10.240.0.0/112")},
+	})
+	if err != nil {
+		t.Fatalf("BuildLinuxExitNodePlan: %v", err)
+	}
+	foundNorm := false
+	for _, r := range plan.Routes {
+		if r.Dst == netip.MustParsePrefix("10.240.0.0/16") && r.Family == 4 {
+			foundNorm = true
+		}
+	}
+	if !foundNorm {
+		t.Fatalf("expected normalized 10.240.0.0/16 route in exit node plan, got %+v", plan.Routes)
+	}
+}

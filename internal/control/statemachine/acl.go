@@ -178,6 +178,16 @@ func (t *SelectorClassTable) VisibleBy(srcClass SelectorClass) []SelectorClass {
 	return t.visible[srcClass]
 }
 
+// CanSee reports whether srcClass is permitted to see dstClass.
+func (t *SelectorClassTable) CanSee(srcClass, dstClass SelectorClass) bool {
+	if t == nil || srcClass == 0 || dstClass == 0 {
+		return false
+	}
+	vis := t.visible[srcClass]
+	idx := sort.Search(len(vis), func(i int) bool { return vis[i] >= dstClass })
+	return idx < len(vis) && vis[idx] == dstClass
+}
+
 // ClassMigrationDiff holds the exact delta fan-out sets when a node migrates
 // from oldClass to newClass.
 type ClassMigrationDiff struct {

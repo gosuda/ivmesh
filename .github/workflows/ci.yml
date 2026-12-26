@@ -9,9 +9,9 @@ permissions:
   contents: read
 
 jobs:
-  vet-and-schemas:
-    name: Vet and Schema Checks
-    runs-on: ubuntu-latest
+  vet:
+    name: Vet
+    runs-on: depot-ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -20,7 +20,7 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Verify no protobuf map fields
+      - name: Check protobuf schemas
         run: |
           if grep -rnE --include='*.proto' '\bmap[[:space:]]*<' api/; then
             echo "protobuf map fields are forbidden in ivmesh schemas"
@@ -30,9 +30,9 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
-  test-race:
-    name: Unit and Race Tests
-    runs-on: ubuntu-latest
+  test:
+    name: Test
+    runs-on: depot-ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -41,12 +41,12 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Run race tests
+      - name: Run tests
         run: go test -race -count=1 ./api/... ./internal/... ./pkg/... ./cmd/...
 
-  test-sim:
-    name: VSR Fault Simulation Suite
-    runs-on: ubuntu-latest
+  vsr-sim:
+    name: VSR Sim
+    runs-on: depot-ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -55,18 +55,14 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Run supervsr state-machine sim tests
+      - name: Run VSR simulation tests
         run: |
-          if [ -d internal/control/statemachine ]; then
-            go test -race -count=1 -v ./internal/control/statemachine/...
-          fi
-          if [ -d tests ]; then
-            go test -race -count=1 -v ./tests -run 'TestControlSim|TestNo|TestPrivacyBuild'
-          fi
+          go test -race -count=1 -v ./internal/control/statemachine/...
+          go test -race -count=1 -v ./tests -run 'TestControlSim|TestNo|TestBuildAllBinaries'
 
-  test-netverify:
-    name: Network Verification Suite
-    runs-on: ubuntu-latest
+  network-suite:
+    name: Network Suite
+    runs-on: depot-ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -75,15 +71,12 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Run end-to-end network verification tests
-        run: |
-          if [ -d tests ]; then
-            go test -race -count=1 -v ./tests/...
-          fi
+      - name: Run network tests
+        run: go test -race -count=1 -v ./tests/...
 
-  build-privacy:
-    name: Privacy Builds (CGO_ENABLED=0)
-    runs-on: ubuntu-latest
+  build:
+    name: Go Build
+    runs-on: depot-ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -104,17 +97,9 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Build binaries with stripped paths and build IDs
+      - name: Build commands
         env:
           CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-        run: |
-          mkdir -p bin
-          ext=""
-          if [ "$GOOS" = "windows" ]; then ext=".exe"; fi
-          for cmd in ivmeshd ivmesh ivmesh-control ivmesh-tray; do
-            if [ -d "./cmd/$cmd" ]; then
-              go build -trimpath -buildvcs=false -ldflags="-buildid=" -o "bin/${cmd}${ext}" "./cmd/${cmd}"
-            fi
-          done
+        run: go build ./cmd/...

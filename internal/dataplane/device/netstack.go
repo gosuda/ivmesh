@@ -189,8 +189,15 @@ func (n *NetstackDevice) SetPreConnectFilter(fn PreConnectFilter) {
 }
 
 // CheckPreConnect normalizes target with addr.Unmap() and invokes the
-// registered PreConnectFilter, if any.
+// registered PreConnectFilter, if any. Zoned IPv6 addresses are rejected before
+// invoking PreConnectFilter.
 func (n *NetstackDevice) CheckPreConnect(ctx context.Context, network string, target netip.AddrPort) error {
+	if !target.IsValid() {
+		return errors.New("device: invalid target address")
+	}
+	if target.Addr().Zone() != "" {
+		return fmt.Errorf("%w: zoned IPv6 address is not allowed", ErrDestinationBlocked)
+	}
 	norm := netip.AddrPortFrom(target.Addr().Unmap(), target.Port())
 	n.filterMu.RLock()
 	fn := n.filter
@@ -225,10 +232,14 @@ func (n *NetstackDevice) DialContext(ctx context.Context, network, address strin
 }
 
 // DialAddrPort opens a userspace TCP or UDP connection to a numeric AddrPort
-// after normalizing with addr.Unmap() and checking PreConnectFilter.
+// after rejecting zoned IPv6 addresses, normalizing with addr.Unmap(), and
+// checking PreConnectFilter.
 func (n *NetstackDevice) DialAddrPort(ctx context.Context, network string, target netip.AddrPort) (net.Conn, error) {
 	if !target.IsValid() {
 		return nil, fmt.Errorf("device: invalid target address")
+	}
+	if target.Addr().Zone() != "" {
+		return nil, fmt.Errorf("%w: zoned IPv6 address is not allowed", ErrDestinationBlocked)
 	}
 	normAddr := target.Addr().Unmap()
 	normTarget := netip.AddrPortFrom(normAddr, target.Port())
@@ -266,6 +277,12 @@ func (n *NetstackDevice) DialAddrPort(ctx context.Context, network string, targe
 
 // ListenTCP opens a TCP listener on the userspace gVisor stack.
 func (n *NetstackDevice) ListenTCP(addr netip.AddrPort) (*gonet.TCPListener, error) {
+	if !addr.IsValid() {
+		return nil, fmt.Errorf("device: invalid listen address")
+	}
+	if addr.Addr().Zone() != "" {
+		return nil, fmt.Errorf("%w: zoned IPv6 address is not allowed", ErrDestinationBlocked)
+	}
 	norm := netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
 	fullAddr, protoNum, err := toTCPIPFullAddr(norm)
 	if err != nil {
@@ -276,6 +293,12 @@ func (n *NetstackDevice) ListenTCP(addr netip.AddrPort) (*gonet.TCPListener, err
 
 // ListenUDP opens a UDP listener on the userspace gVisor stack.
 func (n *NetstackDevice) ListenUDP(addr netip.AddrPort) (*gonet.UDPConn, error) {
+	if !addr.IsValid() {
+		return nil, fmt.Errorf("device: invalid listen address")
+	}
+	if addr.Addr().Zone() != "" {
+		return nil, fmt.Errorf("%w: zoned IPv6 address is not allowed", ErrDestinationBlocked)
+	}
 	norm := netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
 	fullAddr, protoNum, err := toTCPIPFullAddr(norm)
 	if err != nil {
@@ -285,6 +308,12 @@ func (n *NetstackDevice) ListenUDP(addr netip.AddrPort) (*gonet.UDPConn, error) 
 }
 
 func toTCPIPFullAddr(ap netip.AddrPort) (tcpip.FullAddress, tcpip.NetworkProtocolNumber, error) {
+	if !ap.IsValid() {
+		return tcpip.FullAddress{}, 0, fmt.Errorf("device: invalid IP address %v", ap)
+	}
+	if ap.Addr().Zone() != "" {
+		return tcpip.FullAddress{}, 0, fmt.Errorf("%w: zoned IPv6 address is not allowed", ErrDestinationBlocked)
+	}
 	addr := ap.Addr().Unmap()
 	if addr.Is4() {
 		a4 := addr.As4()

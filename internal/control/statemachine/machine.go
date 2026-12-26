@@ -1,6 +1,7 @@
 package statemachine
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha512"
 	"encoding/binary"
@@ -137,6 +138,11 @@ type StateMachine struct {
 	currentFreezeEpoch uint64
 	frozen             [2]frozenSnapshot
 	persisted          *persistedTree
+	pendingPersisted   *persistedTree
+
+	// activeBatchStartRevs holds per-mesh starting MeshRevisions during commitBatchLocked
+	// so every sub-command in a batch shares one consistent batchRev = prevRev + 1.
+	activeBatchStartRevs map[uint32]uint64
 
 	// Secondary in-memory indexes rebuilt during StartOpen.
 	meshIDToSlot map[string]uint32
@@ -299,7 +305,18 @@ func (sm *StateMachine) Commit(input replication.CommitInput, _ replication.Pref
 	switch input.Operation {
 	case protocol.OperationPulse:
 		// OperationPulse passes reply == nil and performs bounded TTL eviction.
-		sm.runEvictionsLocked(input.Op, input.Timestamp, MaxEvictionsPerTick)
+		evictionEvents := sm.runEvictionsLocked(input.Op, input.Timestamp, MaxEvictionsPerTick)
+		if len(evictionEvents) > 0 {
+			slots := make([]uint32, 0, len(evictionEvents))
+			for slot := range evictionEvents {
+				slots = append(slots, slot)
+			}
+			sort.Slice(slots, func(i, j int) bool { return slots[i] < slots[j] })
+			for _, slot := range slots {
+				sm.nextBatchRevisionLocked(slot, input.Op)
+				sm.publishMeshUpdateLocked(slot, uint64(input.Op), evictionEvents[slot], nil, nil)
+			}
+		}
 		sm.lastOp = max(sm.lastOp, input.Op)
 		replyLen = 0
 
@@ -488,8 +505,34 @@ func (sm *StateMachine) StartCheckpoint(input replication.CheckpointInput, compl
 			break
 		}
 	}
+	var pinDurableRoot *replication.BlockReference
+	if found && input.Op != 0 && input.Blocks != nil && sm.pendingPersisted != nil {
+		if input.Op > sm.pendingPersisted.baseCheckpointOp {
+			// supervsr only advances checkpoint target past pendingPersisted.baseCheckpointOp
+			// after the pending checkpoint became durable in the superblock.
+			sm.persisted = sm.pendingPersisted
+			sm.pendingPersisted = nil
+			for k, delOp := range sm.deletedShards {
+				if delOp <= sm.persisted.baseCheckpointOp {
+					delete(sm.deletedShards, k)
+				}
+			}
+			if sm.persisted.hasRoot {
+				ref := sm.persisted.root.Reference()
+				pinDurableRoot = &ref
+			}
+		} else {
+			// Aborted checkpoint retry: discard forfeited pending block addresses
+			// and build from the last confirmed durable persistedTree.
+			sm.pendingPersisted = nil
+		}
+	}
 	prevPersisted := sm.persisted
 	sm.mu.Unlock()
+
+	if pinDurableRoot != nil {
+		sm.validator.PinRoot(*pinDurableRoot)
+	}
 
 	if !found || input.Op == 0 || input.Blocks == nil {
 		return replication.StartResult[replication.CheckpointManifest]{}, ErrSnapshotNotFound
@@ -499,7 +542,7 @@ func (sm *StateMachine) StartCheckpoint(input replication.CheckpointInput, compl
 		return replication.Ready(replication.CheckpointManifest{}), nil
 	}
 
-	// Collect dirty leaves and reuse untouched leaves from prevPersisted.
+	// Collect dirty leaves and reuse untouched leaves from confirmed durable prevPersisted.
 	type leafPlan struct {
 		key       ShardKey
 		shard     *shard
@@ -515,8 +558,12 @@ func (sm *StateMachine) StartCheckpoint(input replication.CheckpointInput, compl
 	dirtyCount := 0
 	var prepErr error
 	snap.shards.Ascend(func(k ShardKey, s *shard) bool {
-		prevEntry, hadPrev := prevPersisted.leaves[k]
-		isDirty := !hadPrev || s.modifiedOp > prevPersisted.baseCheckpointOp && s.modifiedOp <= input.Op
+		var prevEntry DirectoryEntry
+		var hadPrev bool
+		if prevPersisted != nil {
+			prevEntry, hadPrev = prevPersisted.leaves[k]
+		}
+		isDirty := !hadPrev || prevPersisted == nil || input.Op <= prevPersisted.baseCheckpointOp || (s.modifiedOp > prevPersisted.baseCheckpointOp && s.modifiedOp <= input.Op)
 		if !isDirty {
 			plans = append(plans, leafPlan{key: k, shard: s, dirty: false, prevEntry: prevEntry})
 			return true
@@ -655,20 +702,16 @@ func (sm *StateMachine) StartCheckpoint(input replication.CheckpointInput, compl
 			treeLevel++
 		}
 
-		sm.validator.PinRoot(rootRef)
-
+		// Stage pendingPersisted without overwriting durable sm.persisted, pruning
+		// sm.deletedShards, or pinning the root until a subsequent checkpoint
+		// confirms this checkpoint became durable.
 		sm.mu.Lock()
-		sm.persisted = &persistedTree{
+		sm.pendingPersisted = &persistedTree{
 			baseCheckpointOp: input.Op,
 			leaves:           nextLeaves,
 			root:             rootEntry,
 			hasRoot:          true,
 			treeLevel:        treeLevel,
-		}
-		for k, delOp := range sm.deletedShards {
-			if delOp <= input.Op {
-				delete(sm.deletedShards, k)
-			}
 		}
 		sm.mu.Unlock()
 
@@ -872,9 +915,10 @@ func (sm *StateMachine) StartOpen(input replication.OpenCheckpointInput, complet
 			hasRoot:          hasRoot,
 			treeLevel:        rootTreeLevel,
 		}
+		sm.pendingPersisted = nil
 		sm.recent = [sim.CommitHistoryMax]sim.Commit{}
 		sm.recentNext, sm.recentCount = 0, 0
-		sm.rebuildSecondaryIndexesLocked()
+		sm.rebuildSecondaryIndexesLocked(false)
 		return nil
 	}
 
@@ -930,6 +974,7 @@ func (sm *StateMachine) StartReset(completion *replication.SMCompletion) (replic
 	sm.frozen = [2]frozenSnapshot{}
 	sm.currentFreezeEpoch = 0
 	sm.persisted = &persistedTree{leaves: make(map[ShardKey]DirectoryEntry)}
+	sm.pendingPersisted = nil
 	sm.meshIDToSlot = make(map[string]uint32)
 	sm.meshes = make(map[uint32]*meshRuntime)
 	sm.expiries = nil
@@ -1041,6 +1086,71 @@ func (sm *StateMachine) ActiveNodes(meshID string) []*v1alpha1.NodeRecord {
 		return nil
 	}
 	return sm.collectMeshNodesLocked(slot)
+}
+
+// NodeRecord returns a cloned NodeRecord for (meshID, nodeID), including
+// unapproved or revoked records, or nil if not found.
+func (sm *StateMachine) NodeRecord(meshID string, nodeID []byte) *v1alpha1.NodeRecord {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	slot, ok := sm.meshIDToSlot[meshID]
+	if !ok {
+		return nil
+	}
+	rt := sm.meshes[slot]
+	if rt == nil || len(nodeID) == 0 {
+		return nil
+	}
+	bucket, _ := rt.dirs[DomainNodes].LookupKey(nodeID)
+	shardKey := MakeShardKey(DomainNodes, slot, bucket)
+	n := sm.findNodeInShardLocked(shardKey, nodeID)
+	if n == nil {
+		return nil
+	}
+	return n.CloneVT()
+}
+
+// IsCertRevoked reports whether the given node or certificate serial is revoked
+// in DomainNodes, DomainCRLs, or the mesh's latest sealed CRL.
+func (sm *StateMachine) IsCertRevoked(meshID string, serial uint64, nodeID []byte) bool {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	slot, ok := sm.meshIDToSlot[meshID]
+	if !ok {
+		return false
+	}
+	rt := sm.meshes[slot]
+	if rt == nil {
+		return false
+	}
+	if len(nodeID) > 0 {
+		bucket, _ := rt.dirs[DomainNodes].LookupKey(nodeID)
+		if n := sm.findNodeInShardLocked(MakeShardKey(DomainNodes, slot, bucket), nodeID); n != nil && n.Revoked {
+			return true
+		}
+	}
+	for _, k := range sm.meshDomainKeysLocked(slot, DomainCRLs) {
+		s, ok := sm.shards.Get(k)
+		if !ok || s.payload.GetCrlBucket() == nil {
+			continue
+		}
+		for _, e := range s.payload.GetCrlBucket().Entries {
+			if (serial != 0 && e.CertSerial == serial) || (len(nodeID) > 0 && bytes.Equal(e.NodeId, nodeID)) {
+				return true
+			}
+		}
+	}
+	if meta := sm.getMeshMetaLocked(slot); meta != nil && meta.LatestCrl != nil && len(meta.LatestCrl.BodyBytes) > 0 {
+		var cb v1alpha1.CRLBody
+		if err := cb.UnmarshalVT(meta.LatestCrl.BodyBytes); err == nil {
+			for _, e := range cb.Entries {
+				if (serial != 0 && e.CertSerial == serial) || (len(nodeID) > 0 && bytes.Equal(e.NodeId, nodeID)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // LastOp returns the highest committed op applied.

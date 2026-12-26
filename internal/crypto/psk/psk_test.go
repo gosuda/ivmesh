@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/rand"
 	"errors"
+	"math"
+	"sync"
 	"testing"
 )
 
@@ -122,5 +124,65 @@ func TestRatchetSlot2SlotAndTentative(t *testing.T) {
 	}
 	if _, err := a.Advance(pairID); err != nil {
 		t.Fatalf("Advance after ConfirmCurr failed: %v", err)
+	}
+}
+
+func TestRatchetSlotConcurrencyAndOverflow(t *testing.T) {
+	var idA, idB [NodeIDSize]byte
+	idA[0], idB[0] = 0x11, 0x22
+	pairID := PairID("ops", idA, idB)
+
+	var secret [PSKSize]byte
+	_, _ = rand.Read(secret[:])
+
+	// MaxUint64 overflow protection.
+	maxSlot := NewRatchetSlot(math.MaxUint64, secret)
+	if _, err := maxSlot.Advance(pairID); !errors.Is(err, ErrEpochOverflow) {
+		t.Fatalf("expected ErrEpochOverflow at MaxUint64, got %v", err)
+	}
+	zeroMeta, err := RequiredMeta(secret[:], pairID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := maxSlot.ResolveForPeerToken(pairID, zeroMeta); !errors.Is(err, ErrPSKMismatch) {
+		t.Fatalf("expected ErrPSKMismatch at MaxUint64 wraparound check, got %v", err)
+	}
+
+	// Concurrent tentative resolves with independent abort/commit tokens.
+	a := NewRatchetSlot(0, secret)
+	b := NewRatchetSlot(0, secret)
+	if _, err := a.Advance(pairID); err != nil {
+		t.Fatal(err)
+	}
+	metaA, err := a.Meta(pairID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	tokens := make([]uint64, 8)
+	for i := range tokens {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, tok, err := b.ResolveForPeerToken(pairID, metaA)
+			if err != nil || tok == 0 {
+				t.Errorf("concurrent ResolveForPeerToken[%d]: tok=%d err=%v", i, tok, err)
+				return
+			}
+			tokens[i] = tok
+		}()
+	}
+	wg.Wait()
+
+	// Aborting one token must not wipe another token's commit ability.
+	b.AbortTentativeToken(tokens[0])
+	if b.Epoch != 0 {
+		t.Fatal("expected epoch 0 after aborting first token")
+	}
+	b.CommitTentativeToken(tokens[1])
+	if b.Epoch != 1 || !b.HasPrev || b.CurrPSK != a.CurrPSK {
+		t.Fatal("expected epoch 1 after committing second token")
 	}
 }

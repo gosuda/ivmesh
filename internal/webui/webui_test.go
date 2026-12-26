@@ -2,8 +2,9 @@ package webui
 
 import (
 	"bytes"
-	"crypto/rand"
-	"math"
+	"encoding/json"
+	"errors"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -13,139 +14,29 @@ import (
 	"testing"
 )
 
-func TestVirtualKeyboard95SlotBijectionAndShiftSpaceNoOp(t *testing.T) {
-	kt, err := NewKeyTranslator(rand.Reader)
-	if err != nil {
-		t.Fatalf("NewKeyTranslator failed: %v", err)
-	}
-
-	// Verify exact 1-to-1 bijection across all 47 ANSI keys x 2 Shift layers + unshifted Space = 95 slots.
-	seen := make(map[byte]bool, SlotCount)
-	mappedSlots := 0
-	for _, code := range ANSIKeyCodes {
-		for _, shift := range []bool{false, true} {
-			ch, ok := kt.Translate(code, shift)
-			if !ok {
-				t.Fatalf("expected mapped slot for (%s, shift=%v)", code, shift)
-			}
-			if ch < PrintableASCIIMin || ch > PrintableASCIIMax {
-				t.Fatalf("char 0x%02x outside printable ASCII [0x20, 0x7E]", ch)
-			}
-			if seen[ch] {
-				t.Fatalf("duplicate ASCII char 0x%02x in permutation", ch)
-			}
-			seen[ch] = true
-			mappedSlots++
-		}
-	}
-
-	// Unshifted Space must map to the 95th character.
-	spCh, ok := kt.Translate("Space", false)
-	if !ok {
-		t.Fatalf("expected unshifted Space to be mapped")
-	}
-	if seen[spCh] {
-		t.Fatalf("duplicate ASCII char 0x%02x on Space slot", spCh)
-	}
-	seen[spCh] = true
-	mappedSlots++
-
-	if mappedSlots != SlotCount || len(seen) != SlotCount {
-		t.Fatalf("expected %d unique slots/chars, got slots=%d chars=%d", SlotCount, mappedSlots, len(seen))
-	}
-	for b := PrintableASCIIMin; b <= PrintableASCIIMax; b++ {
-		if !seen[b] {
-			t.Fatalf("missing printable ASCII 0x%02x", b)
-		}
-	}
-
-	// Shift+Space MUST be an unmapped no-op.
-	if _, ok := kt.Translate("Space", true); ok {
-		t.Fatalf("Shift+Space must be unmapped no-op")
-	}
-
-	// Wipe must zero the permutation table completely.
-	kt.Wipe()
-	tbl := kt.Table()
-	for i, b := range tbl {
-		if b != 0 {
-			t.Fatalf("table[%d] = 0x%02x after Wipe, want 0", i, b)
-		}
-	}
-}
-
-func TestVirtualKeyboardUniformFisherYatesAndShiftSpaceClassIndependence(t *testing.T) {
-	// Run 19,000 shuffles (200 expected hits per (slot, char) pair, and large counts for
-	// character-class distributions across unshifted / shifted / Space).
-	const trials = 19000
-	var spaceSlotCounts [SlotCount]int
-	var shiftLayerUpper, shiftLayerLower, shiftLayerDigit, shiftLayerSpecial, shiftLayerSpace int
-
-	kt := &KeyTranslator{}
-	for n := 0; n < trials; n++ {
-		if err := kt.Shuffle(rand.Reader); err != nil {
-			t.Fatalf("Shuffle failed: %v", err)
-		}
-		tbl := kt.Table()
-		// Record which character landed on physical Space slot (slot 94).
-		spaceSlotCounts[tbl[SpaceSlotIndex]-PrintableASCIIMin]++
-
-		// Record character classes landing on the shifted physical layer (slots 47..93).
-		for s := DualLayerKeyCount; s < SpaceSlotIndex; s++ {
-			ch := tbl[s]
-			switch {
-			case ch == ' ':
-				shiftLayerSpace++
-			case ch >= 'a' && ch <= 'z':
-				shiftLayerLower++
-			case ch >= 'A' && ch <= 'Z':
-				shiftLayerUpper++
-			case ch >= '0' && ch <= '9':
-				shiftLayerDigit++
-			default:
-				shiftLayerSpecial++
-			}
-		}
-	}
-
-	// 1. Chi-square uniformity check on physical Space slot across all 95 printable ASCII characters.
-	// Expected count per char = 19000 / 95 = 200. df = 94; critical chi2 at p=0.0001 is ~147.
-	expected := float64(trials) / float64(SlotCount)
-	chi2 := 0.0
-	for _, obs := range spaceSlotCounts {
-		diff := float64(obs) - expected
-		chi2 += (diff * diff) / expected
-	}
-	if chi2 > 160.0 {
-		t.Fatalf("non-uniform Space slot distribution: chi2=%.2f (expected ~94)", chi2)
-	}
-
-	// 2. Shift-layer class independence: every character class (lower, upper, digit, special, space)
-	// must appear in the shifted layer proportional to 47/95 of its total occurrences (within 4 sigma).
-	totalShiftedDraws := float64(trials * DualLayerKeyCount)
-	checkProp := func(name string, obs int, classSize int) {
-		p := float64(classSize) / float64(SlotCount)
-		mean := totalShiftedDraws * p
-		sd := math.Sqrt(totalShiftedDraws * p * (1 - p))
-		if math.Abs(float64(obs)-mean) > 5.0*sd {
-			t.Fatalf("class %s skewed in shifted layer: obs=%d mean=%.1f sd=%.1f", name, obs, mean, sd)
-		}
-	}
-	checkProp("lower", shiftLayerLower, 26)
-	checkProp("upper", shiftLayerUpper, 26)
-	checkProp("digit", shiftLayerDigit, 10)
-	checkProp("special", shiftLayerSpecial, 32)
-	checkProp("space", shiftLayerSpace, 1)
-}
-
-func TestWebUISecurityHeadersNonceAndCookieFlow(t *testing.T) {
+func TestWebUISecurityHeadersNonceCookieAndSecretFlow(t *testing.T) {
 	const host = "127.0.0.1:43210"
-	var gotUnlock []byte
+	var gotUnlock, gotPreAuth, gotPSK []byte
 	srv, err := NewServer(host, Config{
 		Handlers: SecretHandlers{
 			OnUnlockKeyStore: func(passphrase []byte) error {
 				gotUnlock = append([]byte(nil), passphrase...)
 				return nil
+			},
+			OnPreAuthKey: func(key []byte) error {
+				gotPreAuth = append([]byte(nil), key...)
+				return nil
+			},
+			OnManualPSK: func(psk []byte) error {
+				gotPSK = append([]byte(nil), psk...)
+				return nil
+			},
+			OnStatus: func() (any, error) {
+				return map[string]any{
+					"connected":     true,
+					"daemonVersion": "0.1.0-test",
+					"meshCount":     2,
+				}, nil
 			},
 		},
 	})
@@ -168,7 +59,24 @@ func TestWebUISecurityHeadersNonceAndCookieFlow(t *testing.T) {
 		t.Fatalf("bad Host status: got %d want 403", rec.Code)
 	}
 
-	// 2. Single-use launch nonce exchanges for HttpOnly; SameSite=Strict cookie + 303 redirect.
+	// 2. Unauthenticated access to index and API must fail with 401; favicon returns 204.
+	reqFav := httptest.NewRequest(http.MethodGet, "http://"+host+"/favicon.ico", nil)
+	reqFav.Host = host
+	recFav := httptest.NewRecorder()
+	h.ServeHTTP(recFav, reqFav)
+	if recFav.Code != http.StatusNoContent {
+		t.Fatalf("favicon status: got %d want 204", recFav.Code)
+	}
+
+	reqUnauth := httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil)
+	reqUnauth.Host = host
+	recUnauth := httptest.NewRecorder()
+	h.ServeHTTP(recUnauth, reqUnauth)
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated index status: got %d want 401", recUnauth.Code)
+	}
+
+	// 3. Single-use launch nonce exchanges for HttpOnly; SameSite=Strict cookie + 303 redirect.
 	nonce, err := srv.IssueLaunchNonce()
 	if err != nil {
 		t.Fatalf("IssueLaunchNonce failed: %v", err)
@@ -192,6 +100,9 @@ func TestWebUISecurityHeadersNonceAndCookieFlow(t *testing.T) {
 	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("missing nosniff header")
 	}
+	if rec.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("missing DENY frame header")
+	}
 
 	cookies := rec.Result().Cookies()
 	if len(cookies) != 1 {
@@ -202,7 +113,7 @@ func TestWebUISecurityHeadersNonceAndCookieFlow(t *testing.T) {
 		t.Fatalf("session cookie must be HttpOnly and SameSite=Strict: %+v", sessCookie)
 	}
 
-	// 3. Replaying the same launch nonce must fail with 401.
+	// 4. Replaying the same launch nonce must fail with 401.
 	reqReplay := httptest.NewRequest(http.MethodGet, "http://"+host+"/auth/launch?nonce="+nonce, nil)
 	reqReplay.Host = host
 	recReplay := httptest.NewRecorder()
@@ -211,7 +122,7 @@ func TestWebUISecurityHeadersNonceAndCookieFlow(t *testing.T) {
 		t.Fatalf("replayed launch nonce status: got %d want 401", recReplay.Code)
 	}
 
-	// 4. Fetch index page with session cookie to read CSRF token & verify inline VKB toggles exist.
+	// 5. Fetch index page with session cookie to read CSRF token & verify standard password fields.
 	reqIdx := httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil)
 	reqIdx.Host = host
 	reqIdx.Header.Set("Sec-Fetch-Site", "same-origin")
@@ -222,8 +133,11 @@ func TestWebUISecurityHeadersNonceAndCookieFlow(t *testing.T) {
 		t.Fatalf("index status: got %d want 200", recIdx.Code)
 	}
 	htmlBody := recIdx.Body.String()
-	if strings.Count(htmlBody, "vkb-inline-toggle") < 3 {
-		t.Fatalf("expected inline virtual keyboard toggle inside all secret inputs")
+	if strings.Contains(strings.ToLower(htmlBody), "vkb") || strings.Contains(strings.ToLower(htmlBody), "virtual keyboard") {
+		t.Fatalf("index HTML must not contain virtual keyboard elements")
+	}
+	if strings.Count(htmlBody, `type="password"`) < 3 {
+		t.Fatalf("expected standard password inputs for all 3 secret forms")
 	}
 	csrfRe := regexp.MustCompile(`<meta name="ivmesh-csrf" content="([^"]+)">`)
 	m := csrfRe.FindStringSubmatch(htmlBody)
@@ -232,7 +146,25 @@ func TestWebUISecurityHeadersNonceAndCookieFlow(t *testing.T) {
 	}
 	csrfToken := m[1]
 
-	// 5. Cross-site POST must be blocked by Sec-Fetch-Site / Origin.
+	// 6. Verify /api/status returns daemon status JSON.
+	reqStatus := httptest.NewRequest(http.MethodGet, "http://"+host+"/api/status", nil)
+	reqStatus.Host = host
+	reqStatus.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqStatus.AddCookie(sessCookie)
+	recStatus := httptest.NewRecorder()
+	h.ServeHTTP(recStatus, reqStatus)
+	if recStatus.Code != http.StatusOK {
+		t.Fatalf("status endpoint: got %d want 200", recStatus.Code)
+	}
+	var statusPayload map[string]any
+	if err := json.Unmarshal(recStatus.Body.Bytes(), &statusPayload); err != nil {
+		t.Fatalf("decode status JSON: %v", err)
+	}
+	if statusPayload["daemonVersion"] != "0.1.0-test" {
+		t.Fatalf("unexpected status payload: %+v", statusPayload)
+	}
+
+	// 7. Cross-site POST must be blocked by Sec-Fetch-Site / Origin.
 	reqCross := httptest.NewRequest(http.MethodPost, "http://"+host+"/api/unlock", bytes.NewReader([]byte("secret")))
 	reqCross.Host = host
 	reqCross.Header.Set("Origin", "http://attacker.invalid")
@@ -245,115 +177,293 @@ func TestWebUISecurityHeadersNonceAndCookieFlow(t *testing.T) {
 		t.Fatalf("cross-site POST status: got %d want 403", recCross.Code)
 	}
 
-	// 6. Legitimate same-origin binary secret POST succeeds.
-	reqOK := httptest.NewRequest(http.MethodPost, "http://"+host+"/api/unlock", bytes.NewReader([]byte("P@ssw0rd! 95")))
-	reqOK.Host = host
-	reqOK.Header.Set("Origin", "http://"+host)
-	reqOK.Header.Set("Sec-Fetch-Site", "same-origin")
-	reqOK.Header.Set("Content-Type", "application/octet-stream")
-	reqOK.Header.Set(csrfHeaderName, csrfToken)
-	reqOK.AddCookie(sessCookie)
-	recOK := httptest.NewRecorder()
-	h.ServeHTTP(recOK, reqOK)
-	if recOK.Code != http.StatusNoContent {
-		t.Fatalf("valid unlock POST status: got %d want 204", recOK.Code)
+	// 8. Missing CSRF token on same-origin POST must fail with 401.
+	reqNoCSRF := httptest.NewRequest(http.MethodPost, "http://"+host+"/api/unlock", bytes.NewReader([]byte("secret")))
+	reqNoCSRF.Host = host
+	reqNoCSRF.Header.Set("Origin", "http://"+host)
+	reqNoCSRF.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqNoCSRF.AddCookie(sessCookie)
+	recNoCSRF := httptest.NewRecorder()
+	h.ServeHTTP(recNoCSRF, reqNoCSRF)
+	if recNoCSRF.Code != http.StatusUnauthorized {
+		t.Fatalf("missing CSRF POST status: got %d want 401", recNoCSRF.Code)
 	}
+
+	// 9. Legitimate same-origin binary secret POSTs succeed for unlock, preauth, and psk.
+	postSecret := func(path, val string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://"+host+path, bytes.NewReader([]byte(val)))
+		req.Host = host
+		req.Header.Set("Origin", "http://"+host)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set(csrfHeaderName, csrfToken)
+		req.AddCookie(sessCookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("POST %s status: got %d want 204", path, rec.Code)
+		}
+	}
+	postSecret("/api/unlock", "P@ssw0rd! 95")
+	postSecret("/api/preauth", "ivm-preauth-token-123")
+	postSecret("/api/psk", "peer-psk-secret-512")
+
 	if string(gotUnlock) != "P@ssw0rd! 95" {
-		t.Fatalf("handler received %q, want %q", string(gotUnlock), "P@ssw0rd! 95")
+		t.Fatalf("unlock handler received %q, want %q", string(gotUnlock), "P@ssw0rd! 95")
+	}
+	if string(gotPreAuth) != "ivm-preauth-token-123" {
+		t.Fatalf("preauth handler received %q, want %q", string(gotPreAuth), "ivm-preauth-token-123")
+	}
+	if string(gotPSK) != "peer-psk-secret-512" {
+		t.Fatalf("psk handler received %q, want %q", string(gotPSK), "peer-psk-secret-512")
+	}
+
+	// 10. Logout invalidates the session immediately.
+	reqLogout := httptest.NewRequest(http.MethodPost, "http://"+host+"/api/logout", nil)
+	reqLogout.Host = host
+	reqLogout.Header.Set("Origin", "http://"+host)
+	reqLogout.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqLogout.Header.Set(csrfHeaderName, csrfToken)
+	reqLogout.AddCookie(sessCookie)
+	recLogout := httptest.NewRecorder()
+	h.ServeHTTP(recLogout, reqLogout)
+	if recLogout.Code != http.StatusNoContent {
+		t.Fatalf("logout status: got %d want 204", recLogout.Code)
+	}
+
+	reqAfter := httptest.NewRequest(http.MethodGet, "http://"+host+"/api/status", nil)
+	reqAfter.Host = host
+	reqAfter.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqAfter.AddCookie(sessCookie)
+	recAfter := httptest.NewRecorder()
+	h.ServeHTTP(recAfter, reqAfter)
+	if recAfter.Code != http.StatusUnauthorized {
+		t.Fatalf("status after logout: got %d want 401", recAfter.Code)
 	}
 }
 
-func TestVirtualKeyboardJSModuleInNode(t *testing.T) {
+func TestWebUIAssetsDesignInvariants(t *testing.T) {
+	entries, err := fs.ReadDir(embeddedAssets, "assets")
+	if err != nil {
+		t.Fatalf("read embedded assets: %v", err)
+	}
+
+	nonZeroRadiusRe := regexp.MustCompile(`border-radius\s*:\s*([^;]+)`)
+	borderHorizRe := regexp.MustCompile(`border-(top|bottom)\b`)
+	svgPathRe := regexp.MustCompile(`<path[^>]*\bd="([^"]+)"`)
+	curvedCmdRe := regexp.MustCompile(`[CcSsQqTtAa]`)
+	externalURLRe := regexp.MustCompile(`https?://`)
+
+	var hasReducedMotion, hasSurfaceTokens, hasLinearEnergy, hasClothoidJS, hasClipPathPolygon bool
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == "clothoid.js" {
+			hasClothoidJS = true
+		}
+		if strings.Contains(strings.ToLower(name), "vkb") {
+			t.Fatalf("unexpected virtual keyboard asset: %s", name)
+		}
+		raw, err := embeddedAssets.ReadFile("assets/" + name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		text := string(raw)
+		lower := strings.ToLower(text)
+
+		if strings.Contains(text, "\u2014") {
+			t.Fatalf("%s contains prohibited em-dash", name)
+		}
+		if strings.Contains(lower, "vkb") || strings.Contains(lower, "virtual keyboard") {
+			t.Fatalf("%s contains virtual keyboard reference", name)
+		}
+		if strings.Contains(lower, "radial-gradient") {
+			t.Fatalf("%s contains prohibited radial-gradient", name)
+		}
+		if strings.Contains(lower, "<hr") {
+			t.Fatalf("%s contains prohibited <hr> tag", name)
+		}
+		if strings.Contains(lower, "<circle") || strings.Contains(lower, "<ellipse") {
+			t.Fatalf("%s contains prohibited curved SVG element", name)
+		}
+		if strings.Contains(lower, `stroke-linecap="round"`) || strings.Contains(lower, `stroke-linejoin="round"`) {
+			t.Fatalf("%s contains prohibited round SVG stroke", name)
+		}
+		if externalURLRe.MatchString(text) {
+			t.Fatalf("%s contains external URL violating CSP self-hosting", name)
+		}
+
+		for _, m := range nonZeroRadiusRe.FindAllStringSubmatch(text, -1) {
+			val := strings.TrimSpace(m[1])
+			if val != "0" && val != "0px" && val != "none" {
+				t.Fatalf("%s contains non-zero border-radius: %q", name, val)
+			}
+		}
+		if borderHorizRe.MatchString(lower) {
+			t.Fatalf("%s contains prohibited border-top or border-bottom rule", name)
+		}
+		if strings.Contains(lower, "transition: all") || strings.Contains(lower, "transition:all") {
+			t.Fatalf("%s contains prohibited transition: all", name)
+		}
+		for _, m := range svgPathRe.FindAllStringSubmatch(text, -1) {
+			if curvedCmdRe.MatchString(m[1]) {
+				t.Fatalf("%s contains curved SVG path command: %q", name, m[1])
+			}
+		}
+
+		if strings.Contains(text, "prefers-reduced-motion: reduce") {
+			hasReducedMotion = true
+		}
+		if strings.Contains(text, "--md-sys-color-surface-container-highest") {
+			hasSurfaceTokens = true
+		}
+		if strings.Contains(text, "linear-gradient(") {
+			hasLinearEnergy = true
+		}
+		if strings.Contains(text, "clip-path: polygon(") {
+			hasClipPathPolygon = true
+		}
+	}
+
+	if !hasReducedMotion {
+		t.Fatalf("assets missing @media (prefers-reduced-motion: reduce)")
+	}
+	if !hasSurfaceTokens {
+		t.Fatalf("assets missing M3 Expressive surface container tokens")
+	}
+	if !hasLinearEnergy {
+		t.Fatalf("assets missing Google AI Era linear-gradient energy accent")
+	}
+	if !hasClothoidJS {
+		t.Fatalf("assets missing clothoid.js Fresnel integral sampler")
+	}
+	if !hasClipPathPolygon {
+		t.Fatalf("assets missing clip-path: polygon(...) Clothoid contours")
+	}
+}
+
+func TestFresnelClothoidQuadratureInNode(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
-		t.Skip("node not installed; skipping JS runtime verification")
+		t.Skip("node not installed; skipping Fresnel JS quadrature test")
 	}
-	vkbPath, err := filepath.Abs("assets/vkb.js")
+	clothoidPath, err := filepath.Abs("assets/clothoid.js")
 	if err != nil {
 		t.Fatalf("abs path: %v", err)
 	}
 
 	script := `
 const assert = require('assert');
-const vkb = require(process.argv[1]);
+const cl = require(process.argv[1]);
 
-assert.strictEqual(vkb.SLOT_COUNT, 95);
-assert.strictEqual(vkb.ANSI_KEY_CODES.length, 47);
+const c1 = cl.fresnelC(1);
+const s1 = cl.fresnelS(1);
+assert(Math.abs(c1 - 0.7798934004) < 1e-6, 'C(1) inaccurate: ' + c1);
+assert(Math.abs(s1 - 0.4382591473903548) < 1e-6, 'S(1) inaccurate: ' + s1);
+assert.strictEqual(cl.fresnelC(0), 0);
+assert.strictEqual(cl.fresnelS(0), 0);
+assert(Math.abs(cl.fresnelC(-1) + c1) < 1e-12);
+assert(Math.abs(cl.fresnelS(-1) + s1) < 1e-12);
 
-const eng = new vkb.SecureVirtualKeyboardEngine({ maxLen: 64 });
-eng.active = true;
+const corner = cl.sampleTwinClothoidCorner(12);
+assert(corner.length >= 24, 'expected >= 24 samples per corner, got ' + corner.length);
+assert(Math.abs(corner[0].u + 1) < 1e-9 && Math.abs(corner[0].v) < 1e-9);
+assert(Math.abs(corner[corner.length - 1].u) < 1e-9 && Math.abs(corner[corner.length - 1].v - 1) < 1e-9);
 
-// 1. Verify 95-slot bijection in JS Uint8Array permTable.
-const seen = new Set();
-for (const code of vkb.ANSI_KEY_CODES) {
-  for (const shift of [false, true]) {
-    const idx = vkb.slotIndexForPhysical(code, shift);
-    assert(idx >= 0 && idx < 95);
-    const ch = eng.permTable[idx];
-    assert(ch >= 0x20 && ch <= 0x7e);
-    seen.add(ch);
-  }
-}
-const spIdx = vkb.slotIndexForPhysical('Space', false);
-assert.strictEqual(spIdx, 94);
-seen.add(eng.permTable[spIdx]);
-assert.strictEqual(seen.size, 95);
+const rectPts = cl.clothoidRectPoints(320, 48, 16, 12);
+assert(rectPts.length >= 96, 'expected >= 96 contour points, got ' + rectPts.length);
+const poly = cl.clothoidClipPath(320, 48, 16, 12);
+assert(poly.startsWith('polygon(') && poly.endsWith(')'));
+assert(!poly.includes('NaN'));
+assert(poly.split(',').length >= 96);
 
-// 2. Verify Shift+Space is a strict no-op with preventDefault/stopPropagation.
-let prevented = false, stopped = false;
-const noopRes = eng.handleKeyDown({
-  code: 'Space', shiftKey: true,
-  preventDefault() { prevented = true; },
-  stopPropagation() { stopped = true; }
-});
-assert.strictEqual(noopRes.action, 'noop');
-assert.strictEqual(prevented, true);
-assert.strictEqual(stopped, true);
-assert.strictEqual(eng.secretLen, 0);
-
-// 3. Verify modifier shortcut passthrough (Ctrl+C / Cmd+R).
-const passRes = eng.handleKeyDown({ code: 'KeyR', metaKey: true });
-assert.strictEqual(passRes.handled, false);
-assert.strictEqual(passRes.action, 'passthrough');
-
-// 4. Verify IME composition rejection.
-let imePrevented = false;
-const imeRes = eng.handleKeyDown({
-  code: 'KeyA', isComposing: true,
-  preventDefault() { imePrevented = true; },
-  stopPropagation() {}
-});
-assert.strictEqual(imeRes.action, 'ime-rejected');
-assert.strictEqual(imePrevented, true);
-assert.strictEqual(eng.secretLen, 0);
-
-// 5. Verify auto-rearrange ignores bare ShiftLeft/ShiftRight, and shuffles on char entry.
-eng.autoRearrange = true;
-const beforeShift = new Uint8Array(eng.permTable);
-const shiftRes = eng.handleKeyDown({ code: 'ShiftLeft', shiftKey: true });
-assert.strictEqual(shiftRes.action, 'shift');
-assert.deepStrictEqual(eng.permTable, beforeShift);
-eng.handleKeyUp({ code: 'ShiftLeft' });
-
-// Type KeyA unshifted and verify secretBuf captures exact byte from before shuffle.
-const expectedByte = eng.permTable[vkb.slotIndexForPhysical('KeyA', false)];
-const charRes = eng.handleKeyDown({
-  code: 'KeyA', shiftKey: false,
-  preventDefault() {}, stopPropagation() {}
-});
-assert.strictEqual(charRes.action, 'char');
-assert.strictEqual(eng.secretLen, 1);
-assert.strictEqual(eng.secretBuf[0], expectedByte);
-
-// 6. Verify wipeAll zeroes both permTable and secretBuf.
-eng.wipeAll();
-assert.strictEqual(eng.secretLen, 0);
-assert(eng.secretBuf.every(b => b === 0));
-assert(eng.permTable.every(b => b === 0));
+const eyePts = cl.clothoidEyeSvgPoints(12, 12, 10, 6, 12);
+assert(eyePts.split(' ').length >= 48);
+const archPts = cl.clothoidArchSvgPoints(8, 16, 11, 4, 12);
+assert(archPts.split(' ').length >= 50);
 `
-	cmd := exec.Command(nodeBin, "-e", script, vkbPath)
+	cmd := exec.Command(nodeBin, "-e", script, clothoidPath)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("node JS verification failed: %v\noutput:\n%s", err, string(out))
+		t.Fatalf("node Fresnel Clothoid verification failed: %v\noutput:\n%s", err, string(out))
+	}
+}
+
+func TestWebUIBoundedMapsAndFixedSecretBuffer(t *testing.T) {
+	const host = "127.0.0.1:43211"
+	srv, err := NewServer(host, Config{})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	h := srv.Handler()
+
+	// 1. Bound pending launch nonces to maxPendingNonces.
+	nonces := make([]string, 0, maxPendingNonces)
+	for i := 0; i < maxPendingNonces; i++ {
+		n, err := srv.IssueLaunchNonce()
+		if err != nil {
+			t.Fatalf("IssueLaunchNonce %d failed: %v", i, err)
+		}
+		nonces = append(nonces, n)
+	}
+	if _, err := srv.IssueLaunchNonce(); !errors.Is(err, ErrTooManyNonces) {
+		t.Fatalf("expected ErrTooManyNonces at capacity, got %v", err)
+	}
+
+	// 2. Exchange all maxActiveSessions nonces for sessions; next launch must fail with 503.
+	var firstCookie *http.Cookie
+	for i := 0; i < maxActiveSessions; i++ {
+		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/auth/launch?nonce="+nonces[i], nil)
+		req.Host = host
+		req.Header.Set("Sec-Fetch-Site", "none")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("launch %d status: got %d want 303", i, rec.Code)
+		}
+		if i == 0 {
+			firstCookie = rec.Result().Cookies()[0]
+		}
+	}
+
+	extraNonce, err := srv.IssueLaunchNonce()
+	if err != nil {
+		t.Fatalf("IssueLaunchNonce after consumption failed: %v", err)
+	}
+	reqOver := httptest.NewRequest(http.MethodGet, "http://"+host+"/auth/launch?nonce="+extraNonce, nil)
+	reqOver.Host = host
+	reqOver.Header.Set("Sec-Fetch-Site", "none")
+	recOver := httptest.NewRecorder()
+	h.ServeHTTP(recOver, reqOver)
+	if recOver.Code != http.StatusServiceUnavailable {
+		t.Fatalf("over-capacity session launch status: got %d want 503", recOver.Code)
+	}
+
+	// 3. Oversized secret body (> maxSecretBodySize) must be rejected with 400.
+	reqIdx := httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil)
+	reqIdx.Host = host
+	reqIdx.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqIdx.AddCookie(firstCookie)
+	recIdx := httptest.NewRecorder()
+	h.ServeHTTP(recIdx, reqIdx)
+	csrfRe := regexp.MustCompile(`<meta name="ivmesh-csrf" content="([^"]+)">`)
+	m := csrfRe.FindStringSubmatch(recIdx.Body.String())
+	if len(m) != 2 {
+		t.Fatalf("missing CSRF token")
+	}
+
+	oversized := bytes.Repeat([]byte("A"), maxSecretBodySize+1)
+	reqBig := httptest.NewRequest(http.MethodPost, "http://"+host+"/api/unlock", bytes.NewReader(oversized))
+	reqBig.Host = host
+	reqBig.Header.Set("Origin", "http://"+host)
+	reqBig.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqBig.Header.Set("Content-Type", "application/octet-stream")
+	reqBig.Header.Set(csrfHeaderName, m[1])
+	reqBig.AddCookie(firstCookie)
+	recBig := httptest.NewRecorder()
+	h.ServeHTTP(recBig, reqBig)
+	if recBig.Code != http.StatusBadRequest {
+		t.Fatalf("oversized secret POST status: got %d want 400", recBig.Code)
 	}
 }

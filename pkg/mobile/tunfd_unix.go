@@ -17,5 +17,10 @@ func wrapUnmonitoredTUNFD(tunFD int, mtu int) (device.PacketDevice, error) {
 	if f == nil {
 		return nil, fmt.Errorf("mobile: failed to wrap TUN fd %d", tunFD)
 	}
-	return device.NewKernelTUNFromFile(f, mtu)
+	dev, err := device.NewKernelTUNFromFile(f, mtu)
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return dev, nil
 }

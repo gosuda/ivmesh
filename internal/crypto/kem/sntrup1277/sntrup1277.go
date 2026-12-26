@@ -585,9 +585,11 @@ func encodeWithPlan(plan *codecPlan, vals []uint32) []byte {
 		if len(r)&1 == 1 {
 			r2[pairIdx] = r[len(r)-1]
 		}
+		clear(r)
 		r = r2
 	}
 	v := r[0]
+	clear(r)
 	m := plan.lastM
 	for m > 1 {
 		out = append(out, byte(v))
@@ -683,13 +685,14 @@ func rqDecode(out *[P]int16, in *[PublicKeySize]byte) {
 	var vals [P]uint32
 	decodeWithPlan(&rqPlan, in[:], vals[:])
 	for i := 0; i < P; i++ {
-		// Clamp/reduce mod Q into [-q12, q12] cleanly in case of non-canonical input.
+		// Clamp/reduce mod Q into [-q12, q12] in case of non-canonical input.
 		out[i] = fqFreeze(int32(vals[i]) - q12)
 	}
 }
 
 func roundedEncode(out *[RoundedBytes]byte, c *[P]int16) {
 	var vals [P]uint32
+	defer clear(vals[:])
 	for i := 0; i < P; i++ {
 		// c[i] is a multiple of 3 in [-q12, q12]. (c[i] + q12) / 3 is in [0, 2626].
 		u := uint32(int32(c[i]) + q12)
@@ -698,6 +701,7 @@ func roundedEncode(out *[RoundedBytes]byte, c *[P]int16) {
 	}
 	enc := encodeWithPlan(&roundedPlan, vals[:])
 	copy(out[:], enc)
+	clear(enc)
 }
 
 func roundedDecode(out *[P]int16, in *[RoundedBytes]byte) {

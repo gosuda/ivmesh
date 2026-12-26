@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -103,13 +102,31 @@ type EngineStats struct {
 	ConnTrackActive int
 }
 
+const (
+	// defaultIdleReapInterval controls how often the idle session reaper sweeps peers.
+	defaultIdleReapInterval = 15 * time.Second
+
+	// ControlStreamIdleTimeout bounds how long an idle port-1 control stream
+	// may wait between frames before closing.
+	ControlStreamIdleTimeout = 5 * time.Minute
+
+	// MaxGlobalControlStreams caps concurrent accepted port-1 control streams.
+	MaxGlobalControlStreams = 256
+
+	// MaxControlStreamsPerPeer caps concurrent active port-1 control streams per peer.
+	MaxControlStreamsPerPeer = 2
+
+	// shardCtrlQueueCap bounds queued PingProbe datagrams per outbound shard.
+	shardCtrlQueueCap = 64
+)
+
 type peerEntry struct {
 	nodeID        [16]byte
 	nodeIDStr     string
 	destHash      ivnp.Hash
 	destB32       string
 	routerHash    ivnp.Hash
-	routePriority uint32
+	routePriority atomic.Uint32
 	shardIdx      int
 
 	cert     atomic.Pointer[cert.NodeCert]
@@ -120,15 +137,22 @@ type peerEntry struct {
 	dialLimiter *HandshakeRateLimiter
 	path        atomic.Pointer[PeerPathSnapshot]
 
-	mu           sync.Mutex
-	active       *handshake.SessionState
-	prev         *handshake.SessionState
-	prevTimer    *time.Timer
-	ctrlStream   net.Conn
-	handshaking  bool
-	rekeying     bool
-	revoked      bool
-	lastActivity time.Time
+	mu                sync.Mutex
+	active            *handshake.SessionState
+	prev              *handshake.SessionState
+	prevTimer         *time.Timer
+	pendingRekey      *handshake.SessionState
+	pendingRekeyBase  *handshake.SessionState
+	pendingRekeyTimer *time.Timer
+	ctrlStream        net.Conn
+	ctrlStreams       []net.Conn
+	handshaking       bool
+	rekeying          bool
+	rekeyAborted      bool
+	rekeyCancel       context.CancelFunc
+	routePrepping     bool
+	revoked           bool
+	lastActivity      time.Time
 
 	txPackets atomic.Uint64
 	rxPackets atomic.Uint64
@@ -137,8 +161,9 @@ type peerEntry struct {
 }
 
 type rxBinding struct {
-	peer  *peerEntry
-	state *handshake.SessionState
+	peer        *peerEntry
+	state       *handshake.SessionState
+	provisional bool
 }
 
 type pendingRxBuffer struct {
@@ -146,10 +171,18 @@ type pendingRxBuffer struct {
 	frames   [][]byte
 }
 
+type shardDatagram struct {
+	peer  *peerEntry
+	dst   ivnp.Addr
+	raw   []byte
+	errCh chan error
+}
+
 type outboundShard struct {
 	idx    int
 	conn   *ivnp.PacketConn
 	notify chan struct{}
+	ctrlQ  chan shardDatagram
 	mu     sync.Mutex
 	peers  []*peerEntry
 	rr     int
@@ -221,6 +254,12 @@ type Engine struct {
 	handshakesFail atomic.Uint64
 	rekeysOK       atomic.Uint64
 
+	idleReapInterval     time.Duration
+	controlIdleTimeout   time.Duration
+	maxGlobalCtrlStreams int
+	maxPeerCtrlStreams   int
+	ctrlActive           atomic.Int32
+
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
@@ -284,23 +323,27 @@ func New(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	e := &Engine{
-		cfg:          cfg,
-		logger:       logger,
-		tunMTU:       tunMTU,
-		budgetCfg:    l3.PathBudgetConfig{VQUICEnabled: cfg.IVNP.vquicEnabled(), TUNMTU: tunMTU},
-		dev:          cfg.Device,
-		cryptoRtr:    cryptokey.NewRouter(),
-		connTrack:    acl.NewConnTrack(cfg.ConnTrackMaxEntries),
-		peersByID:    make(map[[16]byte]*peerEntry),
-		peersByDst:   make(map[ivnp.Hash]*peerEntry),
-		pinned:       make(map[ivnp.Hash]struct{}, len(cfg.PinnedRelays)),
-		revokedIDs:   make(map[[16]byte]struct{}),
-		revokedRtr:   make(map[ivnp.Hash]struct{}),
-		rxSessions:   make(map[uint32]rxBinding),
-		pendingRx:    make(map[uint32]*pendingRxBuffer),
-		pendingPings: make(map[uint64]pingWaiter),
-		ctx:          runCtx,
-		cancel:       cancel,
+		cfg:                  cfg,
+		logger:               logger,
+		tunMTU:               tunMTU,
+		budgetCfg:            l3.PathBudgetConfig{VQUICEnabled: cfg.IVNP.vquicEnabled(), TUNMTU: tunMTU},
+		dev:                  cfg.Device,
+		cryptoRtr:            cryptokey.NewRouter(),
+		connTrack:            acl.NewConnTrack(cfg.ConnTrackMaxEntries),
+		peersByID:            make(map[[16]byte]*peerEntry),
+		peersByDst:           make(map[ivnp.Hash]*peerEntry),
+		pinned:               make(map[ivnp.Hash]struct{}, len(cfg.PinnedRelays)),
+		revokedIDs:           make(map[[16]byte]struct{}),
+		revokedRtr:           make(map[ivnp.Hash]struct{}),
+		rxSessions:           make(map[uint32]rxBinding),
+		pendingRx:            make(map[uint32]*pendingRxBuffer),
+		pendingPings:         make(map[uint64]pingWaiter),
+		idleReapInterval:     defaultIdleReapInterval,
+		controlIdleTimeout:   ControlStreamIdleTimeout,
+		maxGlobalCtrlStreams: MaxGlobalControlStreams,
+		maxPeerCtrlStreams:   MaxControlStreamsPerPeer,
+		ctx:                  runCtx,
+		cancel:               cancel,
 	}
 	for _, h := range cfg.PinnedRelays {
 		if h != (ivnp.Hash{}) {
@@ -376,14 +419,16 @@ func New(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 			idx:    i,
 			conn:   pc,
 			notify: make(chan struct{}, 1),
+			ctrlQ:  make(chan shardDatagram, shardCtrlQueueCap),
 		}
 	}
 
 	// Start background workers.
-	e.wg.Add(3 + shardCount*2)
+	e.wg.Add(4 + shardCount*2)
 	go e.controlAcceptLoop()
 	go e.inboundPacketLoop()
 	go e.tunReadLoop()
+	go e.idleReaperLoop()
 	for _, sh := range e.shards {
 		go e.outboundDiscardReadLoop(sh)
 		go e.outboundWriteLoop(sh)
@@ -536,10 +581,27 @@ func (e *Engine) UpsertPeer(ctx context.Context, pc PeerConfig) error {
 	}
 
 	existing, exists := e.peersByID[pc.Cert.NodeID]
+	var (
+		p                 *peerEntry
+		prevCert          *cert.NodeCert
+		prevCertView      *cryptokey.PeerCertView
+		prevRoutePriority uint32
+		prevRouterHash    ivnp.Hash
+		prevDestB32       string
+		prevDestHash      ivnp.Hash
+	)
 	if exists {
+		p = existing
+		prevCert = existing.cert.Load()
+		prevCertView = existing.certView.Load()
+		prevRoutePriority = existing.routePriority.Load()
+		prevRouterHash = existing.routerHash
+		prevDestB32 = existing.destB32
+		prevDestHash = existing.destHash
+
 		existing.cert.Store(pc.Cert)
 		existing.certView.Store(view)
-		existing.routePriority = pc.RoutePriority
+		existing.routePriority.Store(pc.RoutePriority)
 		if routerHash != (ivnp.Hash{}) {
 			existing.routerHash = routerHash
 		}
@@ -549,18 +611,18 @@ func (e *Engine) UpsertPeer(ctx context.Context, pc PeerConfig) error {
 		e.peersByDst[destHash] = existing
 	} else {
 		shardIdx := int(binary.BigEndian.Uint32(pc.Cert.NodeID[:4])) % len(e.shards)
-		p := &peerEntry{
-			nodeID:        pc.Cert.NodeID,
-			nodeIDStr:     hex.EncodeToString(pc.Cert.NodeID[:]),
-			destHash:      destHash,
-			destB32:       destB32,
-			routerHash:    routerHash,
-			routePriority: pc.RoutePriority,
-			shardIdx:      shardIdx,
-			egress:        NewCoDelQueue(CoDelCapacity(e.cfg.IVNP.Profile)),
-			staging:       NewStagingQueue(StagingQueueCapacity),
-			dialLimiter:   NewHandshakeRateLimiter(HandshakeRateLimitInterval),
+		p = &peerEntry{
+			nodeID:     pc.Cert.NodeID,
+			nodeIDStr:  hex.EncodeToString(pc.Cert.NodeID[:]),
+			destHash:   destHash,
+			destB32:    destB32,
+			routerHash: routerHash,
+			shardIdx:   shardIdx,
+			egress:     NewCoDelQueue(CoDelCapacity(e.cfg.IVNP.Profile)),
+			staging:    NewStagingQueue(StagingQueueCapacity),
+			dialLimiter: NewHandshakeRateLimiter(HandshakeRateLimitInterval),
 		}
+		p.routePriority.Store(pc.RoutePriority)
 		p.cert.Store(pc.Cert)
 		p.certView.Store(view)
 		defaultBudget := l3.EffectiveL3Budget(l3.UnshapedRecommended, false, e.budgetCfg)
@@ -581,17 +643,62 @@ func (e *Engine) UpsertPeer(ctx context.Context, pc PeerConfig) error {
 	e.rebuildRouteTableLocked()
 	e.peersMu.Unlock()
 
+	rollback := func() {
+		e.peersMu.Lock()
+		if exists {
+			if e.peersByID[pc.Cert.NodeID] == p {
+				p.cert.Store(prevCert)
+				p.certView.Store(prevCertView)
+				p.routePriority.Store(prevRoutePriority)
+				p.routerHash = prevRouterHash
+				p.destB32 = prevDestB32
+				if destHash != prevDestHash {
+					if e.peersByDst[destHash] == p {
+						delete(e.peersByDst, destHash)
+					}
+					e.peersByDst[prevDestHash] = p
+				}
+			}
+		} else {
+			if e.peersByID[pc.Cert.NodeID] == p {
+				delete(e.peersByID, pc.Cert.NodeID)
+			}
+			if e.peersByDst[destHash] == p {
+				delete(e.peersByDst, destHash)
+			}
+		}
+		rollbackAdm := e.buildPeerAdmissionFuncLocked()
+		e.rebuildRouteTableLocked()
+		e.peersMu.Unlock()
+
+		if !exists {
+			sh := e.shards[p.shardIdx]
+			sh.mu.Lock()
+			for i, sp := range sh.peers {
+				if sp == p {
+					sh.peers = append(sh.peers[:i], sh.peers[i+1:]...)
+					break
+				}
+			}
+			sh.mu.Unlock()
+		}
+		_ = e.router.UpdatePeerAdmission(IVNPNetworkHandle, rollbackAdm)
+	}
+
 	// Refresh IVNP admission allowlist BEFORE importing RouterInfo so new peer is admitted.
 	if err := e.router.UpdatePeerAdmission(IVNPNetworkHandle, admissionFn); err != nil {
+		rollback()
 		return fmt.Errorf("engine: UpdatePeerAdmission: %w", err)
 	}
 
 	if pc.Endpoints != nil && len(pc.Endpoints.IVNPRouterInfoWire) > 0 {
 		importedHash, err := e.router.ImportRouterInfo(ctx, IVNPNetworkHandle, pc.Endpoints.IVNPRouterInfoWire)
 		if err != nil {
+			rollback()
 			return fmt.Errorf("engine: ImportRouterInfo: %w", err)
 		}
 		if importedHash != routerHash {
+			rollback()
 			return fmt.Errorf("engine: imported router hash mismatch")
 		}
 	}
@@ -615,7 +722,7 @@ func (e *Engine) ImportPeerEndpoints(ctx context.Context, ep *cert.NodeEndpoints
 	return e.UpsertPeer(ctx, PeerConfig{
 		Cert:          p.cert.Load(),
 		Endpoints:     ep,
-		RoutePriority: p.routePriority,
+		RoutePriority: p.routePriority.Load(),
 	})
 }
 
@@ -696,35 +803,42 @@ func (e *Engine) evictPeerState(p *peerEntry) {
 	p.revoked = true
 	active := p.active
 	prev := p.prev
+	pending := p.pendingRekey
 	p.active = nil
 	p.prev = nil
+	p.pendingRekey = nil
+	p.pendingRekeyBase = nil
 	if p.prevTimer != nil {
 		p.prevTimer.Stop()
 		p.prevTimer = nil
 	}
+	if p.pendingRekeyTimer != nil {
+		p.pendingRekeyTimer.Stop()
+		p.pendingRekeyTimer = nil
+	}
+	rekeyCancel := p.rekeyCancel
+	p.rekeyCancel = nil
 	cs := p.ctrlStream
 	p.ctrlStream = nil
+	streams := p.ctrlStreams
+	p.ctrlStreams = nil
 	p.mu.Unlock()
 
+	if rekeyCancel != nil {
+		rekeyCancel()
+	}
 	if cs != nil {
 		_ = cs.Close()
 	}
+	for _, s := range streams {
+		if s != nil && s != cs {
+			_ = s.Close()
+		}
+	}
 
-	e.rxMu.Lock()
-	if active != nil && active.Cipher != nil {
-		delete(e.rxSessions, active.Cipher.LocalRxIndex())
-	}
-	if prev != nil && prev.Cipher != nil {
-		delete(e.rxSessions, prev.Cipher.LocalRxIndex())
-	}
-	e.rxMu.Unlock()
-
-	if active != nil {
-		active.Clear()
-	}
-	if prev != nil {
-		prev.Clear()
-	}
+	e.removeRxSessionAndClear(active)
+	e.removeRxSessionAndClear(prev)
+	e.removeRxSessionAndClear(pending)
 
 	p.egress.Drain()
 	p.staging.FlushAll()
@@ -802,9 +916,16 @@ func (e *Engine) NotifyNetworkChange(ctx context.Context, kind ivnp.NetworkChang
 		hadSession := p.active != nil && !p.revoked
 		oldStream := p.ctrlStream
 		p.ctrlStream = nil
+		oldStreams := p.ctrlStreams
+		p.ctrlStreams = nil
 		p.mu.Unlock()
 		if oldStream != nil {
 			_ = oldStream.Close()
+		}
+		for _, s := range oldStreams {
+			if s != nil && s != oldStream {
+				_ = s.Close()
+			}
 		}
 		if hadSession {
 			p.dialLimiter.Reset()
@@ -823,13 +944,23 @@ func (e *Engine) NotifyNetworkChange(ctx context.Context, kind ivnp.NetworkChang
 					_ = conn.Close()
 					return
 				}
-				if peer.ctrlStream != nil {
-					_ = peer.ctrlStream.Close()
-				}
+				replaced := peer.ctrlStream
 				peer.ctrlStream = conn
+				evicted := e.addPeerControlStreamLocked(peer, conn)
 				peer.mu.Unlock()
+				if replaced != nil && replaced != conn {
+					_ = replaced.Close()
+				}
+				for _, s := range evicted {
+					if s != nil && s != replaced {
+						_ = s.Close()
+					}
+				}
 				e.wg.Add(1)
-				go e.serveControlStream(conn, peer)
+				go func() {
+					defer e.wg.Done()
+					e.serveControlStream(conn, peer)
+				}()
 			}(p)
 		}
 	}
@@ -906,14 +1037,41 @@ func (e *Engine) PingPeer(ctx context.Context, nodeID [16]byte) (time.Duration, 
 		e.pingMu.Unlock()
 	}()
 
-	sealed, _, err := active.Cipher.SealFrame(nil, envelope.FramePingProbe, rawProbe[:])
+	sealed, _, err := active.Cipher.SealFrameAt(nil, envelope.FramePingProbe, rawProbe[:], e.nowTime())
 	if err != nil {
+		if errors.Is(err, envelope.ErrSessionExpired) {
+			e.retireExpiredActiveSession(p, active)
+			e.maybeStartHandshake(p)
+		}
 		return 0, err
 	}
+	writeErrCh := make(chan error, 1)
 	sh := e.shards[p.shardIdx]
-	_ = sh.conn.SetWriteDeadline(time.Now().Add(OutboundWriteDeadline))
-	if _, err := sh.conn.WriteToAddr(sealed, ivnp.Addr{Hash: p.destHash, Port: IVNPDataPort}); err != nil {
-		return 0, err
+	select {
+	case sh.ctrlQ <- shardDatagram{
+		peer:  p,
+		dst:   ivnp.Addr{Hash: p.destHash, Port: IVNPDataPort},
+		raw:   sealed,
+		errCh: writeErrCh,
+	}:
+		e.signalShard(p.shardIdx)
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-e.ctx.Done():
+		return 0, ErrEngineClosed
+	default:
+		return 0, errors.New("engine: outbound shard ping queue full")
+	}
+
+	select {
+	case err := <-writeErrCh:
+		if err != nil {
+			return 0, err
+		}
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-e.ctx.Done():
+		return 0, ErrEngineClosed
 	}
 
 	select {
@@ -947,7 +1105,49 @@ func (e *Engine) Close() error {
 			errs = append(errs, e.dev.Close())
 		}
 
-		// Wipe all Cat-5 peer sessions.
+		// Close active control streams and cancel in-flight rekeys so all worker
+		// goroutines unblock and exit before e.wg.Wait().
+		var toClose []net.Conn
+		var toCancel []context.CancelFunc
+		e.peersMu.RLock()
+		for _, p := range e.peersByID {
+			p.mu.Lock()
+			if p.rekeyCancel != nil {
+				toCancel = append(toCancel, p.rekeyCancel)
+				p.rekeyCancel = nil
+			}
+			if p.ctrlStream != nil {
+				toClose = append(toClose, p.ctrlStream)
+				p.ctrlStream = nil
+			}
+			if len(p.ctrlStreams) > 0 {
+				toClose = append(toClose, p.ctrlStreams...)
+				p.ctrlStreams = nil
+			}
+			p.mu.Unlock()
+		}
+		e.peersMu.RUnlock()
+		for _, fn := range toCancel {
+			fn()
+		}
+		for _, c := range toClose {
+			if c != nil {
+				_ = c.Close()
+			}
+		}
+
+		if e.dest != nil {
+			errs = append(errs, e.dest.Close())
+		}
+		if e.router != nil {
+			errs = append(errs, e.router.Close())
+		}
+
+		// Wait for all engine goroutines to exit BEFORE the final key-wipe pass
+		// so no in-flight handshake or rekey can install keys after wiping.
+		e.wg.Wait()
+
+		// Final key-wipe pass across all peers and RX session tables.
 		e.peersMu.Lock()
 		for _, p := range e.peersByID {
 			p.mu.Lock()
@@ -955,9 +1155,19 @@ func (e *Engine) Close() error {
 				_ = p.ctrlStream.Close()
 				p.ctrlStream = nil
 			}
+			for _, cs := range p.ctrlStreams {
+				if cs != nil {
+					_ = cs.Close()
+				}
+			}
+			p.ctrlStreams = nil
 			if p.prevTimer != nil {
 				p.prevTimer.Stop()
 				p.prevTimer = nil
+			}
+			if p.pendingRekeyTimer != nil {
+				p.pendingRekeyTimer.Stop()
+				p.pendingRekeyTimer = nil
 			}
 			if p.active != nil {
 				p.active.Clear()
@@ -967,22 +1177,25 @@ func (e *Engine) Close() error {
 				p.prev.Clear()
 				p.prev = nil
 			}
+			if p.pendingRekey != nil {
+				p.pendingRekey.Clear()
+				p.pendingRekey = nil
+			}
+			p.pendingRekeyBase = nil
 			p.mu.Unlock()
 		}
 		e.peersMu.Unlock()
 
 		e.rxMu.Lock()
+		for _, b := range e.rxSessions {
+			if b.state != nil {
+				b.state.Clear()
+			}
+		}
 		clear(e.rxSessions)
 		clear(e.pendingRx)
 		e.rxMu.Unlock()
 
-		if e.dest != nil {
-			errs = append(errs, e.dest.Close())
-		}
-		if e.router != nil {
-			errs = append(errs, e.router.Close())
-		}
-		e.wg.Wait()
 		e.closeErr = errors.Join(errs...)
 	})
 	return e.closeErr
@@ -1003,6 +1216,17 @@ func (e *Engine) onPeerPathChanged(info ivnp.PeerRouteInfo) {
 		EffectiveBudget: budget,
 		UpdatedAt:       e.nowTime(),
 	})
+	p.mu.Lock()
+	hasActive := p.active != nil && !p.revoked
+	p.mu.Unlock()
+	if hasActive {
+		if staged := p.staging.FlushAll(); len(staged) > 0 {
+			for _, pkt := range staged {
+				p.egress.Enqueue(pkt)
+			}
+			e.signalShard(p.shardIdx)
+		}
+	}
 }
 
 func (e *Engine) peerEffectiveBudget(p *peerEntry) int {
@@ -1074,13 +1298,13 @@ func (e *Engine) rebuildRouteTableLocked() {
 		if rt.subnets[i].prefix.Bits() != rt.subnets[j].prefix.Bits() {
 			return rt.subnets[i].prefix.Bits() > rt.subnets[j].prefix.Bits()
 		}
-		return rt.subnets[i].peer.routePriority < rt.subnets[j].peer.routePriority
+		return rt.subnets[i].peer.routePriority.Load() < rt.subnets[j].peer.routePriority.Load()
 	})
 	sort.Slice(rt.interops, func(i, j int) bool {
 		if rt.interops[i].prefix.Bits() != rt.interops[j].prefix.Bits() {
 			return rt.interops[i].prefix.Bits() > rt.interops[j].prefix.Bits()
 		}
-		return rt.interops[i].peer.routePriority < rt.interops[j].peer.routePriority
+		return rt.interops[i].peer.routePriority.Load() < rt.interops[j].peer.routePriority.Load()
 	})
 
 	e.routesPtr.Store(rt)
@@ -1226,10 +1450,23 @@ func (e *Engine) handleOutboundPacket(pkt []byte, icmpScratch []byte) {
 	owned := make([]byte, len(pkt))
 	copy(owned, pkt)
 
+	now := e.nowTime()
+	var expiredActive *handshake.SessionState
 	peer.mu.Lock()
-	hasActive := peer.active != nil && !peer.revoked
 	revoked := peer.revoked
+	hasActive := false
+	if !revoked && peer.active != nil {
+		if peer.active.Cipher != nil && peer.active.Cipher.IsHardExpired(now) {
+			expiredActive = peer.active
+			peer.active = nil
+		} else {
+			hasActive = true
+		}
+	}
 	peer.mu.Unlock()
+	if expiredActive != nil {
+		e.removeRxSessionAndClear(expiredActive)
+	}
 	if revoked {
 		return
 	}
@@ -1274,6 +1511,36 @@ func (e *Engine) outboundDiscardReadLoop(sh *outboundShard) {
 	}
 }
 
+func (e *Engine) drainShardCtrlQueue(sh *outboundShard) {
+	for {
+		select {
+		case dg := <-sh.ctrlQ:
+			if e.ctx.Err() != nil {
+				if dg.errCh != nil {
+					dg.errCh <- ErrEngineClosed
+				}
+				return
+			}
+			if dg.peer != nil {
+				if _, ok := e.dest.PeerRouteInfo(IVNPNetworkHandle, dg.dst.Hash); !ok {
+					e.maybePreparePeerRoute(dg.peer)
+					if dg.errCh != nil {
+						dg.errCh <- errors.New("engine: peer route not ready")
+					}
+					continue
+				}
+			}
+			_ = sh.conn.SetWriteDeadline(time.Now().Add(OutboundWriteDeadline))
+			_, err := sh.conn.WriteToAddr(dg.raw, dg.dst)
+			if dg.errCh != nil {
+				dg.errCh <- err
+			}
+		default:
+			return
+		}
+	}
+}
+
 func (e *Engine) outboundWriteLoop(sh *outboundShard) {
 	defer e.wg.Done()
 	var sealBuf []byte
@@ -1281,15 +1548,19 @@ func (e *Engine) outboundWriteLoop(sh *outboundShard) {
 	for {
 		select {
 		case <-e.ctx.Done():
+			e.drainShardCtrlQueue(sh)
 			return
 		case <-sh.notify:
 		}
 
-		// Drain round-robin across all peers assigned to this shard until empty.
+		// Drain control/probe datagrams and round-robin across all peers assigned to this shard.
 		for {
 			if e.ctx.Err() != nil {
+				e.drainShardCtrlQueue(sh)
 				return
 			}
+			e.drainShardCtrlQueue(sh)
+
 			sh.mu.Lock()
 			nPeers := len(sh.peers)
 			if nPeers == 0 {
@@ -1311,6 +1582,7 @@ func (e *Engine) outboundWriteLoop(sh *outboundShard) {
 			sh.mu.Unlock()
 
 			if chosen == nil {
+				e.drainShardCtrlQueue(sh)
 				break
 			}
 
@@ -1322,6 +1594,21 @@ func (e *Engine) outboundWriteLoop(sh *outboundShard) {
 				continue
 			}
 
+			// Verify cached IVNP route BEFORE writing on this shard's PacketConn so
+			// unreachable/unprepared peers never block healthy peers inside WriteToAddr.
+			info, routeOK := e.dest.PeerRouteInfo(IVNPNetworkHandle, chosen.destHash)
+			if !routeOK {
+				chosen.staging.Push(pkt)
+				e.maybePreparePeerRoute(chosen)
+				continue
+			}
+			if snap := chosen.path.Load(); snap == nil ||
+				snap.Route.RouteGeneration != info.RouteGeneration ||
+				snap.Route.RecommendedPayload != info.RecommendedPayload ||
+				snap.Route.UnreliableDatagrams != info.UnreliableDatagrams {
+				e.onPeerPathChanged(info)
+			}
+
 			now := e.nowTime()
 			if active.Cipher.NeedsSoftRekey(now) {
 				e.maybeStartRekey(chosen)
@@ -1331,19 +1618,11 @@ func (e *Engine) outboundWriteLoop(sh *outboundShard) {
 			sealBuf, _, err = active.Cipher.SealFrameAt(sealBuf[:0], envelope.FrameData, pkt, now)
 			if err != nil {
 				if errors.Is(err, envelope.ErrSessionExpired) {
+					e.retireExpiredActiveSession(chosen, active)
+					chosen.staging.Push(pkt)
 					e.maybeStartHandshake(chosen)
 				}
 				continue
-			}
-
-			// Refresh atomic path snapshot from PeerRouteInfo when available.
-			if info, ok := e.dest.PeerRouteInfo(IVNPNetworkHandle, chosen.destHash); ok {
-				if snap := chosen.path.Load(); snap == nil ||
-					snap.Route.RouteGeneration != info.RouteGeneration ||
-					snap.Route.RecommendedPayload != info.RecommendedPayload ||
-					snap.Route.UnreliableDatagrams != info.UnreliableDatagrams {
-					e.onPeerPathChanged(info)
-				}
 			}
 
 			// Uncontended 50ms write deadline on this shard's dedicated :0 PacketConn.
@@ -1356,6 +1635,182 @@ func (e *Engine) outboundWriteLoop(sh *outboundShard) {
 			}
 		}
 	}
+}
+
+func (e *Engine) maybePreparePeerRoute(peer *peerEntry) {
+	peer.mu.Lock()
+	if peer.revoked || peer.routePrepping || peer.handshaking {
+		peer.mu.Unlock()
+		return
+	}
+	if peer.active == nil {
+		peer.mu.Unlock()
+		e.maybeStartHandshake(peer)
+		return
+	}
+	if !peer.dialLimiter.Allow() {
+		peer.mu.Unlock()
+		return
+	}
+	peer.routePrepping = true
+	peer.mu.Unlock()
+
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		defer func() {
+			peer.mu.Lock()
+			peer.routePrepping = false
+			peer.mu.Unlock()
+		}()
+
+		prepCtx, cancel := context.WithTimeout(e.ctx, handshake.StreamTimeout)
+		defer cancel()
+		conn, err := e.dest.DialContext(prepCtx, IVNPNetworkHandle, fmt.Sprintf("%s:%d", peer.destB32, IVNPControlPort))
+		if err != nil {
+			return
+		}
+		peer.mu.Lock()
+		if peer.revoked || e.ctx.Err() != nil {
+			peer.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		replaced := peer.ctrlStream
+		peer.ctrlStream = conn
+		evicted := e.addPeerControlStreamLocked(peer, conn)
+		hasActive := peer.active != nil
+		peer.mu.Unlock()
+
+		if replaced != nil && replaced != conn {
+			_ = replaced.Close()
+		}
+		for _, s := range evicted {
+			if s != nil && s != replaced {
+				_ = s.Close()
+			}
+		}
+
+		if info, ok := e.dest.PeerRouteInfo(IVNPNetworkHandle, peer.destHash); ok {
+			e.onPeerPathChanged(info)
+		} else if hasActive {
+			if staged := peer.staging.FlushAll(); len(staged) > 0 {
+				for _, pkt := range staged {
+					peer.egress.Enqueue(pkt)
+				}
+				e.signalShard(peer.shardIdx)
+			}
+		}
+
+		e.wg.Add(1)
+		go func() {
+			defer e.wg.Done()
+			e.serveControlStream(conn, peer)
+		}()
+	}()
+}
+
+func (e *Engine) idleReaperLoop() {
+	defer e.wg.Done()
+	interval := e.idleReapInterval
+	if interval <= 0 {
+		interval = defaultIdleReapInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-e.ctx.Done():
+			return
+		case <-ticker.C:
+			e.reapIdleSessions(e.nowTime())
+		}
+	}
+}
+
+func (e *Engine) reapIdleSessions(now time.Time) {
+	e.peersMu.RLock()
+	peers := make([]*peerEntry, 0, len(e.peersByID))
+	for _, p := range e.peersByID {
+		peers = append(peers, p)
+	}
+	e.peersMu.RUnlock()
+
+	for _, p := range peers {
+		var toWipe []*handshake.SessionState
+		p.mu.Lock()
+		activityIdle := !p.lastActivity.IsZero() && now.Sub(p.lastActivity) >= envelope.IdleWipeTime
+		if p.active != nil {
+			cipherIdle := p.active.Cipher != nil && p.active.Cipher.IsIdleExpired(now)
+			cipherHard := p.active.Cipher != nil && p.active.Cipher.IsHardExpired(now)
+			if activityIdle || cipherIdle || cipherHard {
+				toWipe = append(toWipe, p.active)
+				p.active = nil
+				if p.prev != nil {
+					toWipe = append(toWipe, p.prev)
+					p.prev = nil
+				}
+				if p.prevTimer != nil {
+					p.prevTimer.Stop()
+					p.prevTimer = nil
+				}
+				if p.pendingRekey != nil {
+					toWipe = append(toWipe, p.pendingRekey)
+					p.pendingRekey = nil
+					p.pendingRekeyBase = nil
+				}
+				if p.pendingRekeyTimer != nil {
+					p.pendingRekeyTimer.Stop()
+					p.pendingRekeyTimer = nil
+				}
+			}
+		} else if p.prev != nil {
+			prevExpired := activityIdle || (p.prev.Cipher != nil && (p.prev.Cipher.IsIdleExpired(now) || p.prev.Cipher.IsHardExpired(now)))
+			if prevExpired {
+				toWipe = append(toWipe, p.prev)
+				p.prev = nil
+				if p.prevTimer != nil {
+					p.prevTimer.Stop()
+					p.prevTimer = nil
+				}
+			}
+		}
+		p.mu.Unlock()
+
+		for _, s := range toWipe {
+			e.removeRxSessionAndClear(s)
+		}
+	}
+}
+
+func (e *Engine) retireExpiredActiveSession(peer *peerEntry, target *handshake.SessionState) {
+	if target == nil {
+		return
+	}
+	var wiped *handshake.SessionState
+	peer.mu.Lock()
+	if peer.active == target {
+		wiped = peer.active
+		peer.active = nil
+	}
+	peer.mu.Unlock()
+	if wiped != nil {
+		e.removeRxSessionAndClear(wiped)
+	}
+}
+
+func (e *Engine) removeRxSessionAndClear(state *handshake.SessionState) {
+	if state == nil {
+		return
+	}
+	e.rxMu.Lock()
+	if state.Cipher != nil {
+		if cur, ok := e.rxSessions[state.Cipher.LocalRxIndex()]; ok && cur.state == state {
+			delete(e.rxSessions, state.Cipher.LocalRxIndex())
+		}
+	}
+	e.rxMu.Unlock()
+	state.Clear()
 }
 
 // --- Single :1 inbound PacketConn pipeline ---
@@ -1422,8 +1877,16 @@ func (e *Engine) processInboundRaw(fromHash ivnp.Hash, raw, ptBuf, outBuf []byte
 	now := e.nowTime()
 	ft, pt, _, err := binding.state.Cipher.OpenFrameAt(ptBuf[:0], raw, now)
 	if err != nil {
+		if errors.Is(err, envelope.ErrSessionExpired) {
+			e.retireExpiredActiveSession(peer, binding.state)
+			e.maybeStartHandshake(peer)
+		}
 		e.authDrops.Add(1)
 		return
+	}
+
+	if binding.provisional {
+		e.promoteProvisionalRekey(peer, binding.state)
 	}
 
 	peer.mu.Lock()
@@ -1475,13 +1938,24 @@ func (e *Engine) handleInboundPingProbe(peer *peerEntry, pt []byte) {
 		if active == nil || active.Cipher == nil {
 			return
 		}
-		sealed, _, err := active.Cipher.SealFrame(nil, envelope.FramePingProbe, rawReply[:])
+		sealed, _, err := active.Cipher.SealFrameAt(nil, envelope.FramePingProbe, rawReply[:], e.nowTime())
 		if err != nil {
+			if errors.Is(err, envelope.ErrSessionExpired) {
+				e.retireExpiredActiveSession(peer, active)
+				e.maybeStartHandshake(peer)
+			}
 			return
 		}
 		sh := e.shards[peer.shardIdx]
-		_ = sh.conn.SetWriteDeadline(time.Now().Add(OutboundWriteDeadline))
-		_, _ = sh.conn.WriteToAddr(sealed, ivnp.Addr{Hash: peer.destHash, Port: IVNPDataPort})
+		select {
+		case sh.ctrlQ <- shardDatagram{
+			peer: peer,
+			dst:  ivnp.Addr{Hash: peer.destHash, Port: IVNPDataPort},
+			raw:  sealed,
+		}:
+			e.signalShard(peer.shardIdx)
+		default:
+		}
 
 	case envelope.PingKindReply:
 		e.pingMu.Lock()
@@ -1588,12 +2062,77 @@ func (e *Engine) controlAcceptLoop() {
 			}
 			continue
 		}
+		maxGlobal := e.maxGlobalCtrlStreams
+		if maxGlobal <= 0 {
+			maxGlobal = MaxGlobalControlStreams
+		}
+		if int(e.ctrlActive.Add(1)) > maxGlobal {
+			e.ctrlActive.Add(-1)
+			_ = conn.Close()
+			continue
+		}
 		e.wg.Add(1)
 		go func(c net.Conn) {
 			defer e.wg.Done()
+			defer e.ctrlActive.Add(-1)
 			e.handleAcceptedControlConn(c)
 		}(conn)
 	}
+}
+
+func (e *Engine) addPeerControlStreamLocked(peer *peerEntry, conn net.Conn) []net.Conn {
+	maxPerPeer := e.maxPeerCtrlStreams
+	if maxPerPeer <= 0 {
+		maxPerPeer = MaxControlStreamsPerPeer
+	}
+	for _, existing := range peer.ctrlStreams {
+		if existing == conn {
+			return nil
+		}
+	}
+	var evicted []net.Conn
+	for len(peer.ctrlStreams) >= maxPerPeer {
+		old := peer.ctrlStreams[0]
+		peer.ctrlStreams = peer.ctrlStreams[1:]
+		if peer.ctrlStream == old {
+			peer.ctrlStream = nil
+		}
+		evicted = append(evicted, old)
+	}
+	peer.ctrlStreams = append(peer.ctrlStreams, conn)
+	return evicted
+}
+
+func (e *Engine) registerPeerControlStream(peer *peerEntry, conn net.Conn) bool {
+	peer.mu.Lock()
+	if peer.revoked || e.ctx.Err() != nil {
+		peer.mu.Unlock()
+		_ = conn.Close()
+		return false
+	}
+	evicted := e.addPeerControlStreamLocked(peer, conn)
+	peer.mu.Unlock()
+	for _, old := range evicted {
+		if old != nil {
+			_ = old.Close()
+		}
+	}
+	return true
+}
+
+func (e *Engine) unregisterPeerControlStream(peer *peerEntry, conn net.Conn) {
+	peer.mu.Lock()
+	if peer.ctrlStream == conn {
+		peer.ctrlStream = nil
+	}
+	for i, c := range peer.ctrlStreams {
+		if c == conn {
+			peer.ctrlStreams = append(peer.ctrlStreams[:i], peer.ctrlStreams[i+1:]...)
+			break
+		}
+	}
+	peer.mu.Unlock()
+	_ = conn.Close()
 }
 
 func (e *Engine) handleAcceptedControlConn(conn net.Conn) {
@@ -1611,21 +2150,30 @@ func (e *Engine) handleAcceptedControlConn(conn net.Conn) {
 		_ = conn.Close()
 		return
 	}
+	if !e.registerPeerControlStream(peer, conn) {
+		return
+	}
 
 	e.serveControlStream(conn, peer)
 }
 
 func (e *Engine) serveControlStream(conn net.Conn, peer *peerEntry) {
-	defer conn.Close()
+	defer e.unregisterPeerControlStream(peer, conn)
 
 	for {
 		if e.ctx.Err() != nil {
 			return
 		}
+		idleTimeout := e.controlIdleTimeout
+		if idleTimeout <= 0 {
+			idleTimeout = ControlStreamIdleTimeout
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(idleTimeout))
 		msgType, wrapped, err := peekFrameType(conn)
 		if err != nil {
 			return
 		}
+		_ = conn.SetReadDeadline(time.Time{})
 
 		switch msgType {
 		case handshake.MsgHandshakeInit:
@@ -1640,7 +2188,10 @@ func (e *Engine) serveControlStream(conn net.Conn, peer *peerEntry) {
 			}
 
 		case handshake.MsgCRLSyncReq:
-			if err := e.handleInboundCRLSyncReq(wrapped, conn); err != nil {
+			_ = conn.SetDeadline(time.Now().Add(handshake.StreamTimeout))
+			err := e.handleInboundCRLSyncReq(wrapped, conn)
+			_ = conn.SetDeadline(time.Time{})
+			if err != nil {
 				return
 			}
 
@@ -1688,7 +2239,9 @@ func (e *Engine) handleInboundHandshake(r net.Conn, rawConn net.Conn, peer *peer
 		return errors.New("engine: responder peer NodeID mismatch")
 	}
 
-	e.installSession(peer, state, rawConn, false)
+	if !e.installSession(peer, state, rawConn, false, nil) {
+		return ErrEngineClosed
+	}
 	e.handshakesOK.Add(1)
 	return nil
 }
@@ -1699,8 +2252,22 @@ func (e *Engine) handleInboundRekey(r net.Conn, peer *peerEntry) error {
 		peer.mu.Unlock()
 		return ErrNoSession
 	}
+	var abortOutbound context.CancelFunc
+	if peer.rekeying {
+		if handshake.ShouldKeepDial(e.cfg.Handshake.LocalCert.NodeID, peer.nodeID) {
+			peer.mu.Unlock()
+			return errors.New("engine: rekey glare resolved in favor of local outbound rekey")
+		}
+		// Peer NodeID is lexicographically greater: abort our outbound rekey.
+		peer.rekeyAborted = true
+		abortOutbound = peer.rekeyCancel
+		peer.rekeyCancel = nil
+	}
 	prev := peer.active
 	peer.mu.Unlock()
+	if abortOutbound != nil {
+		abortOutbound()
+	}
 
 	newSessionID, err := e.allocSessionID()
 	if err != nil {
@@ -1715,13 +2282,40 @@ func (e *Engine) handleInboundRekey(r net.Conn, peer *peerEntry) error {
 		e.rxMu.Unlock()
 	}()
 
+	var provisionalState *handshake.SessionState
 	hsCfg := e.snapshotHandshakeConfig(peer.destHash)
+	hsCfg.OnProvisionalRekey = func(provisional *handshake.SessionState) {
+		provisionalState = provisional
+		e.installProvisionalRekey(peer, prev, provisional)
+	}
+
 	nextState, err := handshake.RespondRekey(r, hsCfg, prev, newSessionID, nil)
 	if err != nil {
+		if errors.Is(err, handshake.ErrRekeyCommitDropped) {
+			// Keep provisional RX live for the overlap window so the first
+			// AEAD-authenticated packet on NewSessionID_R promotes it to active.
+			return err
+		}
+		if provisionalState != nil {
+			e.discardPendingRekey(peer, provisionalState)
+		}
 		return err
 	}
-	e.installSession(peer, nextState, nil, true)
-	e.rekeysOK.Add(1)
+
+	// Promote provisional rekey -> active (no-op if already promoted by an early packet).
+	if e.promoteProvisionalRekey(peer, nextState) {
+		return nil
+	}
+	// If already promoted to active, do not double-install or wipe active.
+	peer.mu.Lock()
+	alreadyActive := peer.active == nextState
+	peer.mu.Unlock()
+	if alreadyActive {
+		return nil
+	}
+	if e.installSession(peer, nextState, nil, true, prev) {
+		e.rekeysOK.Add(1)
+	}
 	return nil
 }
 
@@ -1730,8 +2324,8 @@ func (e *Engine) handleInboundCRLSyncReq(r net.Conn, w io.Writer) error {
 	if err != nil || msgType != handshake.MsgCRLSyncReq {
 		return errors.New("engine: malformed CRLSyncReq")
 	}
-	var req handshake.CRLSyncReq
-	if err := json.Unmarshal(payload, &req); err != nil {
+	req, err := handshake.UnmarshalCRLSyncReq(payload)
+	if err != nil {
 		return err
 	}
 	cur := e.crlPtr.Load()
@@ -1743,16 +2337,33 @@ func (e *Engine) handleInboundCRLSyncReq(r net.Conn, w io.Writer) error {
 }
 
 func (e *Engine) maybeStartHandshake(peer *peerEntry) {
-	if !peer.dialLimiter.Allow() {
-		return
-	}
+	now := e.nowTime()
+	var expired *handshake.SessionState
 	peer.mu.Lock()
-	if peer.revoked || peer.handshaking || peer.active != nil {
+	if peer.revoked || peer.handshaking {
 		peer.mu.Unlock()
 		return
 	}
+	if peer.active != nil {
+		if peer.active.Cipher == nil || !peer.active.Cipher.IsHardExpired(now) {
+			peer.mu.Unlock()
+			return
+		}
+	}
+	if !peer.dialLimiter.Allow() {
+		peer.mu.Unlock()
+		return
+	}
+	if peer.active != nil {
+		expired = peer.active
+		peer.active = nil
+	}
 	peer.handshaking = true
 	peer.mu.Unlock()
+
+	if expired != nil {
+		e.removeRxSessionAndClear(expired)
+	}
 
 	e.wg.Add(1)
 	go func() {
@@ -1823,12 +2434,18 @@ func (e *Engine) performOutboundHandshakeLockedFlag(ctx context.Context, peer *p
 		return errors.New("engine: initiator peer NodeID mismatch")
 	}
 
-	e.installSession(peer, state, conn, false)
+	if !e.installSession(peer, state, conn, false, nil) {
+		return ErrEngineClosed
+	}
 	e.handshakesOK.Add(1)
 
 	// Refresh path snapshot immediately after handshake stream completes.
 	if info, ok := e.dest.PeerRouteInfo(IVNPNetworkHandle, peer.destHash); ok {
 		e.onPeerPathChanged(info)
+	}
+
+	if !e.registerPeerControlStream(peer, conn) {
+		return nil
 	}
 
 	// Keep listening on the control stream for peer-initiated soft rekeys.
@@ -1847,6 +2464,7 @@ func (e *Engine) maybeStartRekey(peer *peerEntry) {
 		return
 	}
 	peer.rekeying = true
+	peer.rekeyAborted = false
 	peer.mu.Unlock()
 
 	e.wg.Add(1)
@@ -1873,31 +2491,51 @@ func (e *Engine) performOutboundRekey(ctx context.Context, peer *peerEntry, upda
 		return errors.New("engine: rekey already in progress")
 	}
 	peer.rekeying = true
+	peer.rekeyAborted = false
 	peer.mu.Unlock()
 	return e.performOutboundRekeyLockedFlag(ctx, peer, updatedLocalCert)
 }
 
 func (e *Engine) performOutboundRekeyLockedFlag(ctx context.Context, peer *peerEntry, updatedLocalCert *cert.NodeCert) error {
+	rekeyCtx, rekeyCancel := context.WithCancel(ctx)
+	peer.mu.Lock()
+	if peer.rekeyAborted {
+		peer.rekeying = false
+		peer.rekeyAborted = false
+		peer.rekeyCancel = nil
+		peer.mu.Unlock()
+		rekeyCancel()
+		return errors.New("engine: outbound rekey aborted by glare")
+	}
+	prev := peer.active
+	peer.rekeyCancel = rekeyCancel
+	peer.mu.Unlock()
+
 	defer func() {
+		rekeyCancel()
 		peer.mu.Lock()
 		peer.rekeying = false
+		peer.rekeyAborted = false
+		peer.rekeyCancel = nil
 		peer.mu.Unlock()
 	}()
 
-	peer.mu.Lock()
-	prev := peer.active
-	peer.mu.Unlock()
 	if prev == nil {
 		return ErrNoSession
 	}
 
 	// Open a clean port-1 control stream for the rekey exchange so concurrent
 	// readers on an older stream never race on the same TCP/IVNP stream.
-	conn, err := e.dest.DialContext(ctx, IVNPNetworkHandle, fmt.Sprintf("%s:%d", peer.destB32, IVNPControlPort))
+	conn, err := e.dest.DialContext(rekeyCtx, IVNPNetworkHandle, fmt.Sprintf("%s:%d", peer.destB32, IVNPControlPort))
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+
+	stopAbort := context.AfterFunc(rekeyCtx, func() {
+		_ = conn.Close()
+	})
+	defer stopAbort()
 
 	streamInfo, ok := ivnp.ConnInfo(conn)
 	if !ok || streamInfo.RemoteAddr.Hash != peer.destHash {
@@ -1913,12 +2551,202 @@ func (e *Engine) performOutboundRekeyLockedFlag(ctx context.Context, peer *peerE
 	if err != nil {
 		return err
 	}
-	e.installSession(peer, nextState, nil, true)
+	if !e.installSession(peer, nextState, nil, true, prev) {
+		return errors.New("engine: stale outbound rekey discarded")
+	}
 	e.rekeysOK.Add(1)
 	return nil
 }
 
-func (e *Engine) installSession(peer *peerEntry, next *handshake.SessionState, ctrlStream net.Conn, isRekey bool) {
+func (e *Engine) installProvisionalRekey(peer *peerEntry, base *handshake.SessionState, provisional *handshake.SessionState) {
+	if provisional == nil || provisional.Cipher == nil {
+		return
+	}
+	if e.ctx.Err() != nil {
+		provisional.Clear()
+		return
+	}
+	newIdx := provisional.Cipher.LocalRxIndex()
+
+	var oldPending *handshake.SessionState
+	peer.mu.Lock()
+	if peer.revoked || e.ctx.Err() != nil || peer.active != base {
+		peer.mu.Unlock()
+		provisional.Clear()
+		return
+	}
+	if peer.pendingRekey != nil && peer.pendingRekey != provisional {
+		oldPending = peer.pendingRekey
+	}
+	if peer.pendingRekeyTimer != nil {
+		peer.pendingRekeyTimer.Stop()
+		peer.pendingRekeyTimer = nil
+	}
+	peer.pendingRekey = provisional
+	peer.pendingRekeyBase = base
+	peer.pendingRekeyTimer = time.AfterFunc(envelope.RekeyOverlapTime, func() {
+		e.expirePendingRekey(peer, provisional)
+	})
+	peer.mu.Unlock()
+
+	e.rxMu.Lock()
+	if oldPending != nil && oldPending.Cipher != nil {
+		if cur, ok := e.rxSessions[oldPending.Cipher.LocalRxIndex()]; ok && cur.state == oldPending {
+			delete(e.rxSessions, oldPending.Cipher.LocalRxIndex())
+		}
+	}
+	e.rxSessions[newIdx] = rxBinding{peer: peer, state: provisional, provisional: true}
+	var earlyFrames [][]byte
+	if pbuf, ok := e.pendingRx[newIdx]; ok {
+		earlyFrames = pbuf.frames
+		delete(e.pendingRx, newIdx)
+	}
+	e.rxMu.Unlock()
+
+	if oldPending != nil {
+		oldPending.Clear()
+	}
+
+	if len(earlyFrames) > 0 {
+		ptBuf := make([]byte, 4096)
+		outBuf := make([]byte, device.Headroom+4096+device.Tailroom)
+		for _, frame := range earlyFrames {
+			e.processInboundRaw(peer.destHash, frame, ptBuf, outBuf)
+		}
+	}
+}
+
+func (e *Engine) promoteProvisionalRekey(peer *peerEntry, target *handshake.SessionState) bool {
+	if target == nil || target.Cipher == nil {
+		return false
+	}
+
+	var immediateWipe *handshake.SessionState
+	var delayedPrev *handshake.SessionState
+
+	peer.mu.Lock()
+	if peer.revoked || e.ctx.Err() != nil || peer.pendingRekey != target {
+		peer.mu.Unlock()
+		return false
+	}
+	expectedBase := peer.pendingRekeyBase
+	if expectedBase != nil && peer.active != expectedBase {
+		peer.pendingRekey = nil
+		peer.pendingRekeyBase = nil
+		if peer.pendingRekeyTimer != nil {
+			peer.pendingRekeyTimer.Stop()
+			peer.pendingRekeyTimer = nil
+		}
+		peer.mu.Unlock()
+		e.removeRxSessionAndClear(target)
+		return false
+	}
+
+	peer.pendingRekey = nil
+	peer.pendingRekeyBase = nil
+	if peer.pendingRekeyTimer != nil {
+		peer.pendingRekeyTimer.Stop()
+		peer.pendingRekeyTimer = nil
+	}
+
+	oldActive := peer.active
+	oldPrev := peer.prev
+	if peer.prevTimer != nil {
+		peer.prevTimer.Stop()
+		peer.prevTimer = nil
+	}
+
+	peer.active = target
+	peer.lastActivity = e.nowTime()
+	immediateWipe = oldPrev
+	if oldActive != nil {
+		peer.prev = oldActive
+		delayedPrev = oldActive
+		peer.prevTimer = time.AfterFunc(envelope.RekeyOverlapTime, func() {
+			e.expirePrevSession(peer, delayedPrev)
+		})
+	} else {
+		peer.prev = nil
+	}
+
+	certUpdated := false
+	if target.PeerCert != nil {
+		prevCert := peer.cert.Swap(target.PeerCert)
+		if view, err := cryptokey.PeerCertViewFromCert(target.PeerCert); err == nil {
+			peer.certView.Store(view)
+		}
+		if prevCert == nil || prevCert.Serial != target.PeerCert.Serial || prevCert.KeyEpoch != target.PeerCert.KeyEpoch {
+			certUpdated = true
+		}
+	}
+	peer.mu.Unlock()
+
+	// Commit any tentative +1 PSK ratchet step associated with this provisional rekey.
+	target.ConfirmProvisional()
+
+	idx := target.Cipher.LocalRxIndex()
+	e.rxMu.Lock()
+	if cur, ok := e.rxSessions[idx]; ok && cur.state == target {
+		cur.provisional = false
+		e.rxSessions[idx] = cur
+	}
+	e.rxMu.Unlock()
+
+	if certUpdated {
+		e.peersMu.RLock()
+		e.rebuildRouteTableLocked()
+		e.peersMu.RUnlock()
+	}
+
+	if immediateWipe != nil {
+		e.removeRxSessionAndClear(immediateWipe)
+	}
+
+	if staged := peer.staging.FlushAll(); len(staged) > 0 {
+		for _, pkt := range staged {
+			peer.egress.Enqueue(pkt)
+		}
+		e.signalShard(peer.shardIdx)
+	}
+
+	e.rekeysOK.Add(1)
+	return true
+}
+
+func (e *Engine) discardPendingRekey(peer *peerEntry, target *handshake.SessionState) {
+	if target == nil {
+		return
+	}
+	var removed *handshake.SessionState
+	peer.mu.Lock()
+	if peer.pendingRekey == target {
+		removed = peer.pendingRekey
+		peer.pendingRekey = nil
+		peer.pendingRekeyBase = nil
+		if peer.pendingRekeyTimer != nil {
+			peer.pendingRekeyTimer.Stop()
+			peer.pendingRekeyTimer = nil
+		}
+	}
+	peer.mu.Unlock()
+	if removed != nil {
+		e.removeRxSessionAndClear(removed)
+	}
+}
+
+func (e *Engine) expirePendingRekey(peer *peerEntry, target *handshake.SessionState) {
+	e.discardPendingRekey(peer, target)
+}
+
+func (e *Engine) installSession(peer *peerEntry, next *handshake.SessionState, ctrlStream net.Conn, isRekey bool, expectedPrev *handshake.SessionState) bool {
+	if e.ctx.Err() != nil {
+		next.Clear()
+		if ctrlStream != nil {
+			_ = ctrlStream.Close()
+		}
+		return false
+	}
+
 	newIdx := next.Cipher.LocalRxIndex()
 
 	// Register new rxIndex first so inbound packets on new session work immediately,
@@ -1933,27 +2761,50 @@ func (e *Engine) installSession(peer *peerEntry, next *handshake.SessionState, c
 	e.rxMu.Unlock()
 
 	var immediateWipe *handshake.SessionState
+	var supersededPending *handshake.SessionState
 	var delayedPrev *handshake.SessionState
+	var replacedStream net.Conn
 
 	peer.mu.Lock()
-	if peer.revoked {
+	if peer.revoked || e.ctx.Err() != nil {
 		peer.mu.Unlock()
-		e.rxMu.Lock()
-		delete(e.rxSessions, newIdx)
-		e.rxMu.Unlock()
-		next.Clear()
-		return
+		e.removeRxSessionAndClear(next)
+		if ctrlStream != nil {
+			_ = ctrlStream.Close()
+		}
+		return false
 	}
+	if isRekey && expectedPrev != nil && peer.active != expectedPrev {
+		peer.mu.Unlock()
+		e.removeRxSessionAndClear(next)
+		if ctrlStream != nil {
+			_ = ctrlStream.Close()
+		}
+		return false
+	}
+
 	oldActive := peer.active
 	oldPrev := peer.prev
 	if peer.prevTimer != nil {
 		peer.prevTimer.Stop()
 		peer.prevTimer = nil
 	}
+	if peer.pendingRekey != nil && peer.pendingRekey != next {
+		supersededPending = peer.pendingRekey
+	}
+	peer.pendingRekey = nil
+	peer.pendingRekeyBase = nil
+	if peer.pendingRekeyTimer != nil {
+		peer.pendingRekeyTimer.Stop()
+		peer.pendingRekeyTimer = nil
+	}
 
 	peer.active = next
 	peer.lastActivity = e.nowTime()
 	if ctrlStream != nil {
+		if peer.ctrlStream != nil && peer.ctrlStream != ctrlStream {
+			replacedStream = peer.ctrlStream
+		}
 		peer.ctrlStream = ctrlStream
 	}
 
@@ -1989,6 +2840,10 @@ func (e *Engine) installSession(peer *peerEntry, next *handshake.SessionState, c
 	}
 	peer.mu.Unlock()
 
+	if replacedStream != nil {
+		_ = replacedStream.Close()
+	}
+
 	if certUpdated {
 		e.peersMu.RLock()
 		e.rebuildRouteTableLocked()
@@ -1996,12 +2851,10 @@ func (e *Engine) installSession(peer *peerEntry, next *handshake.SessionState, c
 	}
 
 	if immediateWipe != nil {
-		e.rxMu.Lock()
-		if immediateWipe.Cipher != nil {
-			delete(e.rxSessions, immediateWipe.Cipher.LocalRxIndex())
-		}
-		e.rxMu.Unlock()
-		immediateWipe.Clear()
+		e.removeRxSessionAndClear(immediateWipe)
+	}
+	if supersededPending != nil {
+		e.removeRxSessionAndClear(supersededPending)
 	}
 
 	// Flush any pre-handshake staged packets into the peer's CoDel egress queue.
@@ -2020,6 +2873,7 @@ func (e *Engine) installSession(peer *peerEntry, next *handshake.SessionState, c
 			e.processInboundRaw(peer.destHash, frame, ptBuf, outBuf)
 		}
 	}
+	return true
 }
 
 func (e *Engine) expirePrevSession(peer *peerEntry, target *handshake.SessionState) {

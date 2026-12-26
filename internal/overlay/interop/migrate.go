@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"sort"
 	"strings"
 
 	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
 	"gosuda.org/ivmesh/internal/config"
 )
+
+// MaxMigrationInputBytes bounds HuJSON/JSON migration inputs to prevent OOM DoS.
+const MaxMigrationInputBytes = 4 << 20
 
 // MigrationResult holds the migrated v1alpha1 MeshPolicy and optional NodeConfig manifests
 // plus their canonical YAML encodings.
@@ -22,8 +26,12 @@ type MigrationResult struct {
 }
 
 // StripHuJSON converts Tailscale/Headscale HuJSON (C-style // and /* */ comments plus
-// trailing commas before ] or }) into strict RFC 8259 JSON.
-func StripHuJSON(input []byte) []byte {
+// trailing commas before ] or }) into strict RFC 8259 JSON, returning an error on
+// oversized inputs or unterminated block comments.
+func StripHuJSON(input []byte) ([]byte, error) {
+	if len(input) > MaxMigrationInputBytes {
+		return nil, fmt.Errorf("interop/migrate: input size %d exceeds maximum %d bytes", len(input), MaxMigrationInputBytes)
+	}
 	var out bytes.Buffer
 	out.Grow(len(input))
 
@@ -62,10 +70,18 @@ func StripHuJSON(input []byte) []byte {
 		}
 		if c == '/' && i+1 < n && input[i+1] == '*' {
 			i += 2
-			for i+1 < n && !(input[i] == '*' && input[i+1] == '/') {
+			closed := false
+			for i+1 < n {
+				if input[i] == '*' && input[i+1] == '/' {
+					i++ // outer loop increment advances past '/'
+					closed = true
+					break
+				}
 				i++
 			}
-			i++ // skip '/'
+			if !closed {
+				return nil, fmt.Errorf("interop/migrate: unterminated block comment")
+			}
 			continue
 		}
 		out.WriteByte(c)
@@ -106,7 +122,7 @@ func StripHuJSON(input []byte) []byte {
 		}
 		cleaned.WriteByte(c)
 	}
-	return cleaned.Bytes()
+	return cleaned.Bytes(), nil
 }
 
 type tailscalePolicyFile struct {
@@ -135,7 +151,10 @@ func MigrateTailscale(meshName string, hujson []byte) (*MigrationResult, error) 
 	if meshName == "" {
 		meshName = "migrated-ts"
 	}
-	strictJSON := StripHuJSON(hujson)
+	strictJSON, err := StripHuJSON(hujson)
+	if err != nil {
+		return nil, err
+	}
 	var ts tailscalePolicyFile
 	if err := json.Unmarshal(strictJSON, &ts); err != nil {
 		return nil, fmt.Errorf("interop/migrate: parse tailscale HuJSON: %w", err)
@@ -172,9 +191,14 @@ func MigrateTailscale(meshName string, hujson []byte) (*MigrationResult, error) 
 	var warnings []string
 	// Translate ACL rules (grouping destinations by port spec to produce clean ivmesh rules).
 	for idx, rule := range ts.ACLs {
-		action := "allow"
-		if strings.EqualFold(rule.Action, "deny") {
+		var action string
+		switch strings.ToLower(strings.TrimSpace(rule.Action)) {
+		case "accept", "allow":
+			action = "allow"
+		case "deny", "drop":
 			action = "deny"
+		default:
+			return nil, fmt.Errorf("interop/migrate: tailscale acl[%d] has unsupported action %q", idx, rule.Action)
 		}
 		proto := strings.ToLower(strings.TrimSpace(rule.Proto))
 		if proto == "" {
@@ -299,8 +323,12 @@ func MigrateNetBird(meshName string, rawJSON []byte) (*MigrationResult, error) {
 	if meshName == "" {
 		meshName = "migrated-nb"
 	}
+	strictJSON, err := StripHuJSON(rawJSON)
+	if err != nil {
+		return nil, err
+	}
 	var nb netbirdPolicyExport
-	if err := json.Unmarshal(StripHuJSON(rawJSON), &nb); err != nil {
+	if err := json.Unmarshal(strictJSON, &nb); err != nil {
 		return nil, fmt.Errorf("interop/migrate: parse netbird config: %w", err)
 	}
 
@@ -325,9 +353,14 @@ func MigrateNetBird(meshName string, rawJSON []byte) (*MigrationResult, error) {
 		}
 		for _, r := range pol.Rules {
 			ruleSeq++
-			action := "allow"
-			if strings.EqualFold(r.Action, "drop") || strings.EqualFold(r.Action, "deny") {
+			var action string
+			switch strings.ToLower(strings.TrimSpace(r.Action)) {
+			case "accept", "allow":
+				action = "allow"
+			case "drop", "deny":
 				action = "deny"
+			default:
+				return nil, fmt.Errorf("interop/migrate: netbird policy %q rule %q has unsupported action %q", pol.Name, r.Name, r.Action)
 			}
 			proto := strings.ToLower(strings.TrimSpace(r.Protocol))
 			if proto == "" || proto == "all" {
@@ -510,6 +543,27 @@ func normalizeNetBirdGroup(g string) string {
 
 func splitTailscaleDstPort(raw string) (string, string) {
 	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "*"
+	}
+	// Bracketed IPv6 literal or CIDR: [fd00::1]:443, [fd00::1]:*, [fd00::1]
+	if strings.HasPrefix(raw, "[") {
+		if end := strings.IndexByte(raw, ']'); end > 1 {
+			target := raw[1:end]
+			rest := raw[end+1:]
+			if strings.HasPrefix(rest, ":") && len(rest) > 1 {
+				return target, rest[1:]
+			}
+			return target, "*"
+		}
+	}
+	// Bare IPv6 address or CIDR without port (e.g. "fd00::1", "fd00::/48").
+	if _, err := netip.ParseAddr(raw); err == nil {
+		return raw, "*"
+	}
+	if _, err := netip.ParsePrefix(raw); err == nil {
+		return raw, "*"
+	}
 	idx := strings.LastIndexByte(raw, ':')
 	if idx <= 0 {
 		return raw, "*"
@@ -522,6 +576,9 @@ func normalizeAssertionDst(raw string) string {
 	target = normalizeMigratedSubject(target)
 	if port == "" || port == "*" {
 		return target
+	}
+	if addr, err := netip.ParseAddr(target); err == nil && addr.Is6() {
+		return "[" + target + "]:" + port
 	}
 	return target + ":" + port
 }

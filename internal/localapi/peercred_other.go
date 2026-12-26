@@ -4,28 +4,22 @@ package localapi
 
 import (
 	"context"
+	"errors"
 	"net"
-	"os"
 )
 
+var errUnsupportedIPCPlatform = errors.New("localapi: IPC peer credentials unsupported on this platform")
+
 func DefaultSocketPath() string {
-	return "/tmp/ivmeshd.sock"
+	return ""
 }
 
-func ListenIPC(addr string) (net.Listener, error) {
-	if addr == "" {
-		addr = DefaultSocketPath()
-	}
-	_ = os.Remove(addr)
-	return net.Listen("unix", addr)
+func ListenIPC(_ string) (net.Listener, error) {
+	return nil, errUnsupportedIPCPlatform
 }
 
-func DialIPC(ctx context.Context, addr string) (net.Conn, error) {
-	if addr == "" {
-		addr = DefaultSocketPath()
-	}
-	var d net.Dialer
-	return d.DialContext(ctx, "unix", addr)
+func DialIPC(_ context.Context, _ string) (net.Conn, error) {
+	return nil, errUnsupportedIPCPlatform
 }
 
 func extractPeerCred(_ net.Conn) (PeerCred, bool) {

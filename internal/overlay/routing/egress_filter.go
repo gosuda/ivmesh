@@ -110,23 +110,23 @@ func NewEgressFilter(cfg EgressFilterConfig) *EgressFilter {
 		bindInterface: cfg.BindInterface,
 	}
 	for _, p := range cfg.VPNInterfaceCIDRs {
-		if p.IsValid() {
-			f.vpnCIDRs = append(f.vpnCIDRs, netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked())
+		if np, ok := NormalizePrefix(p); ok {
+			f.vpnCIDRs = append(f.vpnCIDRs, np)
 		}
 	}
 	for _, ip := range cfg.HostLocalIPs {
 		if ip.IsValid() {
-			f.hostLocalIPs[ip.Unmap()] = struct{}{}
+			f.hostLocalIPs[ip.WithZone("").Unmap()] = struct{}{}
 		}
 	}
 	for _, p := range cfg.ApprovedSubnetRoutes {
-		if p.IsValid() {
-			f.approvedRoutes = append(f.approvedRoutes, netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked())
+		if np, ok := NormalizePrefix(p); ok {
+			f.approvedRoutes = append(f.approvedRoutes, np)
 		}
 	}
 	for _, p := range cfg.ApprovedInteropCIDRs {
-		if p.IsValid() {
-			f.interopCIDRs = append(f.interopCIDRs, netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked())
+		if np, ok := NormalizePrefix(p); ok {
+			f.interopCIDRs = append(f.interopCIDRs, np)
 		}
 	}
 	return f
@@ -154,7 +154,7 @@ func (f *EgressFilter) SetHostLocalIPs(ips []netip.Addr) {
 	next := make(map[netip.Addr]struct{}, len(ips))
 	for _, ip := range ips {
 		if ip.IsValid() {
-			next[ip.Unmap()] = struct{}{}
+			next[ip.WithZone("").Unmap()] = struct{}{}
 		}
 	}
 	f.mu.Lock()
@@ -172,8 +172,13 @@ func (f *EgressFilter) Check(proto EgressProto, addr netip.Addr) error {
 		return fmt.Errorf("%w: unsupported protocol %d", ErrEgressDenied, proto)
 	}
 
-	// Normalize IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1, ::ffff:169.254.169.254).
-	addr = addr.Unmap()
+	if addr.Zone() != "" {
+		return fmt.Errorf("%w: %s destination %s contains disallowed IPv6 zone", ErrEgressDenied, proto, addr)
+	}
+
+	// Normalize IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1, ::ffff:169.254.169.254)
+	// and ensure no zone identifier survives before prefix or host-local lookups.
+	addr = addr.WithZone("").Unmap()
 
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -255,7 +260,7 @@ func CollectHostLocalIPs() ([]netip.Addr, error) {
 				continue
 			}
 			if addr, ok := netip.AddrFromSlice(ip); ok {
-				out = append(out, addr.Unmap())
+				out = append(out, addr.WithZone("").Unmap())
 			}
 		}
 	}

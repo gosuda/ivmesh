@@ -239,3 +239,94 @@ func TestBidirectionalSenderPreFilter(t *testing.T) {
 		t.Fatalf("server->client return packet should be allowed via ConnTrack: %+v", repDec)
 	}
 }
+
+func TestPortScopedRuleDoesNotMatchNonTCPUDP(t *testing.T) {
+	policy, err := Compile(PolicySpec{
+		DefaultAction: ActionDeny,
+		Rules: []RuleSpec{
+			{
+				ID:     "allow-443-any-proto",
+				Src:    []string{"tag:client"},
+				Dst:    []string{"tag:server"},
+				Proto:  "any",
+				Ports:  []string{"443"},
+				Action: ActionAllow,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	src := Principal{Tags: []string{"tag:client"}}
+	dst := Principal{Tags: []string{"tag:server"}}
+
+	if dec := policy.Evaluate(src, dst, l3.ProtoTCP, 443); !dec.Allowed {
+		t.Fatalf("TCP/443 should be allowed: %+v", dec)
+	}
+	if dec := policy.Evaluate(src, dst, l3.ProtoUDP, 443); !dec.Allowed {
+		t.Fatalf("UDP/443 should be allowed: %+v", dec)
+	}
+	if dec := policy.Evaluate(src, dst, l3.ProtoICMP, 0); dec.Allowed {
+		t.Fatalf("ICMP must not match port-scoped rule: %+v", dec)
+	}
+	if dec := policy.Evaluate(src, dst, l3.ProtoICMPv6, 0); dec.Allowed {
+		t.Fatalf("ICMPv6 must not match port-scoped rule: %+v", dec)
+	}
+	if dec := policy.Evaluate(src, dst, 47, 443); dec.Allowed {
+		t.Fatalf("GRE (proto 47) must not match port-scoped rule: %+v", dec)
+	}
+}
+
+func TestIPv4MappedIPv6PrefixNormalizationAndRejection(t *testing.T) {
+	// Valid IPv4-mapped IPv6 CIDR (bits >= 96) converts to IPv4 prefix.
+	policy, err := Compile(PolicySpec{
+		DefaultAction: ActionDeny,
+		Rules: []RuleSpec{
+			{
+				ID:     "deny-mapped-v4",
+				Src:    []string{"*"},
+				Dst:    []string{"::ffff:10.240.0.0/112"},
+				Proto:  "tcp",
+				Ports:  []string{"443"},
+				Action: ActionDeny,
+			},
+			{
+				ID:     "allow-all",
+				Src:    []string{"*"},
+				Dst:    []string{"*"},
+				Proto:  "tcp",
+				Ports:  []string{"443"},
+				Action: ActionAllow,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Compile valid mapped CIDR: %v", err)
+	}
+	dec := policy.Evaluate(
+		Principal{IP: netip.MustParseAddr("10.1.0.1")},
+		Principal{IP: netip.MustParseAddr("10.240.1.5")},
+		l3.ProtoTCP,
+		443,
+	)
+	if dec.Allowed || dec.MatchedRuleID != "deny-mapped-v4" {
+		t.Fatalf("mapped IPv4 prefix did not deny 10.240.1.5: %+v", dec)
+	}
+
+	// Ambiguous IPv4-mapped IPv6 prefix (bits < 96) must be rejected at compile time.
+	_, err = Compile(PolicySpec{
+		DefaultAction: ActionDeny,
+		Rules: []RuleSpec{
+			{
+				ID:     "ambiguous-mapped",
+				Src:    []string{"*"},
+				Dst:    []string{"::ffff:10.240.0.0/80"},
+				Proto:  "tcp",
+				Action: ActionAllow,
+			},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected compile error for ambiguous IPv4-mapped IPv6 prefix with bits < 96")
+	}
+}

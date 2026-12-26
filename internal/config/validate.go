@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -60,6 +61,11 @@ func ValidateNodeConfig(cfg *v1alpha1.NodeConfig) error {
 	case "", "file", "tpm2", "keychain", "dpapi":
 	default:
 		return fmt.Errorf("config: unsupported keystoreKekProvider %q", spec.KeystoreKekProvider)
+	}
+	if strings.TrimSpace(spec.MetricsListenAddr) != "" {
+		if err := validateLoopbackListenAddr(spec.MetricsListenAddr); err != nil {
+			return fmt.Errorf("config: metricsListenAddr %q must be loopback-only: %w", spec.MetricsListenAddr, err)
+		}
 	}
 
 	seenMeshes := make(map[string]struct{}, len(spec.Meshes))
@@ -558,14 +564,33 @@ func ValidateControlServerConfig(cfg *v1alpha1.ControlServerConfig) error {
 	if vsr.ActiveCount+vsr.StandbyCount > 12 {
 		return fmt.Errorf("config: total VSR members %d exceeds supervsr MembersMax (12)", vsr.ActiveCount+vsr.StandbyCount)
 	}
+	minQuorum := (vsr.ActiveCount / 2) + 1
+	if vsr.ReplicationQuorumMax < minQuorum || vsr.ReplicationQuorumMax > vsr.ActiveCount {
+		return fmt.Errorf("config: vsr.replicationQuorumMax %d must be in [%d, %d]", vsr.ReplicationQuorumMax, minQuorum, vsr.ActiveCount)
+	}
 	if vsr.PipelineMax < 1 || vsr.PipelineMax > 15 {
 		return fmt.Errorf("config: vsr.pipelineMax %d must be in 1..15", vsr.PipelineMax)
 	}
 	if !isPowerOfTwo(vsr.CompactionOps) {
 		return fmt.Errorf("config: vsr.compactionOps %d must be a power of two", vsr.CompactionOps)
 	}
+	if !isPowerOfTwo(vsr.JournalSlots) || vsr.JournalSlots <= vsr.CompactionOps+2*vsr.PipelineMax {
+		return fmt.Errorf("config: vsr.journalSlots %d must be a power of two > compactionOps+2*pipelineMax (%d)", vsr.JournalSlots, vsr.CompactionOps+2*vsr.PipelineMax)
+	}
+	if vsr.CheckpointMax == 0 {
+		return fmt.Errorf("config: vsr.checkpointMax must be > 0")
+	}
+	if vsr.PrimaryRequestQueueMax == 0 {
+		return fmt.Errorf("config: vsr.primaryRequestQueueMax must be > 0")
+	}
+	if vsr.RepairRequestsMax == 0 {
+		return fmt.Errorf("config: vsr.repairRequestsMax must be > 0")
+	}
 	if vsr.BlockSize < 16384 || !isPowerOfTwo(vsr.BlockSize) {
 		return fmt.Errorf("config: vsr.blockSize %d must be a power of two >= 16384", vsr.BlockSize)
+	}
+	if vsr.StorageSizeLimit != 0 && vsr.StorageSizeLimit%uint64(vsr.BlockSize) != 0 {
+		return fmt.Errorf("config: vsr.storageSizeLimit %d must be aligned to blockSize %d", vsr.StorageSizeLimit, vsr.BlockSize)
 	}
 	if vsr.MessageSizeMax < 4096 {
 		return fmt.Errorf("config: vsr.messageSizeMax %d must be >= 4096", vsr.MessageSizeMax)
@@ -589,4 +614,23 @@ func ValidateControlServerConfig(cfg *v1alpha1.ControlServerConfig) error {
 
 func isPowerOfTwo(v uint32) bool {
 	return v > 0 && (v&(v-1)) == 0
+}
+
+func validateLoopbackListenAddr(addr string) error {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return fmt.Errorf("invalid port %q", portStr)
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || !ip.Unmap().IsLoopback() || ip.Zone() != "" {
+		return fmt.Errorf("non-loopback host %q", host)
+	}
+	return nil
 }

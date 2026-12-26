@@ -24,12 +24,61 @@ const (
 	DefaultMemoryLimitBytes int64 = 35 << 20
 	// DefaultMobileMTU keeps TUN MTU fixed at RFC 8200's 1280-byte IPv6 minimum.
 	DefaultMobileMTU = 1280
+	// MinMobileMTU enforces the RFC 8200 IPv6 minimum link MTU.
+	MinMobileMTU = 1280
+	// MaxMobileMTU caps mobile TUN MTU to the maximum ivmesh VTLS MTU override.
+	MaxMobileMTU = 1420
 )
 
 var (
 	ErrAlreadyRunning = errors.New("mobile: tunnel already running")
 	ErrNotRunning     = errors.New("mobile: tunnel not running")
+	ErrInvalidMTU     = errors.New("mobile: invalid TUN MTU")
 )
+
+var (
+	memLimitMu     sync.Mutex
+	memLimitOrig   int64
+	memLimitActive = make(map[*Controller]int64)
+)
+
+func acquireMemoryLimit(c *Controller, limit int64) {
+	memLimitMu.Lock()
+	defer memLimitMu.Unlock()
+	if len(memLimitActive) == 0 {
+		memLimitOrig = debug.SetMemoryLimit(limit)
+		memLimitActive[c] = limit
+		return
+	}
+	memLimitActive[c] = limit
+	debug.SetMemoryLimit(minActiveMemoryLimitLocked())
+}
+
+func releaseMemoryLimit(c *Controller) {
+	memLimitMu.Lock()
+	defer memLimitMu.Unlock()
+	if _, ok := memLimitActive[c]; !ok {
+		return
+	}
+	delete(memLimitActive, c)
+	if len(memLimitActive) == 0 {
+		debug.SetMemoryLimit(memLimitOrig)
+		return
+	}
+	debug.SetMemoryLimit(minActiveMemoryLimitLocked())
+}
+
+func minActiveMemoryLimitLocked() int64 {
+	var minVal int64
+	first := true
+	for _, v := range memLimitActive {
+		if first || v < minVal {
+			minVal = v
+			first = false
+		}
+	}
+	return minVal
+}
 
 // SocketProtector protects underlay sockets from looping through the mobile VPN TUN
 // (Android VpnService.protect(fd); nil on iOS where NEPacketTunnelProvider excludes its own sockets).
@@ -101,7 +150,6 @@ type Controller struct {
 	cfg            TunnelConfig
 	dev            device.PacketDevice
 	eng            *engine.Engine
-	prevMemLimit   int64
 	memLimitSet    bool
 	networkChanges atomic.Uint64
 }
@@ -120,15 +168,18 @@ func (c *Controller) Start(ctx context.Context, cfg TunnelConfig) error {
 	if c.running {
 		return ErrAlreadyRunning
 	}
-	if cfg.MTU <= 0 {
+	if cfg.MTU == 0 {
 		cfg.MTU = DefaultMobileMTU
+	}
+	if cfg.MTU < MinMobileMTU || cfg.MTU > MaxMobileMTU {
+		return fmt.Errorf("%w: got %d, must be in [%d, %d]", ErrInvalidMTU, cfg.MTU, MinMobileMTU, MaxMobileMTU)
 	}
 	memLim := cfg.MemoryLimitBytes
 	if memLim <= 0 {
 		memLim = DefaultMemoryLimitBytes
 	}
 
-	c.prevMemLimit = debug.SetMemoryLimit(memLim)
+	acquireMemoryLimit(c, memLim)
 	c.memLimitSet = true
 
 	var dev device.PacketDevice
@@ -138,7 +189,7 @@ func (c *Controller) Start(ctx context.Context, cfg TunnelConfig) error {
 	} else {
 		dev, err = wrapUnmonitoredTUNFD(cfg.TUNFD, cfg.MTU)
 		if err != nil {
-			debug.SetMemoryLimit(c.prevMemLimit)
+			releaseMemoryLimit(c)
 			c.memLimitSet = false
 			return err
 		}
@@ -159,7 +210,7 @@ func (c *Controller) Start(ctx context.Context, cfg TunnelConfig) error {
 		eng, err := engine.New(ctx, ec)
 		if err != nil {
 			_ = dev.Close()
-			debug.SetMemoryLimit(c.prevMemLimit)
+			releaseMemoryLimit(c)
 			c.memLimitSet = false
 			return fmt.Errorf("mobile: start engine: %w", err)
 		}
@@ -229,7 +280,7 @@ func (c *Controller) Stop() error {
 	c.dev = nil
 	c.running = false
 	if c.memLimitSet {
-		debug.SetMemoryLimit(c.prevMemLimit)
+		releaseMemoryLimit(c)
 		c.memLimitSet = false
 	}
 	c.mu.Unlock()

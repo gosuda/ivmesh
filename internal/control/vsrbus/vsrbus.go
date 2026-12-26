@@ -74,14 +74,20 @@ type queuedClientFrame struct {
 	frame *protocol.Frame
 }
 
+type queuedClientOutbound struct {
+	to  protocol.ReplicaIndex
+	raw []byte
+}
+
 // Bus implements replication.MessageBus with bounded drop-on-full per-peer
 // queues, strict Frame.Retain/Release lifecycle management, and Cat-5 frame
 // authentication.
 type Bus struct {
-	cfg     Config
-	pool    *protocol.FramePool
-	peerQs  []chan queuedReplicaFrame
-	clientQ chan queuedClientFrame
+	cfg        Config
+	pool       *protocol.FramePool
+	peerQs     []chan queuedReplicaFrame
+	clientQ    chan queuedClientFrame
+	clientOutQ chan queuedClientOutbound
 
 	droppedReplica atomic.Uint64
 	droppedClient  atomic.Uint64
@@ -92,11 +98,12 @@ type Bus struct {
 	submit  func(*protocol.Frame) error
 	clients map[protocol.ClientID]func(protocol.ReplicaIndex, []byte)
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	once   sync.Once
-	closed atomic.Bool
+	closeMu sync.RWMutex
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	once    sync.Once
+	closed  atomic.Bool
 }
 
 // NewBus constructs and starts a Cat-5 authenticated MessageBus.
@@ -122,13 +129,14 @@ func NewBus(cfg Config) (*Bus, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &Bus{
-		cfg:     cfg,
-		pool:    pool,
-		peerQs:  make([]chan queuedReplicaFrame, cfg.MemberCount),
-		clientQ: make(chan queuedClientFrame, cfg.ClientQueueSize),
-		clients: make(map[protocol.ClientID]func(protocol.ReplicaIndex, []byte)),
-		ctx:     ctx,
-		cancel:  cancel,
+		cfg:        cfg,
+		pool:       pool,
+		peerQs:     make([]chan queuedReplicaFrame, cfg.MemberCount),
+		clientQ:    make(chan queuedClientFrame, cfg.ClientQueueSize),
+		clientOutQ: make(chan queuedClientOutbound, cfg.ClientQueueSize),
+		clients:    make(map[protocol.ClientID]func(protocol.ReplicaIndex, []byte)),
+		ctx:        ctx,
+		cancel:     cancel,
 	}
 	for i := range b.peerQs {
 		b.peerQs[i] = make(chan queuedReplicaFrame, cfg.PeerQueueSize)
@@ -137,6 +145,8 @@ func NewBus(cfg Config) (*Bus, error) {
 	}
 	b.wg.Add(1)
 	go b.runClientWorker()
+	b.wg.Add(1)
+	go b.runClientOutboundWorker()
 	return b, nil
 }
 
@@ -164,14 +174,20 @@ func (b *Bus) DetachLocalClient(id protocol.ClientID) {
 // SendReplica retains message and enqueues it onto the target peer's bounded
 // send queue, dropping on full rather than exhausting Replica's FramePool.
 func (b *Bus) SendReplica(to protocol.ReplicaIndex, message *replication.Message) {
-	if message == nil || b.closed.Load() {
+	if message == nil {
 		return
 	}
 	if int(to) >= len(b.peerQs) {
 		b.droppedReplica.Add(1)
 		return
 	}
+	b.closeMu.RLock()
+	if b.closed.Load() {
+		b.closeMu.RUnlock()
+		return
+	}
 	if !message.Retain() {
+		b.closeMu.RUnlock()
 		b.droppedReplica.Add(1)
 		return
 	}
@@ -181,6 +197,7 @@ func (b *Bus) SendReplica(to protocol.ReplicaIndex, message *replication.Message
 		message.Release()
 		b.droppedReplica.Add(1)
 	}
+	b.closeMu.RUnlock()
 }
 
 // BroadcastReplicas retains message once per target replica and enqueues each.
@@ -200,10 +217,16 @@ func (b *Bus) BroadcastReplicas(message *replication.Message) {
 // SendClient retains message and enqueues it onto the bounded async client
 // reply queue. Client frames are never delivered synchronously.
 func (b *Bus) SendClient(to protocol.ClientID, message *replication.Message) {
-	if message == nil || b.closed.Load() {
+	if message == nil {
+		return
+	}
+	b.closeMu.RLock()
+	if b.closed.Load() {
+		b.closeMu.RUnlock()
 		return
 	}
 	if !message.Retain() {
+		b.closeMu.RUnlock()
 		b.droppedClient.Add(1)
 		return
 	}
@@ -213,6 +236,7 @@ func (b *Bus) SendClient(to protocol.ClientID, message *replication.Message) {
 		message.Release()
 		b.droppedClient.Add(1)
 	}
+	b.closeMu.RUnlock()
 }
 
 // HandleInboundReplicaFrame authenticates a wire frame from replica `from`,
@@ -399,6 +423,33 @@ func (b *Bus) runClientWorker() {
 	}
 }
 
+func (b *Bus) runClientOutboundWorker() {
+	defer b.wg.Done()
+	for {
+		select {
+		case item := <-b.clientOutQ:
+			if b.ctx.Err() != nil {
+				return
+			}
+			if b.cfg.Transport == nil {
+				continue
+			}
+			wire := item.raw
+			if b.cfg.Auth != nil {
+				sealed, err := b.cfg.Auth.SealToReplica(item.to, item.raw)
+				if err != nil {
+					b.authFailures.Add(1)
+					continue
+				}
+				wire = sealed
+			}
+			_ = b.cfg.Transport.WriteReplica(item.to, wire)
+		case <-b.ctx.Done():
+			return
+		}
+	}
+}
+
 // ClientBus returns a replication.MessageBus suitable for a local ManagedClient
 // sending requests asynchronously into replicas without deadlocking SendReplica.
 func (b *Bus) ClientBus() replication.MessageBus {
@@ -410,36 +461,33 @@ type asyncClientBus struct {
 }
 
 func (c *asyncClientBus) SendReplica(to protocol.ReplicaIndex, message *replication.Message) {
-	if message == nil || c.parent.closed.Load() {
+	if message == nil {
+		return
+	}
+	b := c.parent
+	if int(to) >= len(b.peerQs) {
+		b.droppedClient.Add(1)
+		return
+	}
+	b.closeMu.RLock()
+	if b.closed.Load() {
+		b.closeMu.RUnlock()
 		return
 	}
 	raw, err := message.Bytes()
 	if err != nil {
+		b.closeMu.RUnlock()
 		return
 	}
 	// Always copy before async dispatch so ManagedClient's 2-frame pool never deadlocks.
 	cp := make([]byte, len(raw))
 	copy(cp, raw)
-	go func() {
-		if c.parent.cfg.Transport == nil {
-			return
-		}
-		wire := cp
-		if c.parent.cfg.Auth != nil {
-			var id protocol.ClientID
-			if len(cp) >= protocol.HeaderSize {
-				copy(id[:], cp[128:144])
-			}
-			if sealed, err := c.parent.cfg.Auth.SealToReplica(to, cp); err == nil {
-				wire = sealed
-			} else {
-				c.parent.authFailures.Add(1)
-				return
-			}
-			_ = id
-		}
-		_ = c.parent.cfg.Transport.WriteReplica(to, wire)
-	}()
+	select {
+	case b.clientOutQ <- queuedClientOutbound{to: to, raw: cp}:
+	default:
+		b.droppedClient.Add(1)
+	}
+	b.closeMu.RUnlock()
 }
 
 func (c *asyncClientBus) BroadcastReplicas(message *replication.Message) {
@@ -468,11 +516,39 @@ func (b *Bus) SubmitFailures() uint64 { return b.submitFailures.Load() }
 // Close cancels workers and releases all queued frames.
 func (b *Bus) Close() error {
 	b.once.Do(func() {
+		b.closeMu.Lock()
 		b.closed.Store(true)
 		b.cancel()
+		b.closeMu.Unlock()
 		b.wg.Wait()
+		for _, q := range b.peerQs {
+			drainPeerQueue(q)
+		}
+		drainClientQueue(b.clientQ)
 	})
 	return nil
+}
+
+func drainPeerQueue(q chan queuedReplicaFrame) {
+	for {
+		select {
+		case item := <-q:
+			item.frame.Release()
+		default:
+			return
+		}
+	}
+}
+
+func drainClientQueue(q chan queuedClientFrame) {
+	for {
+		select {
+		case item := <-q:
+			item.frame.Release()
+		default:
+			return
+		}
+	}
 }
 
 // ValidateClientBudget verifies gateways * sessionsPerGateway + ActiveMax <= ClientsMax.

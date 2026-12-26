@@ -1036,41 +1036,8 @@ func TestNetVerifyMultiMeshDNSAndMigrate(t *testing.T) {
 	}
 }
 
-func TestNetVerifyWebUIAndVKB(t *testing.T) {
-	// 95-slot bijection check.
-	kt, err := webui.NewKeyTranslator(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	seen := make(map[byte]bool, webui.SlotCount)
-	for i := range webui.SlotCount {
-		ps, err := webui.PhysicalForSlot(i)
-		if err != nil {
-			t.Fatal(err)
-		}
-		b, ok := kt.Translate(ps.Code, ps.Shift)
-		if !ok {
-			t.Fatalf("slot %d (%s, shift=%v) failed translate", i, ps.Code, ps.Shift)
-		}
-		if b < 0x20 || b > 0x7E {
-			t.Fatalf("byte out of printable ASCII range: %#x", b)
-		}
-		seen[b] = true
-	}
-	if len(seen) != webui.SlotCount {
-		t.Fatalf("expected 95 unique ASCII chars, got %d", len(seen))
-	}
-	if _, ok := kt.Translate("Space", true); ok {
-		t.Fatal("Shift+Space must be unmapped no-op")
-	}
-	kt.Wipe()
-	for i, b := range kt.Table() {
-		if b != 0 {
-			t.Fatalf("table[%d]=%d not wiped", i, b)
-		}
-	}
-
-	// Hardened loopback WebUI security checks.
+func TestNetVerifyWebUI(t *testing.T) {
+	// Loopback WebUI security checks.
 	srv, err := webui.NewServer("127.0.0.1:43123", webui.Config{})
 	if err != nil {
 		t.Fatal(err)

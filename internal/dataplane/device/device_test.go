@@ -184,3 +184,46 @@ func TestNetstackDeviceTwoNodeTCPAndPreConnectFilter(t *testing.T) {
 		t.Fatalf("server err: %v", err)
 	}
 }
+
+func TestNetstackDeviceRejectsZonedIPv6BeforeFilter(t *testing.T) {
+	filterCalled := false
+	dev, err := NewNetstackDevice(NetstackConfig{
+		Name:      "ns-zone",
+		MTU:       l3.DefaultTUNMTU,
+		LocalIPv6: netip.MustParseAddr("fd11:2233:4455::10"),
+		PreConnectFilter: func(_ context.Context, _ string, _ netip.AddrPort) error {
+			filterCalled = true
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNetstackDevice: %v", err)
+	}
+	defer dev.Close()
+
+	zonedTargets := []string{
+		"[fe80::1%eth0]:80",
+		"[::ffff:169.254.169.254%eth0]:80",
+	}
+	for _, target := range zonedTargets {
+		ap, err := netip.ParseAddrPort(target)
+		if err != nil {
+			t.Fatalf("ParseAddrPort(%q): %v", target, err)
+		}
+		if err := dev.CheckPreConnect(t.Context(), "tcp", ap); !errors.Is(err, ErrDestinationBlocked) {
+			t.Fatalf("CheckPreConnect(%q) err = %v, want ErrDestinationBlocked", target, err)
+		}
+		if _, err := dev.DialContext(t.Context(), "tcp", target); !errors.Is(err, ErrDestinationBlocked) {
+			t.Fatalf("DialContext(%q) err = %v, want ErrDestinationBlocked", target, err)
+		}
+		if _, err := dev.DialAddrPort(t.Context(), "udp", ap); !errors.Is(err, ErrDestinationBlocked) {
+			t.Fatalf("DialAddrPort(%q) err = %v, want ErrDestinationBlocked", target, err)
+		}
+		if _, err := dev.ListenTCP(ap); !errors.Is(err, ErrDestinationBlocked) {
+			t.Fatalf("ListenTCP(%q) err = %v, want ErrDestinationBlocked", target, err)
+		}
+	}
+	if filterCalled {
+		t.Fatal("PreConnectFilter should not be invoked for zoned IPv6 addresses")
+	}
+}

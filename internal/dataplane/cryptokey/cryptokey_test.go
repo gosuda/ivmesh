@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"testing"
+	"time"
 
 	"gosuda.org/ivmesh/internal/dataplane/acl"
 	"gosuda.org/ivmesh/internal/dataplane/l3"
@@ -166,5 +167,70 @@ func TestFourRuleIngressCryptokeyRouting(t *testing.T) {
 	vBadDst := router.ClassifyIngress(peer, local, ct, pBadDst, iBadDst)
 	if vBadDst.Allowed || router.DstDrops() != 1 {
 		t.Fatalf("unauthorized dst verdict = %+v, dstDrops = %d", vBadDst, router.DstDrops())
+	}
+}
+
+func TestUnauthorizedDstDoesNotMutateOrPromoteConnTrack(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	router := NewRouter()
+	ct := acl.NewConnTrack(64)
+	ct.SetClock(func() time.Time { return now })
+
+	localIP := netip.MustParseAddr("10.240.0.10")
+	otherIP := netip.MustParseAddr("10.240.0.99")
+	exitID := [16]byte{0xee}
+	publicHost := netip.MustParseAddr("93.184.216.34")
+
+	local := &LocalContext{
+		LocalNodeID:      [16]byte{0x01},
+		LocalMeshIPv4:    localIP,
+		MountedMeshCIDRs: []netip.Prefix{netip.MustParsePrefix("10.240.0.0/16")},
+		ActiveExitNodeID: exitID,
+	}
+	exitPeer := &PeerCertView{
+		NodeID:       exitID,
+		MeshIPv4:     netip.MustParseAddr("10.240.0.30"),
+		IsExitNodeV4: true,
+	}
+
+	// Record a half-open (60s) outbound TCP SYN to publicHost via exitID.
+	outPkt, outInfo := makePacket(localIP, publicHost, 54000, 443, l3.TCPFlagSYN)
+	ct.Record(acl.DirOutbound, acl.OwnerBinding{PeerNodeID: exitID}, outInfo)
+
+	// Craft an ICMPv4 error from publicHost embedding outPkt, but addressed to
+	// unauthorized outer dstIP (otherIP != localIP).
+	icmpErr, err := l3.SynthesizeICMPv4FragNeeded(nil, outPkt, outInfo, publicHost, l3.ShapedVQUICBudget)
+	if err != nil {
+		t.Fatalf("SynthesizeICMPv4FragNeeded: %v", err)
+	}
+	o4 := otherIP.As4()
+	copy(icmpErr[16:20], o4[:])
+	binary.BigEndian.PutUint16(icmpErr[10:12], 0)
+	binary.BigEndian.PutUint16(icmpErr[10:12], l3.ComputeChecksum(icmpErr[:20]))
+	icmpInfo, err := l3.Parse(icmpErr)
+	if err != nil {
+		t.Fatalf("Parse(icmpErr): %v", err)
+	}
+
+	// Advance 45s (still within 60s half-open timeout) and deliver unauthorized-dst ICMP error.
+	now = now.Add(45 * time.Second)
+	v := router.ClassifyIngress(exitPeer, local, ct, icmpErr, icmpInfo)
+	if v.Allowed || v.DestClass != DstDrop || router.DstDrops() != 1 {
+		t.Fatalf("expected unauthorized dst drop, got %+v dstDrops=%d", v, router.DstDrops())
+	}
+
+	// Advance 20s more (total 65s > 60s half-open): if unauthorized-dst packet had
+	// refreshed ConnTrack, entry would still be alive; it MUST be expired now.
+	now = now.Add(20 * time.Second)
+	retPkt, retInfo := makePacket(publicHost, localIP, 443, 54000, l3.TCPFlagSYN|l3.TCPFlagACK)
+	if ct.MatchReturn(acl.DirOutbound, acl.OwnerBinding{PeerNodeID: exitID}, retPkt, retInfo) {
+		t.Fatal("unauthorized-dst packet mutated/refreshed ConnTrack entry")
+	}
+
+	// Verify spoofed srcIP with unauthorized dstIP still increments spoofDrops.
+	spoofPkt, spoofInfo := makePacket(netip.MustParseAddr("10.240.0.77"), otherIP, 12345, 443, l3.TCPFlagSYN)
+	vs := router.ClassifyIngress(exitPeer, local, ct, spoofPkt, spoofInfo)
+	if vs.Allowed || router.SpoofDrops() != 1 {
+		t.Fatalf("expected spoofDrop for spoofed src + bad dst, got %+v spoofDrops=%d", vs, router.SpoofDrops())
 	}
 }

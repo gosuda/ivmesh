@@ -90,6 +90,25 @@ func deriveULAPrefix(rootPubKey []byte, meshID string) netip.Prefix {
 	return netip.PrefixFrom(netip.AddrFrom16(b), 48)
 }
 
+// ipv4UsableRange returns the first usable host offset (.2, reserving .0 network
+// and .1 MagicDNS) and the count of usable host offsets before broadcast.
+func ipv4UsableRange(prefix netip.Prefix) (minHost, usable uint32, ok bool) {
+	if !prefix.Addr().Is4() {
+		return 0, 0, false
+	}
+	bits := prefix.Bits()
+	if bits < 1 || bits > 30 {
+		return 0, 0, false
+	}
+	hostBits := 32 - bits
+	maxHost := uint32(1)<<hostBits - 1
+	const firstHost uint32 = 2
+	if maxHost <= firstHost {
+		return 0, 0, false
+	}
+	return firstHost, maxHost - firstHost, true
+}
+
 // ipv4At returns the IPv4 address at host offset cursor inside prefix.
 func ipv4At(prefix netip.Prefix, cursor uint32) (netip.Addr, bool) {
 	if !prefix.Addr().Is4() {
@@ -324,6 +343,65 @@ func unsealedSpecKey(kind v1alpha1.SignatureTargetKind, targetID []byte, serialO
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], serialOrEpoch)
 	return string([]byte{byte(kind)}) + string(buf[:]) + string(targetID)
+}
+
+// NodeEndpointsSignBytes returns the domain-separated SHA-512 digest signed by
+// a node's identity key for SignedNodeEndpoints.
+func NodeEndpointsSignBytes(bodyBytes []byte) []byte {
+	h := sha512.New()
+	h.Write([]byte("ivmesh-node-endpoints-v1"))
+	h.Write(bodyBytes)
+	return h.Sum(nil)
+}
+
+// verifySignedNodeEndpoints verifies a self-signed SignedNodeEndpoints payload
+// against the node's identity suite/public key, mesh/node IDs, expiry, and
+// optional previous monotonic sequence number.
+func verifySignedNodeEndpoints(
+	meshID string,
+	nodeID []byte,
+	identitySuiteID uint32,
+	identityPubKey []byte,
+	ep *v1alpha1.SignedNodeEndpoints,
+	tsNano uint64,
+	prev *v1alpha1.SignedNodeEndpoints,
+) (v1alpha1.CommandStatus, string) {
+	if ep == nil || len(ep.BodyBytes) == 0 || len(ep.Signature) == 0 {
+		return v1alpha1.CommandStatus_COMMAND_STATUS_INVALID_ARGUMENT, "signed endpoints body and signature required"
+	}
+	var eb v1alpha1.NodeEndpointsBody
+	if err := eb.UnmarshalVT(ep.BodyBytes); err != nil {
+		return v1alpha1.CommandStatus_COMMAND_STATUS_INVALID_ARGUMENT, "invalid endpoints body"
+	}
+	if eb.MeshId != meshID || !bytes.Equal(eb.NodeId, nodeID) {
+		return v1alpha1.CommandStatus_COMMAND_STATUS_UNAUTHORIZED, "endpoints body mesh_id/node_id mismatch"
+	}
+	if eb.ExpiresAtUnix <= 0 {
+		return v1alpha1.CommandStatus_COMMAND_STATUS_INVALID_ARGUMENT, "endpoints expires_at_unix required"
+	}
+	if tsNano > 0 && int64(tsNano/1e9) > eb.ExpiresAtUnix {
+		return v1alpha1.CommandStatus_COMMAND_STATUS_EXPIRED, "endpoints expired"
+	}
+	if prev != nil && len(prev.BodyBytes) > 0 {
+		var prevEB v1alpha1.NodeEndpointsBody
+		if err := prevEB.UnmarshalVT(prev.BodyBytes); err == nil && prevEB.Seq > 0 && eb.Seq <= prevEB.Seq {
+			return v1alpha1.CommandStatus_COMMAND_STATUS_CONFLICT, "stale endpoints seq"
+		}
+	}
+	if len(identityPubKey) == 0 {
+		return v1alpha1.CommandStatus_COMMAND_STATUS_UNAUTHORIZED, "node has no registered identity public key"
+	}
+	if ep.SignSuiteId != identitySuiteID {
+		return v1alpha1.CommandStatus_COMMAND_STATUS_UNAUTHORIZED, "endpoints sign suite mismatch"
+	}
+	s, err := sign.Lookup(uint16(identitySuiteID))
+	if err != nil {
+		return v1alpha1.CommandStatus_COMMAND_STATUS_INVALID_ARGUMENT, "unsupported endpoints sign suite"
+	}
+	if !s.Verify(identityPubKey, NodeEndpointsSignBytes(ep.BodyBytes), ep.Signature) {
+		return v1alpha1.CommandStatus_COMMAND_STATUS_UNAUTHORIZED, "endpoints signature verification failed"
+	}
+	return v1alpha1.CommandStatus_COMMAND_STATUS_OK, ""
 }
 
 // domainForSpec maps a SignatureTargetKind to its target key string.

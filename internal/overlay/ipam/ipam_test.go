@@ -187,4 +187,9 @@ func TestRouteOverlapDetection(t *testing.T) {
 	if err := CheckStartupOverlaps([]netip.Prefix{netip.MustParsePrefix("100.64.1.2/32")}, nil, true); !errors.Is(err, ErrRouteOverlapFound) {
 		t.Fatalf("expected ErrRouteOverlapFound for CGNAT in strict coexistence, got %v", err)
 	}
+
+	// IPv4-mapped IPv6 prefix ::ffff:192.168.1.0/120 normalizes to 192.168.1.0/24 and detects overlap.
+	if err := CheckStartupOverlaps([]netip.Prefix{netip.MustParsePrefix("::ffff:192.168.1.0/120")}, existing, false); !errors.Is(err, ErrRouteOverlapFound) {
+		t.Fatalf("expected ErrRouteOverlapFound for 4in6 prefix overlapping 192.168.1.0/24, got %v", err)
+	}
 }
