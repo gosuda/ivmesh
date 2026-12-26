@@ -2,8 +2,13 @@ package localapi
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
@@ -60,7 +65,67 @@ func (s *stubService) ResolvePairSessionMesh(sessionID string) (string, bool) {
 	return "", false
 }
 
+func testWindowsPipePath(t *testing.T, prefix string) string {
+	t.Helper()
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	return `\\.\pipe\` + prefix + "-" + hex.EncodeToString(b[:])
+}
+
 func TestLocalAPIConnectRPCUnixSocketPeerCredRBACAndPerMeshScoping(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		pipePath := testWindowsPipePath(t, "ivmesh-localapi")
+		ln, err := ListenIPC(pipePath)
+		if err != nil {
+			t.Fatalf("ListenIPC(%s): %v", pipePath, err)
+		}
+		defer ln.Close()
+
+		svc := &stubService{}
+		policy := &AuthPolicy{
+			AdminTokens: []string{"admin-tok"},
+			MeshScopes: map[string]MeshScope{
+				"ops": {AllowedTokens: []string{"admin-tok"}},
+			},
+		}
+		srv := NewServer(svc, policy)
+		httpSrv := srv.NewHTTPServer()
+		go func() { _ = httpSrv.Serve(ln) }()
+		defer httpSrv.Close()
+
+		ctx := context.Background()
+		cli := NewClient(pipePath, "admin-tok")
+		st, err := cli.Status(ctx, &v1alpha1.StatusRequest{Mesh: "ops"})
+		if err != nil {
+			t.Fatalf("Windows Named Pipe Status failed: %v", err)
+		}
+		if st.DaemonVersion != "test-1.0" || !svc.lastCred.HasOSCred {
+			t.Fatalf("expected Windows Named Pipe OS cred, got status=%+v cred=%+v", st, svc.lastCred)
+		}
+		if upResp, err := cli.Up(ctx, &v1alpha1.UpRequest{Mesh: "ops"}); err != nil || !upResp.Ok {
+			t.Fatalf("Windows Named Pipe Up failed: resp=%+v err=%v", upResp, err)
+		}
+		if _, err := cli.Ping(ctx, &v1alpha1.PingRequest{Mesh: "ops", Target: "10.240.0.5"}); err != nil {
+			t.Fatalf("Windows Named Pipe Ping failed: %v", err)
+		}
+		if _, err := cli.Netcheck(ctx, &v1alpha1.NetcheckRequest{Mesh: "ops"}); err != nil {
+			t.Fatalf("Windows Named Pipe Netcheck failed: %v", err)
+		}
+		if _, err := cli.Down(ctx, &v1alpha1.DownRequest{Mesh: "ops"}); err != nil {
+			t.Fatalf("Windows Named Pipe Down failed: %v", err)
+		}
+		// Non-pipe net.Conn must fail closed in extractPeerCred on Windows.
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+		if _, ok := extractPeerCred(c1); ok {
+			t.Fatal("expected extractPeerCred to reject non-NamedPipe net.Conn on Windows")
+		}
+		return
+	}
+
 	uid := uint32(os.Getuid())
 	tmpDir, err := os.MkdirTemp("", "ivm-")
 	if err != nil {
@@ -171,7 +236,25 @@ func TestLocalAPIFailClosedPolicySocketHardeningAndTimeouts(t *testing.T) {
 			hs.ReadTimeout, hs.WriteTimeout, hs.IdleTimeout, hs.ReadHeaderTimeout)
 	}
 
-	// 4. ListenIPC creates parent dir 0700, socket 0600, and refuses symlink targets.
+	// 4. Platform IPC hardening: Windows Named Pipe DACL path validation, or
+	// Unix parent dir 0700, socket 0600, and symlink refusal.
+	if runtime.GOOS == "windows" {
+		if !strings.HasPrefix(DefaultSocketPath(), `\\.\pipe\`) {
+			t.Fatalf("unexpected Windows DefaultSocketPath: %q", DefaultSocketPath())
+		}
+		pipePath := testWindowsPipePath(t, "ivmesh-sec")
+		ln, err := ListenIPC(pipePath)
+		if err != nil {
+			t.Fatalf("ListenIPC(%s): %v", pipePath, err)
+		}
+		_ = ln.Close()
+		if badLn, err := ListenIPC(filepath.Join(t.TempDir(), "not-a-pipe.sock")); err == nil {
+			_ = badLn.Close()
+			t.Fatal("expected ListenIPC on Windows to reject filesystem path")
+		}
+		return
+	}
+
 	baseDir, err := os.MkdirTemp("", "ivm-sec-")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)

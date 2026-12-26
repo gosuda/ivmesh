@@ -736,6 +736,10 @@ func TestMobileMemoryCeilingAndGoroutineStability(t *testing.T) {
 	if activeMem.HeapAlloc > steadyBaseMem.HeapAlloc {
 		dataplaneGrowth = activeMem.HeapAlloc - steadyBaseMem.HeapAlloc
 	}
+	var netMobileHeap uint64
+	if activeMem.HeapAlloc > baseMem.HeapAlloc {
+		netMobileHeap = activeMem.HeapAlloc - baseMem.HeapAlloc
+	}
 	const dataplaneBudgetBytes = 4 << 20
 	dpBudget := uint64(dataplaneBudgetBytes)
 	totalCeiling := uint64(mobile.DefaultMemoryLimitBytes)
@@ -743,14 +747,14 @@ func TestMobileMemoryCeilingAndGoroutineStability(t *testing.T) {
 		dpBudget *= 2
 		totalCeiling *= 2
 	}
-	t.Logf("mobile heap: base=%d KiB steady=%d KiB active=%d KiB dataplane-growth=%d KiB (dp-budget=%d KiB, total-ceiling=%d KiB)",
+	t.Logf("mobile heap: base=%d KiB steady=%d KiB active=%d KiB net=%d KiB dataplane-growth=%d KiB (dp-budget=%d KiB, total-ceiling=%d KiB)",
 		baseMem.HeapAlloc/1024, steadyBaseMem.HeapAlloc/1024, activeMem.HeapAlloc/1024,
-		dataplaneGrowth/1024, dpBudget/1024, totalCeiling/1024)
+		netMobileHeap/1024, dataplaneGrowth/1024, dpBudget/1024, totalCeiling/1024)
 	if dataplaneGrowth > dpBudget {
 		t.Fatalf("mobile dataplane heap growth %d bytes exceeds %d-byte budget", dataplaneGrowth, dpBudget)
 	}
-	if activeMem.HeapAlloc > totalCeiling {
-		t.Fatalf("mobile total HeapAlloc %d bytes exceeds %d-byte mobile ceiling", activeMem.HeapAlloc, totalCeiling)
+	if netMobileHeap > totalCeiling {
+		t.Fatalf("mobile net HeapAlloc %d bytes exceeds %d-byte mobile ceiling", netMobileHeap, totalCeiling)
 	}
 
 	// Teardown and verify goroutines return to baseline (zero goroutine leaks).

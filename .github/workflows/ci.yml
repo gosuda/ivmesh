@@ -75,8 +75,8 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Run hot-path allocation checks
-        run: go test -count=1 -v ./tests -run '^TestHotPathAllocations$'
+      - name: Run hot-path allocation and mobile memory ceiling checks
+        run: go test -count=1 -v ./tests -run '^(TestHotPathAllocations|TestMobileMemoryCeilingAndGoroutineStability)$'
 
       - name: Run network, adversarial, and multi-process E2E tests
         run: go test -race -count=1 -v ./tests -run 'TestNetVerify|TestSim|TestAdversarial|TestE2EMultiProcess|TestDesignQA|TestNo|TestMobileMemoryCeiling'
