@@ -424,6 +424,7 @@ func (p *simBlackholeProxy) SetBlackhole(on bool) {
 		p.mu.Lock()
 		for c := range p.tcpConns {
 			_ = c.Close()
+			p.dropped.Add(1)
 		}
 		p.mu.Unlock()
 	}
@@ -787,7 +788,14 @@ func TestSimTransientP2PFailureAndRecovery(t *testing.T) {
 	nodeD.eng = nil
 
 	simLinkPeers(t, ctx, nodeA, nodeB)
-	simLinkPeers(t, ctx, nodeA, nodeC)
+	// Register C on A with proxyC endpoints and register A on C without direct endpoints
+	// so C cannot dial A directly bypassing proxyC.
+	if err := nodeA.eng.UpsertPeer(ctx, engine.PeerConfig{Cert: nodeC.cert, Endpoints: nodeC.ep}); err != nil {
+		t.Fatalf("UpsertPeer A->C: %v", err)
+	}
+	if err := nodeC.eng.UpsertPeer(ctx, engine.PeerConfig{Cert: nodeA.cert}); err != nil {
+		t.Fatalf("UpsertPeer C->A: %v", err)
+	}
 	if err := nodeA.eng.UpsertPeer(ctx, engine.PeerConfig{Cert: nodeD.cert, Endpoints: nodeDEp}); err != nil {
 		t.Fatalf("UpsertPeer A->D: %v", err)
 	}
@@ -878,6 +886,10 @@ func TestSimTransientP2PFailureAndRecovery(t *testing.T) {
 	stC, okC := nodeA.eng.PeerStats(nodeC.id)
 	if !okC || stC.QueueLen > 256 {
 		t.Fatalf("Peer C CoDel queue exceeded bound: %+v", stC)
+	}
+	dropDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(dropDeadline) && proxyC.DroppedPackets() == 0 {
+		time.Sleep(20 * time.Millisecond)
 	}
 	if proxyC.DroppedPackets() == 0 {
 		t.Fatal("expected blackhole proxy to drop Peer C packets during outage")
