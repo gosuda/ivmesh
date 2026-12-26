@@ -5,6 +5,7 @@ package cryptokey
 import (
 	"encoding/hex"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 
 	"gosuda.org/ivmesh/internal/dataplane/acl"
@@ -28,6 +29,7 @@ type SubnetRoute struct {
 // used by Ingress Cryptokey Routing.
 type PeerCertView struct {
 	NodeID               [16]byte
+	NodeIDHex            string
 	MeshIPv4             netip.Addr
 	MeshIPv6             netip.Addr
 	Tags                 []string
@@ -41,6 +43,7 @@ type PeerCertView struct {
 // locally hosted routes, and active Exit Node selection.
 type LocalContext struct {
 	LocalNodeID               [16]byte
+	LocalNodeIDHex            string
 	LocalMeshIPv4             netip.Addr
 	LocalMeshIPv6             netip.Addr
 	LocalTags                 []string
@@ -90,16 +93,45 @@ type Verdict struct {
 	Reason        string
 }
 
+const maxNodeIDHexCacheEntries = 4096
+
 // Router enforces the 4-rule Ingress Cryptokey Routing classification and dstIP
 // validation, tracking spoof-drop and invalid-dst audit counters.
 type Router struct {
 	spoofDrops atomic.Uint64
 	dstDrops   atomic.Uint64
+
+	hexMu    sync.RWMutex
+	hexCache map[[16]byte]string
 }
 
 // NewRouter creates a new Ingress Cryptokey Router.
 func NewRouter() *Router {
-	return &Router{}
+	return &Router{
+		hexCache: make(map[[16]byte]string, 64),
+	}
+}
+
+func (r *Router) nodeIDHex(id [16]byte, precomputed string) string {
+	if precomputed != "" {
+		return precomputed
+	}
+	r.hexMu.RLock()
+	s, ok := r.hexCache[id]
+	r.hexMu.RUnlock()
+	if ok {
+		return s
+	}
+	s = hex.EncodeToString(id[:])
+	r.hexMu.Lock()
+	if r.hexCache == nil {
+		r.hexCache = make(map[[16]byte]string, 64)
+	}
+	if len(r.hexCache) < maxNodeIDHexCacheEntries {
+		r.hexCache[id] = s
+	}
+	r.hexMu.Unlock()
+	return s
 }
 
 // SpoofDrops returns the cumulative count of packets dropped for failing all 4
@@ -129,8 +161,8 @@ func (r *Router) ClassifyIngress(peer *PeerCertView, local *LocalContext, ct *ac
 	// Validate destination IP before any ConnTrack lookup so unauthorized dstIP
 	// packets cannot mutate or promote ConnTrack entries, while still running
 	// static source checks first so spoofed srcIPs increment spoofDrops.
-	dstClass, dstPrincipal := validateDest(local, dstIP)
-	srcClass, srcPrincipal, ctOwner, returnMatched, reason := classifySource(peer, local, ct, pkt, info, srcIP, dstClass != DstDrop)
+	dstClass, dstPrincipal := validateDest(r, local, dstIP)
+	srcClass, srcPrincipal, ctOwner, returnMatched, reason := classifySource(r, peer, local, ct, pkt, info, srcIP, dstClass != DstDrop)
 	if srcClass == ClassDrop {
 		r.spoofDrops.Add(1)
 		return Verdict{
@@ -162,15 +194,14 @@ func (r *Router) ClassifyIngress(peer *PeerCertView, local *LocalContext, ct *ac
 	}
 }
 
-func classifySource(peer *PeerCertView, local *LocalContext, ct *acl.ConnTrack, pkt []byte, info l3.PacketInfo, srcIP netip.Addr, allowConnTrack bool) (SourceClass, acl.Principal, acl.OwnerBinding, bool, string) {
-	nodeIDStr := hex.EncodeToString(peer.NodeID[:])
+func classifySource(r *Router, peer *PeerCertView, local *LocalContext, ct *acl.ConnTrack, pkt []byte, info l3.PacketInfo, srcIP netip.Addr, allowConnTrack bool) (SourceClass, acl.Principal, acl.OwnerBinding, bool, string) {
 	peerOwner := acl.OwnerBinding{PeerNodeID: peer.NodeID}
 
 	// Rule 1: srcIP matches NodeID's own MeshIPv4 or MeshIPv6.
 	if (peer.MeshIPv4.IsValid() && srcIP == peer.MeshIPv4.Unmap()) ||
 		(peer.MeshIPv6.IsValid() && srcIP == peer.MeshIPv6.Unmap()) {
 		return ClassMeshPeer, acl.Principal{
-			NodeID: nodeIDStr,
+			NodeID: r.nodeIDHex(peer.NodeID, peer.NodeIDHex),
 			IP:     srcIP,
 			Tags:   peer.Tags,
 		}, peerOwner, false, ""
@@ -239,14 +270,12 @@ func classifySource(peer *PeerCertView, local *LocalContext, ct *acl.ConnTrack, 
 	return ClassDrop, acl.Principal{}, acl.OwnerBinding{}, false, "src-ip-not-certified"
 }
 
-func validateDest(local *LocalContext, dstIP netip.Addr) (DestClass, acl.Principal) {
-	localNodeIDStr := hex.EncodeToString(local.LocalNodeID[:])
-
+func validateDest(r *Router, local *LocalContext, dstIP netip.Addr) (DestClass, acl.Principal) {
 	// 1. Local node's MeshIPv4 or MeshIPv6.
 	if (local.LocalMeshIPv4.IsValid() && dstIP == local.LocalMeshIPv4.Unmap()) ||
 		(local.LocalMeshIPv6.IsValid() && dstIP == local.LocalMeshIPv6.Unmap()) {
 		return DstLocalMesh, acl.Principal{
-			NodeID: localNodeIDStr,
+			NodeID: r.nodeIDHex(local.LocalNodeID, local.LocalNodeIDHex),
 			IP:     dstIP,
 			Tags:   local.LocalTags,
 		}

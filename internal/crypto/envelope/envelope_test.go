@@ -175,3 +175,45 @@ func TestReplayWindow2048(t *testing.T) {
 		t.Fatal("diff=2047 must be accepted")
 	}
 }
+
+func TestReplayWindowNoWordAliasing(t *testing.T) {
+	// Minimal 3-call reproducer: a 2048-bit window spans 33 distinct 64-bit words
+	// whenever (highest & 63) != 63, so word 32 must never alias word 0.
+	var w ReplayWindow
+	if !w.Accept(63) {
+		t.Fatal("Accept(63) should succeed")
+	}
+	if !w.Accept(2048) {
+		t.Fatal("Accept(2048) should succeed")
+	}
+	if w.Check(63) || w.Accept(63) {
+		t.Fatal("duplicate seq 63 must be rejected at highest=2048 (diff=1985 < 2048)")
+	}
+
+	// Fuzzer boundary case: highest=3295, seq=1248 (diff=2047).
+	var w2 ReplayWindow
+	if !w2.Accept(1248) {
+		t.Fatal("Accept(1248) should succeed")
+	}
+	if !w2.Accept(3295) {
+		t.Fatal("Accept(3295) should succeed")
+	}
+	if w2.Check(1248) || w2.Accept(1248) {
+		t.Fatal("duplicate seq 1248 must be rejected at highest=3295 (diff=2047 < 2048)")
+	}
+
+	// Exhaustive sweep across every word-alignment offset for diff = 2047.
+	for base := uint64(0); base < 128; base++ {
+		var w3 ReplayWindow
+		if !w3.Accept(base) {
+			t.Fatalf("base=%d initial Accept failed", base)
+		}
+		hi := base + ReplayWindowSize - 1
+		if !w3.Accept(hi) {
+			t.Fatalf("base=%d Accept(%d) failed", base, hi)
+		}
+		if w3.Check(base) || w3.Accept(base) {
+			t.Fatalf("base=%d replay escaped at hi=%d (diff=%d)", base, hi, hi-base)
+		}
+	}
+}

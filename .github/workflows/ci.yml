@@ -12,6 +12,7 @@ jobs:
   vet:
     name: Vet
     runs-on: depot-ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -33,6 +34,7 @@ jobs:
   test:
     name: Test
     runs-on: depot-ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -41,12 +43,13 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Run tests
+      - name: Run unit tests
         run: go test -race -count=1 ./api/... ./internal/... ./pkg/... ./cmd/...
 
   vsr-sim:
     name: VSR Sim
     runs-on: depot-ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -63,6 +66,7 @@ jobs:
   network-suite:
     name: Network Suite
     runs-on: depot-ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -71,12 +75,105 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Run network tests
-        run: go test -race -count=1 -v ./tests/...
+      - name: Run hot-path allocation checks
+        run: go test -count=1 -v ./tests -run '^TestHotPathAllocations$'
+
+      - name: Run network, adversarial, and multi-process E2E tests
+        run: go test -race -count=1 -v ./tests -run 'TestNetVerify|TestSim|TestAdversarial|TestE2EMultiProcess|TestDesignQA|TestNo|TestMobileMemoryCeiling'
+
+      - name: Run Linux kernel netns and TUN integration tests
+        run: |
+          if sudo -n true 2>/dev/null && [ -c /dev/net/tun ]; then
+            sudo -E env "PATH=$PATH" go test -count=1 -v ./tests -run '^TestLinux(NftablesIsolationSyntax|KernelTUNNetnsEncryptedTraffic)$'
+          else
+            echo "skipping privileged Linux netns/TUN step (sudo or /dev/net/tun unavailable)"
+          fi
+
+  fuzz-smoke:
+    name: Fuzz Smoke
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run fuzz smoke tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -run='^$' -fuzz='^FuzzParseAndClampTCPMSS$' -fuzztime=2s ./internal/dataplane/l3
+          go test -run='^$' -fuzz='^FuzzOpenFrameAndReplayWindow$' -fuzztime=2s ./internal/crypto/envelope
+          go test -run='^$' -fuzz='^FuzzWireFrameAndCertUnmarshal$' -fuzztime=2s ./internal/crypto/handshake
+          go test -run='^$' -fuzz='^FuzzControlCryptoOpen$' -fuzztime=2s ./internal/crypto/controlcrypto
+          go test -run='^$' -fuzz='^FuzzKeyStoreLoadBytes$' -fuzztime=2s ./internal/crypto/keystore
+          go test -run='^$' -fuzz='^FuzzDecapsulate$' -fuzztime=2s ./internal/crypto/kem/sntrup1277
+          go test -run='^$' -fuzz='^FuzzDNSQueryAndResponseFilter$' -fuzztime=2s ./internal/overlay/dns
+          go test -run='^$' -fuzz='^FuzzParseMDNSAnnouncement$' -fuzztime=2s ./internal/overlay/pair
+          go test -run='^$' -fuzz='^FuzzMigrateHuJSONAndProxyParser$' -fuzztime=2s ./internal/overlay/interop
+          go test -run='^$' -fuzz='^FuzzLoadYAMLAndValidate$' -fuzztime=2s ./internal/config
+
+  benchmarks:
+    name: Benchmarks
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run benchmarks
+        run: |
+          go test -bench=. -benchmem -benchtime=50ms -run='^$' \
+            ./internal/crypto/kem \
+            ./internal/crypto/sign \
+            ./internal/crypto/envelope \
+            ./internal/dataplane/l3 \
+            ./internal/dataplane/cryptokey \
+            ./internal/dataplane/acl \
+            ./internal/control/statemachine \
+            ./tests
+
+  test-macos:
+    name: Test (macOS)
+    runs-on: depot-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run macOS platform tests
+        run: go test -race -count=1 ./internal/localapi/... ./internal/overlay/routing/... ./internal/dataplane/device/... ./pkg/mobile/... ./internal/webui/...
+
+  test-windows:
+    name: Test (Windows)
+    runs-on: depot-windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run Windows platform tests
+        run: go test -count=1 ./internal/localapi/... ./internal/overlay/routing/... ./internal/dataplane/device/... ./pkg/mobile/... ./internal/webui/...
 
   build:
     name: Go Build
     runs-on: depot-ubuntu-24.04
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:

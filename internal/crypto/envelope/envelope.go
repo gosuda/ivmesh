@@ -26,8 +26,10 @@ const (
 	MaxReceiverIndex uint32 = 0x3FFFFFFF
 
 	// ReplayWindowSize is the RFC 6479 anti-replay sliding window width.
+	// A 2048-bit window spans up to 33 distinct 64-bit words when (highest & 63) != 63,
+	// so the ring uses 64 words (next power of two > 33) to prevent top/bottom word aliasing.
 	ReplayWindowSize = 2048
-	replayWords      = ReplayWindowSize / 64 // 32
+	replayWords      = 64
 
 	// PingProbeSize is the fixed plaintext length of a PingProbe payload.
 	PingProbeSize = 17
@@ -276,21 +278,23 @@ type SessionCipher struct {
 	remoteRxIndex uint32
 	createdAt     time.Time
 
-	txMu      sync.Mutex
-	txAEAD    cipher.AEAD
-	txKey     []byte
-	txIV      []byte
-	txCounter uint64
-	txBytes   uint64
+	txMu       sync.Mutex
+	txAEAD     cipher.AEAD
+	txKey      []byte
+	txIV       []byte
+	txNonceBuf [24]byte
+	txCounter  uint64
+	txBytes    uint64
 
-	rxMu     sync.Mutex
-	rxAEAD   cipher.AEAD
-	rxKey    []byte
-	rxIV     []byte
-	replay   ReplayWindow
-	rxPkts   uint64
-	rxBytes  uint64
-	lastRxAt time.Time
+	rxMu       sync.Mutex
+	rxAEAD     cipher.AEAD
+	rxKey      []byte
+	rxIV       []byte
+	rxNonceBuf [24]byte
+	replay     ReplayWindow
+	rxPkts     uint64
+	rxBytes    uint64
+	lastRxAt   time.Time
 
 	closed bool
 }
@@ -405,12 +409,11 @@ func (s *SessionCipher) SealFrameAt(dst []byte, ft FrameType, plaintext []byte, 
 	if err := EncodeHeader(out[:HeaderSize], ft, s.remoteRxIndex, ctr); err != nil {
 		return nil, 0, err
 	}
-	var nonceBuf [24]byte
-	nonce := nonceBuf[:s.suite.NonceSize()]
+	nonce := s.txNonceBuf[:s.suite.NonceSize()]
 	_ = aead.XORNonce(nonce, s.txIV, ctr)
 
 	out = s.txAEAD.Seal(out, nonce, plaintext, out[:HeaderSize])
-	clear(nonceBuf[:])
+	clear(s.txNonceBuf[:])
 
 	s.txCounter = ctr + 1
 	s.txBytes += uint64(len(plaintext))
@@ -450,12 +453,11 @@ func (s *SessionCipher) OpenFrameAt(dst, packet []byte, now time.Time) (FrameTyp
 		return 0, nil, 0, ErrReplayDetected
 	}
 
-	var nonceBuf [24]byte
-	nonce := nonceBuf[:s.suite.NonceSize()]
+	nonce := s.rxNonceBuf[:s.suite.NonceSize()]
 	_ = aead.XORNonce(nonce, s.rxIV, hdr.Counter)
 
 	pt, err := s.rxAEAD.Open(dst[:0], nonce, packet[HeaderSize:], packet[:HeaderSize])
-	clear(nonceBuf[:])
+	clear(s.rxNonceBuf[:])
 	if err != nil {
 		return 0, nil, 0, ErrAuthFailed
 	}
@@ -541,8 +543,10 @@ func (s *SessionCipher) Close() {
 	s.closed = true
 	clear(s.txKey)
 	clear(s.txIV)
+	clear(s.txNonceBuf[:])
 	clear(s.rxKey)
 	clear(s.rxIV)
+	clear(s.rxNonceBuf[:])
 	s.txAEAD = nil
 	s.rxAEAD = nil
 	s.replay.Reset()

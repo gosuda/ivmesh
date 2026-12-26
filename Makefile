@@ -1,8 +1,10 @@
 GO ?= go
 BIN_DIR ?= bin
+FUZZTIME ?= 2s
+BENCHTIME ?= 50ms
 
 .PHONY: all build build-ivmeshd build-ivmesh build-ivmesh-control build-ivmesh-tray \
-	proto vet test test-sim test-netverify check-schemas clean
+	proto vet test test-sim test-netverify test-e2e fuzz bench check-schemas clean
 
 all: vet test build
 
@@ -28,6 +30,32 @@ test-sim:
 
 test-netverify:
 	$(GO) test -race -count=1 -v ./tests/...
+
+test-e2e:
+	$(GO) test -race -count=1 -v ./tests -run 'TestE2EMultiProcess'
+
+fuzz:
+	$(GO) test -run='^$$' -fuzz='^FuzzParseAndClampTCPMSS$$' -fuzztime=$(FUZZTIME) ./internal/dataplane/l3
+	$(GO) test -run='^$$' -fuzz='^FuzzOpenFrameAndReplayWindow$$' -fuzztime=$(FUZZTIME) ./internal/crypto/envelope
+	$(GO) test -run='^$$' -fuzz='^FuzzWireFrameAndCertUnmarshal$$' -fuzztime=$(FUZZTIME) ./internal/crypto/handshake
+	$(GO) test -run='^$$' -fuzz='^FuzzControlCryptoOpen$$' -fuzztime=$(FUZZTIME) ./internal/crypto/controlcrypto
+	$(GO) test -run='^$$' -fuzz='^FuzzKeyStoreLoadBytes$$' -fuzztime=$(FUZZTIME) ./internal/crypto/keystore
+	$(GO) test -run='^$$' -fuzz='^FuzzDecapsulate$$' -fuzztime=$(FUZZTIME) ./internal/crypto/kem/sntrup1277
+	$(GO) test -run='^$$' -fuzz='^FuzzDNSQueryAndResponseFilter$$' -fuzztime=$(FUZZTIME) ./internal/overlay/dns
+	$(GO) test -run='^$$' -fuzz='^FuzzParseMDNSAnnouncement$$' -fuzztime=$(FUZZTIME) ./internal/overlay/pair
+	$(GO) test -run='^$$' -fuzz='^FuzzMigrateHuJSONAndProxyParser$$' -fuzztime=$(FUZZTIME) ./internal/overlay/interop
+	$(GO) test -run='^$$' -fuzz='^FuzzLoadYAMLAndValidate$$' -fuzztime=$(FUZZTIME) ./internal/config
+
+bench:
+	$(GO) test -bench=. -benchmem -benchtime=$(BENCHTIME) -run='^$$' \
+		./internal/crypto/kem \
+		./internal/crypto/sign \
+		./internal/crypto/envelope \
+		./internal/dataplane/l3 \
+		./internal/dataplane/cryptokey \
+		./internal/dataplane/acl \
+		./internal/control/statemachine \
+		./tests
 
 build: build-ivmeshd build-ivmesh build-ivmesh-control build-ivmesh-tray
 
