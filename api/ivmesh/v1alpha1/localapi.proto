@@ -1,0 +1,141 @@
+syntax = "proto3";
+
+package ivmesh.v1alpha1;
+
+option go_package = "gosuda.org/ivmesh/api/ivmesh/v1alpha1;v1alpha1";
+
+// LocalAPI messages exchanged between ivmeshd and local clients (ivmesh CLI, ivmesh-tray, pkg/mobile).
+
+message StatusRequest {
+  string mesh = 1;
+}
+
+message PeerStatus {
+  bytes node_id = 1;
+  string hostname = 2;
+  string mesh_ipv4 = 3;
+  string mesh_ipv6 = 4;
+  repeated string tags = 5;
+  bool direct = 6;
+  bool relayed = 7;
+  int64 srtt_millis = 8;
+  uint32 effective_l3_mtu = 9;
+  uint32 kem_suite_id = 10;
+  uint32 aead_suite_id = 11;
+  bool psk_active = 12;
+  uint64 psk_epoch = 13;
+  uint64 rx_bytes = 14;
+  uint64 tx_bytes = 15;
+  int64 last_handshake_unix = 16;
+}
+
+message MeshStatus {
+  string mesh = 1;
+  string mesh_id = 2;
+  string tun_name = 3;
+  uint32 tun_mtu = 4;
+  string self_ipv4 = 5;
+  string self_ipv6 = 6;
+  bytes self_node_id = 7;
+  string ivnp_dest_b32 = 8;
+  uint32 kem_suite_id = 9;
+  bool classical_downgrade_active = 10;
+  uint64 root_epoch = 11;
+  uint64 policy_epoch = 12;
+  uint64 crl_epoch = 13;
+  string active_exit_node = 14;
+  bool control_connected = 15;
+  repeated PeerStatus peers = 16;
+}
+
+message StatusResponse {
+  string daemon_version = 1;
+  bool userspace_mode = 2;
+  repeated MeshStatus meshes = 3;
+}
+
+message UpRequest {
+  string mesh = 1;
+  string pre_auth_key = 2;
+  string exit_node = 3;
+  bool accept_routes = 4;
+  bool accept_dns = 5;
+}
+
+message UpResponse {
+  bool ok = 1;
+  string auth_url = 2;
+  string message = 3;
+}
+
+message DownRequest {
+  string mesh = 1;
+}
+
+message DownResponse {
+  bool ok = 1;
+}
+
+message PingRequest {
+  string mesh = 1;
+  string target = 2;
+  uint32 count = 3;
+  bool direct_probe = 4;
+}
+
+message PingSample {
+  uint32 seq = 1;
+  int64 rtt_micros = 2;
+  bool direct = 3;
+  string error = 4;
+}
+
+message PingResponse {
+  string target_ip = 1;
+  repeated PingSample samples = 2;
+}
+
+message NetcheckRequest {
+  string mesh = 1;
+}
+
+message EndpointLatency {
+  string endpoint = 1;
+  int64 rtt_millis = 2;
+  bool reachable = 3;
+  string error = 4;
+}
+
+message NetcheckResponse {
+  bool vquic_reachable = 1;
+  bool vtls_reachable = 2;
+  bool ipv4_reachable = 3;
+  bool ipv6_reachable = 4;
+  string nat_type = 5;
+  repeated EndpointLatency control_endpoints = 6;
+  repeated EndpointLatency relay_endpoints = 7;
+}
+
+message PairRequest {
+  string mesh = 1;
+  string peer_addr = 2;
+  bool lan_mdns = 3;
+  bool ratchet_psk = 4;
+}
+
+message PairResponse {
+  string pair_session_id = 1;
+  string peer_node_id = 2;
+  string sas_code = 3;
+  bool confirmed = 4;
+}
+
+message PairConfirmRequest {
+  string pair_session_id = 1;
+  bool accept = 2;
+}
+
+message PairConfirmResponse {
+  bool ok = 1;
+  uint64 psk_epoch = 2;
+}

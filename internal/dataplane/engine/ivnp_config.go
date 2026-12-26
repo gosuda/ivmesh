@@ -1,0 +1,401 @@
+// Package engine integrates the ivmesh data plane with gosuda.org/ivnp
+// (Veil-only VQUIC/VTLS router and destination), Cat-5 peer handshakes and
+// soft rekeying, sharded outbound PacketConn pools, per-peer bounded CoDel
+// queues, dynamic MSS clamping, Ingress Cryptokey Routing, ACL/ConnTrack,
+// roaming, and immediate revocation eviction.
+package engine
+
+import (
+	"crypto/sha512"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"runtime"
+	"time"
+
+	"gosuda.org/ivnp"
+)
+
+const (
+	// IVNPNetworkHandle is the fixed internal IVNP network handle. We never
+	// use the mesh slug because IVNP's validNetworkName rejects hyphens.
+	IVNPNetworkHandle = "mesh"
+
+	// IVNPDatagramNetwork is the Protocol 241 session datagram network name.
+	IVNPDatagramNetwork = "mesh-session"
+
+	// IVNPDataPort is the fixed destination port for Cat-5 L3 datagrams.
+	IVNPDataPort uint16 = 1
+
+	// IVNPControlPort is the fixed destination port for Cat-5 peer handshake,
+	// soft rekey, and CRL sync reliable streams.
+	IVNPControlPort uint16 = 1
+
+	// DefaultIVNPNetID is the default 1-byte IVNP netId for ivmesh meshes.
+	DefaultIVNPNetID uint32 = 107
+
+	// OutboundWriteDeadline is the uncontended per-packet write deadline on
+	// each sharded :0 PacketConn worker.
+	OutboundWriteDeadline = 50 * time.Millisecond
+)
+
+// NetworkMode selects the IVNP router/destination preset.
+type NetworkMode uint8
+
+const (
+	// ModeDedicatedDirectFirst is the standard listening peer preset:
+	// NewDedicatedNetwork + ParticipationOnDemand (or Contributor on relays) +
+	// WithDirectFirst() so peers prefer 0-hop direct and retain 1-hop relayed fallback.
+	ModeDedicatedDirectFirst NetworkMode = iota
+
+	// ModeClientOutboundOnly is the mobile / macOS-Windows Exit Node preset:
+	// NewClientNetwork + ParticipationClient + WithOutboundOnly() (placed after
+	// WithVTLS/WithVQUIC) + WithDirectOutbound().
+	ModeClientOutboundOnly
+
+	// ModeDirectZeroHop is a pure 0-hop direct mesh preset (NewDirectNetwork +
+	// DirectDestinationConfig) for direct-only peering without relay hops.
+	ModeDirectZeroHop
+)
+
+// ResourceProfile selects desktop/server vs. mobile memory/queue budgets.
+type ResourceProfile uint8
+
+const (
+	ProfileDesktop ResourceProfile = iota
+	ProfileMobile
+)
+
+// DesktopRouterLimits returns the complete desktop/server IVNP RouterLimits.
+func DesktopRouterLimits() ivnp.RouterLimits {
+	return ivnp.RouterLimits{
+		MaxDestinations:        64,
+		MaxPendingPacketWrites: 512,
+		PacketQueueBytes:       64 << 20,
+	}
+}
+
+// MobileRouterLimits returns the complete mobile IVNP RouterLimits (well under
+// iOS's 50 MiB NEPacketTunnelProvider budget).
+func MobileRouterLimits() ivnp.RouterLimits {
+	return ivnp.RouterLimits{
+		MaxDestinations:        4,
+		MaxPendingPacketWrites: 16,
+		PacketQueueBytes:       4 << 20,
+	}
+}
+
+// DesktopPacketQueue returns the desktop/server Destination PacketQueueConfig.
+func DesktopPacketQueue() ivnp.PacketQueueConfig {
+	return ivnp.PacketQueueConfig{
+		MaxPackets: 1024,
+		MaxBytes:   4 << 20,
+	}
+}
+
+// MobilePacketQueue returns the mobile Destination PacketQueueConfig.
+func MobilePacketQueue() ivnp.PacketQueueConfig {
+	return ivnp.PacketQueueConfig{
+		MaxPackets: 64,
+		MaxBytes:   1 << 20,
+	}
+}
+
+// OutboundShardCount returns the number of sharded :0 outbound PacketConn
+// sockets: min(NumCPU, 8) on desktop/server, 2 on mobile.
+func OutboundShardCount(profile ResourceProfile) int {
+	if profile == ProfileMobile {
+		return 2
+	}
+	n := runtime.NumCPU()
+	if n < 1 {
+		return 1
+	}
+	if n > 8 {
+		return 8
+	}
+	return n
+}
+
+// CoDelCapacity returns the per-peer bounded CoDel egress queue slot cap:
+// 256 on desktop/server, 32 on mobile.
+func CoDelCapacity(profile ResourceProfile) int {
+	if profile == ProfileMobile {
+		return 32
+	}
+	return 256
+}
+
+// DerivePartitionKey derives the 32-byte IVNP Veil PartitionKey as
+// SHA-512("ivmesh-ivnp-part-v1" || MeshID || MeshPartitionSecret)[0:32].
+func DerivePartitionKey(meshID string, partitionSecret []byte) [32]byte {
+	h := sha512.New()
+	h.Write([]byte("ivmesh-ivnp-part-v1"))
+	h.Write([]byte(meshID))
+	h.Write(partitionSecret)
+	var full [64]byte
+	h.Sum(full[:0])
+	var out [32]byte
+	copy(out[:], full[:32])
+	clear(full[:])
+	return out
+}
+
+// IVNPOptions configures the Veil-only IVNP router and destination for a mesh.
+type IVNPOptions struct {
+	MeshID               string
+	NetID                uint32
+	PartitionSecret      []byte
+	PartitionKeyOverride *[32]byte // optional explicit 32-byte partition key
+
+	Mode           NetworkMode
+	Profile        ResourceProfile
+	IsRelay        bool // sets ParticipationContributor on listening routers
+	RelayCount     int  // >= 2 raises NetDB MinRouters/FloodfillK to 2
+	StateDir         string
+	Logger           *slog.Logger
+	ReadyMode        ivnp.DestinationReadyMode
+	WaitReadyOnStart bool // when false and ReadyMode is zero, uses ReadyAsync so Engine.New never blocks before peers are imported
+	Identity         *ivnp.Identity
+	SocketControl  ivnp.SocketControlFunc
+	PeerAdmission  ivnp.PeerAdmissionFunc
+	PeerAddressPol ivnp.PeerAddressPolicy
+
+	// Veil transport configuration. At least one of EnableVQUIC or EnableVTLS
+	// must be true (defaults to VQUIC + VTLS enabled when both are false).
+	EnableVQUIC          bool
+	EnableVTLS           bool
+	DisableVQUIC         bool
+	DisableVTLS          bool
+	DisableRecordPadding bool
+	VQUICBind            netip.AddrPort
+	VQUICAdvertised      netip.AddrPort
+	VTLSBind             netip.AddrPort
+	VTLSAdvertised       netip.AddrPort
+	VQUICSNIs            []string
+	VTLSSNIs             []string
+	SharePort            bool
+
+	BootstrapRouterInfos [][]byte
+}
+
+func (o *IVNPOptions) vquicEnabled() bool {
+	if o.DisableVQUIC {
+		return false
+	}
+	if o.EnableVQUIC || o.EnableVTLS {
+		return o.EnableVQUIC
+	}
+	return true
+}
+
+func (o *IVNPOptions) vtlsEnabled() bool {
+	if o.DisableVTLS {
+		return false
+	}
+	if o.EnableVQUIC || o.EnableVTLS {
+		return o.EnableVTLS
+	}
+	return true
+}
+
+func (o *IVNPOptions) effectiveNetID() uint32 {
+	if o.NetID == 0 {
+		return DefaultIVNPNetID
+	}
+	return o.NetID
+}
+
+func (o *IVNPOptions) effectivePartitionKey() [32]byte {
+	if o.PartitionKeyOverride != nil {
+		return *o.PartitionKeyOverride
+	}
+	if o.MeshID == "" && len(o.PartitionSecret) == 0 {
+		return [32]byte{}
+	}
+	return DerivePartitionKey(o.MeshID, o.PartitionSecret)
+}
+
+// BuildIVNPRouterConfig constructs a validated Veil-only *ivnp.RouterConfig
+// strictly following ivmesh's IVNP option ordering and limit invariants.
+func BuildIVNPRouterConfig(opts IVNPOptions) (ivnp.RouterConfig, error) {
+	netID := opts.effectiveNetID()
+	if netID < 1 || netID > 255 || netID == ivnp.NetworkIDPublicI2P || netID == ivnp.NetworkIDIVNP || netID == ivnp.NetworkIDIVNPTestnet {
+		return ivnp.RouterConfig{}, fmt.Errorf("engine: invalid ivnp netId %d", netID)
+	}
+	useVQUIC := opts.vquicEnabled()
+	useVTLS := opts.vtlsEnabled()
+	if !useVQUIC && !useVTLS {
+		return ivnp.RouterConfig{}, fmt.Errorf("engine: at least one Veil transport (VQUIC or VTLS) must be enabled")
+	}
+
+	maxSessions := 256
+	if opts.Profile == ProfileMobile {
+		maxSessions = 16
+	}
+
+	minRouters := 1
+	floodfillK := 1
+	if opts.RelayCount >= 2 {
+		minRouters = 2
+		floodfillK = 2
+	}
+
+	netDBCfg := ivnp.NetDBConfig{
+		DisableBucketSubnetQuota: true,
+		MinRouters:               minRouters,
+		RouterInfoFloodfillK:     floodfillK,
+		LeaseSetFloodfillK:       floodfillK,
+	}
+
+	var netOpts []ivnp.NetworkOption
+	netOpts = append(netOpts,
+		ivnp.WithDisableReseed(),
+		ivnp.WithIPRestriction(0),
+		ivnp.WithDisableNTCP2(),
+		ivnp.WithDisableSSU2(),
+		ivnp.WithNetDBConfig(netDBCfg),
+	)
+	if opts.PeerAddressPol != ivnp.PeerAddressPolicyDefault {
+		netOpts = append(netOpts, ivnp.WithPeerAddressPolicy(opts.PeerAddressPol))
+	}
+
+	if useVTLS {
+		vtlsCfg := ivnp.VeilTransportConfig{
+			TransportConfig: ivnp.TransportConfig{
+				Enabled:     true,
+				Bind:        opts.VTLSBind,
+				Advertised:  opts.VTLSAdvertised,
+				MaxSessions: maxSessions,
+				IdleTimeout: 10 * time.Minute,
+			},
+			SNIs:                 append([]string(nil), opts.VTLSSNIs...),
+			DisableRecordPadding: opts.DisableRecordPadding,
+		}
+		if opts.Mode == ModeClientOutboundOnly {
+			vtlsCfg.OutboundOnly = true
+			vtlsCfg.Bind = netip.AddrPort{}
+			vtlsCfg.Advertised = netip.AddrPort{}
+		}
+		netOpts = append(netOpts, ivnp.WithVTLS(vtlsCfg))
+	}
+	if useVQUIC {
+		vquicCfg := ivnp.VeilTransportConfig{
+			TransportConfig: ivnp.TransportConfig{
+				Enabled:     true,
+				Bind:        opts.VQUICBind,
+				Advertised:  opts.VQUICAdvertised,
+				MaxSessions: maxSessions,
+				IdleTimeout: 10 * time.Minute,
+			},
+			SNIs:                 append([]string(nil), opts.VQUICSNIs...),
+			DisableRecordPadding: opts.DisableRecordPadding,
+		}
+		if opts.Mode == ModeClientOutboundOnly {
+			vquicCfg.OutboundOnly = true
+			vquicCfg.Bind = netip.AddrPort{}
+			vquicCfg.Advertised = netip.AddrPort{}
+		}
+		netOpts = append(netOpts, ivnp.WithVQUIC(vquicCfg))
+	}
+
+	// Order invariant: WithOutboundOnly MUST be placed AFTER WithVTLS/WithVQUIC
+	// because it mutates only already-enabled transports.
+	if opts.Mode == ModeClientOutboundOnly {
+		netOpts = append(netOpts, ivnp.WithOutboundOnly())
+	} else {
+		netOpts = append(netOpts, ivnp.WithAllowZeroHop())
+	}
+
+	if opts.SharePort && opts.Mode != ModeClientOutboundOnly {
+		netOpts = append(netOpts, ivnp.WithSharedPort())
+	}
+
+	if partKey := opts.effectivePartitionKey(); partKey != ([32]byte{}) {
+		netOpts = append(netOpts, ivnp.WithPartitionKey(partKey))
+	}
+	if opts.SocketControl != nil {
+		netOpts = append(netOpts, ivnp.WithSocketControl(opts.SocketControl))
+	}
+	if opts.PeerAdmission != nil {
+		netOpts = append(netOpts, ivnp.WithPeerAdmission(opts.PeerAdmission))
+	}
+	if len(opts.BootstrapRouterInfos) > 0 {
+		netOpts = append(netOpts, ivnp.WithPeerSeeds(opts.BootstrapRouterInfos...))
+	}
+
+	var netCfg ivnp.NetworkConfig
+	switch opts.Mode {
+	case ModeClientOutboundOnly:
+		netOpts = append([]ivnp.NetworkOption{ivnp.WithParticipation(ivnp.ParticipationClient)}, netOpts...)
+		netCfg = ivnp.NewClientNetwork(IVNPNetworkHandle, netID, netOpts...)
+	case ModeDirectZeroHop:
+		part := ivnp.ParticipationOnDemand
+		if opts.IsRelay {
+			part = ivnp.ParticipationContributor
+		}
+		netOpts = append([]ivnp.NetworkOption{ivnp.WithParticipation(part)}, netOpts...)
+		netCfg = ivnp.NewDirectNetwork(IVNPNetworkHandle, netID, netOpts...)
+	default: // ModeDedicatedDirectFirst
+		part := ivnp.ParticipationOnDemand
+		if opts.IsRelay {
+			part = ivnp.ParticipationContributor
+		}
+		netOpts = append([]ivnp.NetworkOption{ivnp.WithParticipation(part)}, netOpts...)
+		netCfg = ivnp.NewDedicatedNetwork(IVNPNetworkHandle, netID, netOpts...)
+	}
+
+	limits := DesktopRouterLimits()
+	if opts.Profile == ProfileMobile {
+		limits = MobileRouterLimits()
+	}
+
+	routerOpts := []ivnp.RouterOption{
+		ivnp.WithLimits(limits),
+	}
+	if opts.StateDir != "" {
+		routerOpts = append(routerOpts, ivnp.WithPersistence(opts.StateDir))
+	}
+	if opts.Logger != nil {
+		routerOpts = append(routerOpts, ivnp.WithLogger(opts.Logger))
+	}
+	return ivnp.NewRouterConfig(netCfg).With(routerOpts...), nil
+}
+
+// BuildIVNPDestinationConfig builds the matching ivnp.DestinationConfig for
+// opts with complete PacketQueueConfig and WithOnPeerPathChanged wired.
+func BuildIVNPDestinationConfig(opts IVNPOptions, onPathChanged func(ivnp.PeerRouteInfo)) ivnp.DestinationConfig {
+	pq := DesktopPacketQueue()
+	if opts.Profile == ProfileMobile {
+		pq = MobilePacketQueue()
+	}
+
+	readyMode := opts.ReadyMode
+	if !opts.WaitReadyOnStart && readyMode == ivnp.ReadyAnyNetwork {
+		readyMode = ivnp.ReadyAsync
+	}
+	destOpts := []ivnp.DestinationOption{
+		ivnp.WithNetworks(IVNPNetworkHandle),
+		ivnp.WithReadyMode(readyMode),
+	}
+	if opts.Identity != nil {
+		destOpts = append(destOpts, ivnp.WithIdentity(opts.Identity))
+	}
+	if onPathChanged != nil {
+		destOpts = append(destOpts, ivnp.WithOnPeerPathChanged(onPathChanged))
+	}
+
+	var cfg ivnp.DestinationConfig
+	switch opts.Mode {
+	case ModeClientOutboundOnly:
+		destOpts = append(destOpts, ivnp.WithDirectOutbound())
+		cfg = ivnp.DefaultDestinationConfig(destOpts...)
+	case ModeDirectZeroHop:
+		cfg = ivnp.DirectDestinationConfig(destOpts...)
+	default:
+		destOpts = append(destOpts, ivnp.WithDirectFirst())
+		cfg = ivnp.DefaultDestinationConfig(destOpts...)
+	}
+	cfg.PacketQueue = pq
+	return cfg
+}

@@ -1,0 +1,177 @@
+package envelope
+
+import (
+	"bytes"
+	"crypto/rand"
+	"errors"
+	"testing"
+	"time"
+
+	"gosuda.org/ivmesh/internal/crypto/aead"
+)
+
+func makePair(t *testing.T, suiteID uint16, created time.Time) (*SessionCipher, *SessionCipher) {
+	t.Helper()
+	s, err := aead.Lookup(suiteID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1 := make([]byte, s.KeySize())
+	k2 := make([]byte, s.KeySize())
+	iv1 := make([]byte, s.NonceSize())
+	iv2 := make([]byte, s.NonceSize())
+	_, _ = rand.Read(k1)
+	_, _ = rand.Read(k2)
+	_, _ = rand.Read(iv1)
+	_, _ = rand.Read(iv2)
+
+	a, err := NewSessionCipher(SessionKeys{
+		SuiteID: suiteID, LocalRxIndex: 101, RemoteRxIndex: 202,
+		TxKey: k1, TxIV: iv1, RxKey: k2, RxIV: iv2, CreatedAt: created,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewSessionCipher(SessionKeys{
+		SuiteID: suiteID, LocalRxIndex: 202, RemoteRxIndex: 101,
+		TxKey: k2, TxIV: iv2, RxKey: k1, RxIV: iv1, CreatedAt: created,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a, b
+}
+
+func TestEnvelopeRoundtripAndFrames(t *testing.T) {
+	base := time.Now()
+	for _, suiteID := range aead.SupportedIDs() {
+		a, b := makePair(t, suiteID, base)
+		defer a.Close()
+		defer b.Close()
+
+		// Data frame.
+		payload := []byte("IPv4-packet-data")
+		pkt, ctr, err := a.SealFrameAt(nil, FrameData, payload, base)
+		if err != nil || ctr != 0 || len(pkt) != len(payload)+Overhead {
+			t.Fatalf("SealFrame Data: len=%d ctr=%d err=%v", len(pkt), ctr, err)
+		}
+		if idx, ok := PeekReceiverIndex(pkt); !ok || idx != 202 {
+			t.Fatalf("PeekReceiverIndex got (%d,%v)", idx, ok)
+		}
+		ft, pt, gotCtr, err := b.OpenFrameAt(nil, pkt, base)
+		if err != nil || ft != FrameData || gotCtr != 0 || !bytes.Equal(pt, payload) {
+			t.Fatalf("OpenFrame Data: ft=%v ctr=%d err=%v", ft, gotCtr, err)
+		}
+
+		// Replay must fail.
+		if _, _, _, err := b.OpenFrameAt(nil, pkt, base); !errors.Is(err, ErrReplayDetected) {
+			t.Fatalf("expected replay error, got %v", err)
+		}
+
+		// Keepalive frame (0-byte plaintext).
+		kpkt, _, err := a.SealFrameAt(nil, FrameKeepalive, nil, base)
+		if err != nil || len(kpkt) != Overhead {
+			t.Fatalf("SealFrame Keepalive: len=%d err=%v", len(kpkt), err)
+		}
+		ft, pt, _, err = b.OpenFrameAt(nil, kpkt, base)
+		if err != nil || ft != FrameKeepalive || len(pt) != 0 {
+			t.Fatalf("OpenFrame Keepalive: %v %d %v", ft, len(pt), err)
+		}
+
+		// PingProbe 17-byte request.
+		pp, err := (PingProbe{Kind: PingKindRequest, ProbeID: 99, TxMonoNano: 123456}).Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ppkt, _, err := a.SealFrameAt(nil, FramePingProbe, pp[:], base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ft, pt, _, err = b.OpenFrameAt(nil, ppkt, base)
+		if err != nil || ft != FramePingProbe {
+			t.Fatalf("OpenFrame PingProbe: %v %v", ft, err)
+		}
+		gotPP, err := UnmarshalPingProbe(pt)
+		if err != nil || gotPP.Kind != PingKindRequest || gotPP.ProbeID != 99 || gotPP.TxMonoNano != 123456 {
+			t.Fatalf("PingProbe mismatch: %+v %v", gotPP, err)
+		}
+
+		// Reserved frame rejected.
+		if _, _, err := a.SealFrameAt(nil, FrameReserved, []byte("x"), base); !errors.Is(err, ErrInvalidFrameType) {
+			t.Fatalf("expected ErrInvalidFrameType, got %v", err)
+		}
+
+		// Tampered packet must fail auth without advancing replay window.
+		pkt2, _, err := a.SealFrameAt(nil, FrameData, payload, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tampered := append([]byte(nil), pkt2...)
+		tampered[len(tampered)-1] ^= 0x01
+		if _, _, _, err := b.OpenFrameAt(nil, tampered, base); !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("expected ErrAuthFailed, got %v", err)
+		}
+		// Original valid packet2 must still decrypt!
+		if _, _, _, err := b.OpenFrameAt(nil, pkt2, base); err != nil {
+			t.Fatalf("tampered packet poisoned replay window: %v", err)
+		}
+
+		// Soft/hard rekey bounds.
+		if a.NeedsSoftRekey(base.Add(SoftRekeyTime - time.Second)) {
+			t.Fatalf("premature soft rekey")
+		}
+		if !a.NeedsSoftRekey(base.Add(SoftRekeyTime)) {
+			t.Fatalf("expected soft rekey at 105s")
+		}
+		if a.IsHardExpired(base.Add(HardRekeyTime - time.Second)) {
+			t.Fatalf("premature hard expiry")
+		}
+		if !a.IsHardExpired(base.Add(HardRekeyTime)) {
+			t.Fatalf("expected hard expiry at 180s")
+		}
+		if _, _, err := a.SealFrameAt(nil, FrameData, payload, base.Add(HardRekeyTime)); !errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("expected ErrSessionExpired, got %v", err)
+		}
+	}
+}
+
+func TestReplayWindow2048(t *testing.T) {
+	var w ReplayWindow
+	if !w.Accept(0) {
+		t.Fatal("seq 0 should be accepted")
+	}
+	if w.Accept(0) {
+		t.Fatal("duplicate seq 0 should fail")
+	}
+	if !w.Accept(2047) {
+		t.Fatal("seq 2047 should be accepted")
+	}
+	// Seq 0 is now diff=2047 < 2048, duplicate must still be rejected.
+	if w.Check(0) || w.Accept(0) {
+		t.Fatal("seq 0 replay should fail at highest=2047")
+	}
+	// Seq 1 is diff=2046 < 2048, unseen must succeed.
+	if !w.Accept(1) {
+		t.Fatal("seq 1 should be accepted within 2048 window")
+	}
+	// Advance to 2048: seq 0 falls out of window (diff=2048 >= 2048).
+	if !w.Accept(2048) {
+		t.Fatal("seq 2048 should be accepted")
+	}
+	if w.Check(0) || w.Accept(0) {
+		t.Fatal("seq 0 should be rejected outside 2048 window")
+	}
+	if !w.Accept(2046) {
+		t.Fatal("seq 2046 should be accepted")
+	}
+	// Large jump > ReplayWindowSize resets cleanly.
+	if !w.Accept(10000) {
+		t.Fatal("large jump should be accepted")
+	}
+	if w.Accept(7952) {
+		t.Fatal("diff=2048 must be rejected")
+	}
+	if !w.Accept(7953) {
+		t.Fatal("diff=2047 must be accepted")
+	}
+}

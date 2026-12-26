@@ -1,0 +1,195 @@
+syntax = "proto3";
+
+package ivmesh.v1alpha1;
+
+import "ivmesh/v1alpha1/common.proto";
+import "ivmesh/v1alpha1/trust.proto";
+
+option go_package = "gosuda.org/ivmesh/api/ivmesh/v1alpha1;v1alpha1";
+
+// NodeConfig configures an ivmeshd daemon and its mounted meshes.
+message NodeConfig {
+  string api_version = 1;
+  string kind = 2;
+  ObjectMeta metadata = 3;
+  NodeConfigSpec spec = 4;
+}
+
+// NodeConfigSpec defines daemon-level settings, mounted meshes, and interop bridges.
+message NodeConfigSpec {
+  string state_dir = 1;
+  string local_api_socket = 2;
+  string log_level = 3;
+  bool userspace_mode = 4;
+  bool mobile_profile = 5;
+  bool strict_coexistence = 6;
+  bool allow_lan_access = 7;
+  uint32 linux_routing_table = 8;
+  uint32 linux_fwmark = 9;
+  string metrics_listen_addr = 10;
+  string socks5_listen_addr = 11;
+  string http_proxy_listen_addr = 12;
+  string keystore_kek_provider = 13;
+  repeated MeshMount meshes = 14;
+  repeated InteropBridgeConfig interop_bridges = 15;
+}
+
+// MeshMount attaches a single isolated mesh to ivmeshd.
+message MeshMount {
+  string name = 1;
+  string profile_path = 2;
+  MeshProfileSpec inline_profile = 3;
+  string tun_name = 4;
+  string exit_node = 5;
+  bool accept_routes = 6;
+  bool accept_dns = 7;
+  bool outbound_only = 8;
+  bool ratchet_psk = 9;
+  repeated string advertise_routes = 10;
+  bool advertise_exit_node = 11;
+  uint32 route_priority = 12;
+  repeated uint32 allowed_uids = 13;
+  repeated uint32 allowed_gids = 14;
+}
+
+// InteropBridgeConfig configures a read-only discovery and gateway bridge to a legacy VPN.
+message InteropBridgeConfig {
+  string name = 1;
+  string provider = 2;
+  string mesh = 3;
+  string zone_name = 4;
+  string socket_or_bin_path = 5;
+  string legacy_interface = 6;
+  repeated string cidrs = 7;
+  bool symmetric_routing = 8;
+  bool dns_federation = 9;
+}
+
+// MeshProfile configures an isolated mesh's addressing, crypto suites, and control plane.
+message MeshProfile {
+  string api_version = 1;
+  string kind = 2;
+  ObjectMeta metadata = 3;
+  MeshProfileSpec spec = 4;
+}
+
+// MeshProfileSpec holds the network, crypto, DNS, and trust parameters for a mesh.
+message MeshProfileSpec {
+  string mesh_id = 1;
+  uint32 ivnp_net_id = 2;
+  bytes partition_secret = 3;
+  string ipv4_cidr = 4;
+  bool ipv6_enabled = 5;
+  string ipv6_ula_prefix = 6;
+  uint32 tun_mtu = 7;
+  uint32 mtu_override = 8;
+  bool strict_camouflage = 9;
+  bool disable_vquic = 10;
+  bool disable_record_padding = 11;
+  uint32 kem_suite_id = 12;
+  uint32 sign_suite_id = 13;
+  repeated uint32 preferred_aeads = 14;
+  bool allow_classical_downgrade = 15;
+  uint64 node_cert_ttl_seconds = 16;
+  repeated string control_endpoints = 17;
+  repeated BootstrapPeer bootstrap_relays = 18;
+  DnsConfig dns = 19;
+  SignedReplicaTrustBundle trust_bundle = 20;
+}
+
+// BootstrapPeer describes a pinned IVNP relay or control replica seed.
+message BootstrapPeer {
+  string name = 1;
+  bytes ivnp_router_hash = 2;
+  string ivnp_dest_b32 = 3;
+  bytes router_info_wire = 4;
+  bool is_control_replica = 5;
+}
+
+// DnsConfig defines MagicDNS, Split-DNS forwarders, and global DNS overrides.
+message DnsConfig {
+  string domain_suffix = 1;
+  repeated SplitDnsForwarder split_forwarders = 2;
+  repeated string global_nameservers = 3;
+  bool override_local_dns = 4;
+}
+
+// SplitDnsForwarder maps a domain suffix to upstream DNS servers.
+message SplitDnsForwarder {
+  string domain = 1;
+  repeated string upstreams = 2;
+}
+
+// ControlServerConfig configures an ivmesh-control VSR replica.
+message ControlServerConfig {
+  string api_version = 1;
+  string kind = 2;
+  ObjectMeta metadata = 3;
+  ControlServerSpec spec = 4;
+}
+
+// ControlServerSpec defines VSR topology, listeners, crypto suites, OIDC, and audit sinks.
+message ControlServerSpec {
+  uint64 cluster_id = 1;
+  uint32 replica_index = 2;
+  bytes replica_id = 3;
+  bool is_standby = 4;
+  string data_dir = 5;
+  string vsr_file_path = 6;
+  string node_rpc_listen_addr = 7;
+  string admin_ui_listen_addr = 8;
+  string vsr_bus_listen_addr = 9;
+  bool enable_ivnp_listener = 10;
+  uint32 ivnp_net_id = 11;
+  repeated ReplicaPeerConfig replicas = 12;
+  VsrTuningConfig vsr = 13;
+  AuditSinkConfig audit = 14;
+  OidcConfig oidc = 15;
+  uint32 kem_suite_id = 16;
+  uint32 sign_suite_id = 17;
+  repeated uint32 preferred_aeads = 18;
+}
+
+// ReplicaPeerConfig identifies a peer replica in the VSR cluster.
+message ReplicaPeerConfig {
+  uint32 replica_index = 1;
+  bytes replica_id = 2;
+  bool is_standby = 3;
+  string vsr_bus_addr = 4;
+  string node_rpc_url = 5;
+  bytes public_key = 6;
+  uint32 sign_suite_id = 7;
+}
+
+// VsrTuningConfig configures supervsr ClusterConfig, StateMachineCapacities, and ProcessConfig.
+message VsrTuningConfig {
+  uint32 active_count = 1;
+  uint32 standby_count = 2;
+  uint32 replication_quorum_max = 3;
+  uint32 pipeline_max = 4;
+  uint32 clients_max = 5;
+  uint32 journal_slots = 6;
+  uint32 compaction_ops = 7;
+  uint32 message_size_max = 8;
+  uint32 block_size = 9;
+  uint32 checkpoint_max = 10;
+  uint32 primary_request_queue_max = 11;
+  uint64 storage_size_limit = 12;
+  uint32 repair_requests_max = 13;
+  uint32 scrub_read_concurrency = 14;
+}
+
+// AuditSinkConfig configures the asynchronous non-blocking control-plane audit sink.
+message AuditSinkConfig {
+  string mode = 1;
+  string path = 2;
+  uint32 buffer_size = 3;
+}
+
+// OidcConfig configures OIDC PKCE enrollment for ivmesh-control.
+message OidcConfig {
+  string issuer_url = 1;
+  string client_id = 2;
+  string redirect_url = 3;
+  repeated string scopes = 4;
+}

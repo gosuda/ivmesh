@@ -1,0 +1,620 @@
+package dns
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	mdns "github.com/miekg/dns"
+)
+
+const (
+	DefaultDomainSuffix = "ivmesh.internal"
+	DefaultTTLSeconds   = 60
+)
+
+var (
+	ErrBridgedIPOutsideInteropCIDR = errors.New("dns: bridged record IP outside approved interop zone CIDR")
+)
+
+// PeerRecord maps a mesh node hostname to its overlay IPv4/IPv6 addresses.
+type PeerRecord struct {
+	Hostname string // short hostname without domain suffix (e.g. "api-1")
+	IPv4     netip.Addr
+	IPv6     netip.Addr
+}
+
+// BridgedRecord maps a legacy Tailscale or NetBird peer into <peer>.ts.ivmesh.internal
+// or <peer>.nb.ivmesh.internal, subject to strict DNS-to-CIDR containment.
+type BridgedRecord struct {
+	Provider string // "ts" or "nb"
+	Hostname string
+	IPv4     netip.Addr
+	IPv6     netip.Addr
+}
+
+// SplitForwarder maps a domain suffix to one or more upstream DNS servers.
+type SplitForwarder struct {
+	Domain    string
+	Upstreams []string // host:port
+}
+
+// ForwardFunc forwards a DNS query message to an upstream address.
+type ForwardFunc func(ctx context.Context, upstream string, req *mdns.Msg) (*mdns.Msg, error)
+
+// LocalDaemonDetector detects whether local tailscaled or netbird daemons are active
+// on this host so *.ts.net / *.netbird.cloud forwarding is auto-disabled to avoid loops.
+type LocalDaemonDetector interface {
+	TailscaledRunning() bool
+	NetBirdRunning() bool
+}
+
+// StaticDetector is a deterministic LocalDaemonDetector useful in config and tests.
+type StaticDetector struct {
+	Tailscaled bool
+	NetBird    bool
+}
+
+func (s StaticDetector) TailscaledRunning() bool { return s.Tailscaled }
+func (s StaticDetector) NetBirdRunning() bool    { return s.NetBird }
+
+// OSDetector probes standard local Unix sockets/paths for tailscaled and netbird.
+type OSDetector struct{}
+
+func (OSDetector) TailscaledRunning() bool {
+	for _, p := range []string{"/var/run/tailscale/tailscaled.sock", "/run/tailscale/tailscaled.sock"} {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (OSDetector) NetBirdRunning() bool {
+	for _, p := range []string{"/var/run/netbird.sock", "/run/netbird/netbird.sock"} {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// Config configures the in-process miekg/dns responder for one mounted mesh.
+type Config struct {
+	MeshSlug           string
+	DomainSuffix       string // defaults to "ivmesh.internal"
+	ServiceIPv4        netip.Addr
+	ServiceIPv6        netip.Addr
+	SplitForwarders    []SplitForwarder
+	ExitNodeActive     bool
+	ExitNodeUpstreams  []string // global DNS override when Exit Node is active or OverrideLocalDNS is set
+	OverrideLocalDNS   bool
+	InteropZoneCIDRs   []netip.Prefix
+	Detector           LocalDaemonDetector
+	Forwarder          ForwardFunc
+	TTL                uint32
+}
+
+// Responder is the in-process miekg/dns MagicDNS, Split-DNS, Exit Node global DNS,
+// and bridged Interop DNS resolver.
+type Responder struct {
+	mu sync.RWMutex
+
+	meshSlug          string
+	domainSuffix      string // canonical trailing-dot lowercase e.g. "ivmesh.internal."
+	meshFQDNSuffix    string // e.g. "ops.ivmesh.internal."
+	serviceIPv4       netip.Addr
+	serviceIPv6       netip.Addr
+	ttl               uint32
+	peers             map[string]PeerRecord    // fqdn -> record
+	reverse           map[netip.Addr]string    // ip -> fqdn
+	bridged           map[string]BridgedRecord // fqdn -> record
+	interopCIDRs      []netip.Prefix
+	splitForwarders   []SplitForwarder
+	exitNodeActive    bool
+	overrideLocalDNS  bool
+	exitNodeUpstreams []string
+	detector          LocalDaemonDetector
+	forward           ForwardFunc
+}
+
+// NewResponder creates a configured in-process miekg/dns Responder.
+func NewResponder(cfg Config) *Responder {
+	suffix := strings.TrimSpace(cfg.DomainSuffix)
+	if suffix == "" {
+		suffix = DefaultDomainSuffix
+	}
+	suffix = canonicalFQDN(suffix)
+	slug := strings.ToLower(strings.TrimSpace(cfg.MeshSlug))
+	meshSuffix := suffix
+	if slug != "" {
+		meshSuffix = canonicalFQDN(slug + "." + strings.TrimSuffix(suffix, "."))
+	}
+	ttl := cfg.TTL
+	if ttl == 0 {
+		ttl = DefaultTTLSeconds
+	}
+	det := cfg.Detector
+	if det == nil {
+		det = OSDetector{}
+	}
+	fwd := cfg.Forwarder
+	if fwd == nil {
+		fwd = defaultForwardDNS
+	}
+
+	r := &Responder{
+		meshSlug:          slug,
+		domainSuffix:      suffix,
+		meshFQDNSuffix:    meshSuffix,
+		serviceIPv4:       cfg.ServiceIPv4,
+		serviceIPv6:       cfg.ServiceIPv6,
+		ttl:               ttl,
+		peers:             make(map[string]PeerRecord),
+		reverse:           make(map[netip.Addr]string),
+		bridged:           make(map[string]BridgedRecord),
+		exitNodeActive:    cfg.ExitNodeActive,
+		overrideLocalDNS:  cfg.OverrideLocalDNS,
+		exitNodeUpstreams: append([]string(nil), cfg.ExitNodeUpstreams...),
+		detector:          det,
+		forward:           fwd,
+	}
+	for _, p := range cfg.InteropZoneCIDRs {
+		if p.IsValid() {
+			r.interopCIDRs = append(r.interopCIDRs, netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked())
+		}
+	}
+	for _, sf := range cfg.SplitForwarders {
+		if strings.TrimSpace(sf.Domain) == "" || len(sf.Upstreams) == 0 {
+			continue
+		}
+		r.splitForwarders = append(r.splitForwarders, SplitForwarder{
+			Domain:    canonicalFQDN(sf.Domain),
+			Upstreams: append([]string(nil), sf.Upstreams...),
+		})
+	}
+	return r
+}
+
+// IsServiceIP reports whether dst matches this responder's intercepted IPv4 or IPv6 service IP.
+func (r *Responder) IsServiceIP(dst netip.Addr) bool {
+	if !dst.IsValid() {
+		return false
+	}
+	dst = dst.Unmap()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return (r.serviceIPv4.IsValid() && dst == r.serviceIPv4) ||
+		(r.serviceIPv6.IsValid() && dst == r.serviceIPv6)
+}
+
+// SetPeers replaces the MagicDNS peer map (<node>.<mesh>.ivmesh.internal).
+func (r *Responder) SetPeers(records []PeerRecord) {
+	peers := make(map[string]PeerRecord, len(records))
+	rev := make(map[netip.Addr]string, len(records)*2)
+	for _, rec := range records {
+		host := strings.ToLower(strings.TrimSpace(rec.Hostname))
+		if host == "" {
+			continue
+		}
+		fqdn := canonicalFQDN(host + "." + strings.TrimSuffix(r.meshFQDNSuffix, "."))
+		if rec.IPv4.IsValid() {
+			rec.IPv4 = rec.IPv4.Unmap()
+			rev[rec.IPv4] = fqdn
+		}
+		if rec.IPv6.IsValid() {
+			rev[rec.IPv6] = fqdn
+		}
+		peers[fqdn] = rec
+	}
+	r.mu.Lock()
+	r.peers = peers
+	r.reverse = rev
+	r.mu.Unlock()
+}
+
+// SetBridgedPeers installs bridged Tailscale (<peer>.ts.<suffix>) and NetBird
+// (<peer>.nb.<suffix>) records, silently filtering out any IP outside InteropZoneCIDRs.
+// Returns the number of dropped out-of-CIDR addresses for telemetry.
+func (r *Responder) SetBridgedPeers(records []BridgedRecord) (dropped int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	next := make(map[string]BridgedRecord, len(records))
+	for _, rec := range records {
+		prov := strings.ToLower(strings.TrimSpace(rec.Provider))
+		if prov != "ts" && prov != "nb" {
+			continue
+		}
+		host := strings.ToLower(strings.TrimSpace(rec.Hostname))
+		if host == "" {
+			continue
+		}
+		var kept BridgedRecord
+		kept.Provider = prov
+		kept.Hostname = host
+
+		if rec.IPv4.IsValid() {
+			v4 := rec.IPv4.Unmap()
+			if r.inInteropCIDRLocked(v4) {
+				kept.IPv4 = v4
+			} else {
+				dropped++
+			}
+		}
+		if rec.IPv6.IsValid() {
+			if r.inInteropCIDRLocked(rec.IPv6) {
+				kept.IPv6 = rec.IPv6
+			} else {
+				dropped++
+			}
+		}
+		if kept.IPv4.IsValid() || kept.IPv6.IsValid() {
+			fqdn := canonicalFQDN(host + "." + prov + "." + strings.TrimSuffix(r.domainSuffix, "."))
+			next[fqdn] = kept
+		}
+	}
+	r.bridged = next
+	return dropped
+}
+
+// SetExitNodeOverride updates Exit Node global DNS override state dynamically.
+func (r *Responder) SetExitNodeOverride(active bool, upstreams []string) {
+	r.mu.Lock()
+	r.exitNodeActive = active
+	if upstreams != nil {
+		r.exitNodeUpstreams = append([]string(nil), upstreams...)
+	}
+	r.mu.Unlock()
+}
+
+// HandleWireQuery processes a raw DNS wire message (intercepted in-process before kernel TUN
+// injection) and returns the raw DNS wire response.
+func (r *Responder) HandleWireQuery(ctx context.Context, raw []byte) ([]byte, error) {
+	req := new(mdns.Msg)
+	if err := req.Unpack(raw); err != nil {
+		return nil, fmt.Errorf("dns: unpack query: %w", err)
+	}
+	resp := r.Resolve(ctx, req)
+	return resp.Pack()
+}
+
+// ServeDNS implements github.com/miekg/dns.Handler so Responder can also run on a
+// loopback or gvisor UDP/TCP listener.
+func (r *Responder) ServeDNS(w mdns.ResponseWriter, req *mdns.Msg) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp := r.Resolve(ctx, req)
+	_ = w.WriteMsg(resp)
+}
+
+// Resolve handles a miekg/dns query according to MagicDNS, bridged Interop DNS containment,
+// Split-DNS (with local tailscaled/netbird auto-disable), and Exit Node global DNS override.
+func (r *Responder) Resolve(ctx context.Context, req *mdns.Msg) *mdns.Msg {
+	resp := new(mdns.Msg)
+	resp.SetReply(req)
+	resp.Authoritative = true
+	resp.RecursionAvailable = true
+
+	if len(req.Question) == 0 {
+		resp.Rcode = mdns.RcodeFormatError
+		return resp
+	}
+
+	q := req.Question[0]
+	qname := canonicalFQDN(q.Name)
+
+	r.mu.RLock()
+	meshSuffix := r.meshFQDNSuffix
+	domainSuffix := r.domainSuffix
+	peerRec, isPeer := r.peers[qname]
+	bridgedRec, isBridged := r.bridged[qname]
+	exitActive := r.exitNodeActive || r.overrideLocalDNS
+	exitUpstreams := append([]string(nil), r.exitNodeUpstreams...)
+	splitList := append([]SplitForwarder(nil), r.splitForwarders...)
+	interopCIDRs := append([]netip.Prefix(nil), r.interopCIDRs...)
+	r.mu.RUnlock()
+
+	// 1. PTR reverse lookup for local mesh IPs.
+	if q.Qtype == mdns.TypePTR {
+		if ip, ok := parseReversePTR(qname); ok {
+			r.mu.RLock()
+			target, found := r.reverse[ip]
+			r.mu.RUnlock()
+			if found {
+				resp.Answer = append(resp.Answer, &mdns.PTR{
+					Hdr: mdns.RR_Header{Name: q.Name, Rrtype: mdns.TypePTR, Class: mdns.ClassINET, Ttl: r.ttl},
+					Ptr: target,
+				})
+				return resp
+			}
+		}
+	}
+
+	// 2. Local mesh MagicDNS (*.<mesh>.ivmesh.internal).
+	if isPeer {
+		r.appendAddrAnswers(resp, q, peerRec.IPv4, peerRec.IPv6)
+		return resp
+	}
+
+	// 3. Bridged Interop peers (<peer>.ts.ivmesh.internal, <peer>.nb.ivmesh.internal)
+	// with strict DNS-to-CIDR containment re-checked at answer time.
+	if isBridged {
+		var v4, v6 netip.Addr
+		if bridgedRec.IPv4.IsValid() && containsAny(interopCIDRs, bridgedRec.IPv4) {
+			v4 = bridgedRec.IPv4
+		}
+		if bridgedRec.IPv6.IsValid() && containsAny(interopCIDRs, bridgedRec.IPv6) {
+			v6 = bridgedRec.IPv6
+		}
+		r.appendAddrAnswers(resp, q, v4, v6)
+		return resp
+	}
+
+	// Authoritative NXDOMAIN for unknown names under our mesh/domain suffix.
+	if hasDomainSuffix(qname, meshSuffix) || hasDomainSuffix(qname, domainSuffix) {
+		resp.Rcode = mdns.RcodeNameError
+		return resp
+	}
+
+	// 4. Auto-disable *.ts.net / *.netbird.cloud forwarding when local tailscaled or netbird is running.
+	if r.isAutoDisabledLegacyDomain(qname) {
+		resp.Authoritative = false
+		resp.Rcode = mdns.RcodeRefused
+		return resp
+	}
+
+	// 5. Longest-suffix Split-DNS forwarder match (unless Exit Node global override forces all external DNS).
+	var bestSplit *SplitForwarder
+	for i := range splitList {
+		sf := &splitList[i]
+		if hasDomainSuffix(qname, sf.Domain) {
+			if bestSplit == nil || len(sf.Domain) > len(bestSplit.Domain) {
+				bestSplit = sf
+			}
+		}
+	}
+
+	// If Exit Node global DNS override is active, external DNS routes through Exit Node upstreams
+	// unless a split forwarder is explicitly scoped and Exit Node override is not active.
+	if exitActive && len(exitUpstreams) > 0 {
+		forwarded, err := r.forwardToList(ctx, exitUpstreams, req, false, nil)
+		if err == nil && forwarded != nil {
+			forwarded.Id = req.Id
+			return forwarded
+		}
+		resp.Authoritative = false
+		resp.Rcode = mdns.RcodeServerFailure
+		return resp
+	}
+
+	if bestSplit != nil {
+		// Enforce strict DNS-to-CIDR containment when forwarding bridged legacy zones (*.ts.net, *.netbird.cloud).
+		enforceContainment := hasDomainSuffix(qname, "ts.net.") || hasDomainSuffix(qname, "netbird.cloud.")
+		forwarded, err := r.forwardToList(ctx, bestSplit.Upstreams, req, enforceContainment, interopCIDRs)
+		if err == nil && forwarded != nil {
+			forwarded.Id = req.Id
+			return forwarded
+		}
+		resp.Authoritative = false
+		resp.Rcode = mdns.RcodeServerFailure
+		return resp
+	}
+
+	resp.Authoritative = false
+	resp.Rcode = mdns.RcodeRefused
+	return resp
+}
+
+func (r *Responder) isAutoDisabledLegacyDomain(qname string) bool {
+	if r.detector == nil {
+		return false
+	}
+	if hasDomainSuffix(qname, "ts.net.") && r.detector.TailscaledRunning() {
+		return true
+	}
+	if hasDomainSuffix(qname, "netbird.cloud.") && r.detector.NetBirdRunning() {
+		return true
+	}
+	return false
+}
+
+func (r *Responder) forwardToList(ctx context.Context, upstreams []string, req *mdns.Msg, enforceInteropCIDR bool, interopCIDRs []netip.Prefix) (*mdns.Msg, error) {
+	var lastErr error
+	for _, up := range upstreams {
+		ans, err := r.forward(ctx, up, req.Copy())
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if enforceInteropCIDR {
+			ans = filterAnswersByCIDR(ans, interopCIDRs)
+		}
+		return ans, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("dns: no upstreams configured")
+	}
+	return nil, lastErr
+}
+
+// filterAnswersByCIDR enforces strict DNS-to-CIDR containment by dropping any A or AAAA
+// record outside approved Interop Zone CIDRs.
+func filterAnswersByCIDR(msg *mdns.Msg, cidrs []netip.Prefix) *mdns.Msg {
+	if msg == nil {
+		return nil
+	}
+	kept := make([]mdns.RR, 0, len(msg.Answer))
+	for _, rr := range msg.Answer {
+		switch v := rr.(type) {
+		case *mdns.A:
+			if addr, ok := netip.AddrFromSlice(v.A); ok && containsAny(cidrs, addr.Unmap()) {
+				kept = append(kept, rr)
+			}
+		case *mdns.AAAA:
+			if addr, ok := netip.AddrFromSlice(v.AAAA); ok && containsAny(cidrs, addr.Unmap()) {
+				kept = append(kept, rr)
+			}
+		default:
+			kept = append(kept, rr)
+		}
+	}
+	msg.Answer = kept
+	return msg
+}
+
+func (r *Responder) appendAddrAnswers(resp *mdns.Msg, q mdns.Question, v4, v6 netip.Addr) {
+	switch q.Qtype {
+	case mdns.TypeA:
+		if v4.IsValid() {
+			resp.Answer = append(resp.Answer, &mdns.A{
+				Hdr: mdns.RR_Header{Name: q.Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: r.ttl},
+				A:   net.IP(v4.AsSlice()),
+			})
+		}
+	case mdns.TypeAAAA:
+		if v6.IsValid() {
+			resp.Answer = append(resp.Answer, &mdns.AAAA{
+				Hdr:  mdns.RR_Header{Name: q.Name, Rrtype: mdns.TypeAAAA, Class: mdns.ClassINET, Ttl: r.ttl},
+				AAAA: net.IP(v6.AsSlice()),
+			})
+		}
+	case mdns.TypeANY:
+		if v4.IsValid() {
+			resp.Answer = append(resp.Answer, &mdns.A{
+				Hdr: mdns.RR_Header{Name: q.Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: r.ttl},
+				A:   net.IP(v4.AsSlice()),
+			})
+		}
+		if v6.IsValid() {
+			resp.Answer = append(resp.Answer, &mdns.AAAA{
+				Hdr:  mdns.RR_Header{Name: q.Name, Rrtype: mdns.TypeAAAA, Class: mdns.ClassINET, Ttl: r.ttl},
+				AAAA: net.IP(v6.AsSlice()),
+			})
+		}
+	}
+}
+
+func (r *Responder) inInteropCIDRLocked(ip netip.Addr) bool {
+	return containsAny(r.interopCIDRs, ip)
+}
+
+func containsAny(cidrs []netip.Prefix, ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
+	for _, p := range cidrs {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalFQDN(s string) string {
+	return strings.ToLower(mdns.Fqdn(strings.TrimSpace(s)))
+}
+
+func hasDomainSuffix(fqdn, suffix string) bool {
+	if fqdn == suffix {
+		return true
+	}
+	return strings.HasSuffix(fqdn, "."+suffix)
+}
+
+func parseReversePTR(qname string) (netip.Addr, bool) {
+	if strings.HasSuffix(qname, ".in-addr.arpa.") {
+		trimmed := strings.TrimSuffix(qname, ".in-addr.arpa.")
+		parts := strings.Split(trimmed, ".")
+		if len(parts) != 4 {
+			return netip.Addr{}, false
+		}
+		rev := parts[3] + "." + parts[2] + "." + parts[1] + "." + parts[0]
+		addr, err := netip.ParseAddr(rev)
+		return addr, err == nil
+	}
+	return netip.Addr{}, false
+}
+
+func defaultForwardDNS(ctx context.Context, upstream string, req *mdns.Msg) (*mdns.Msg, error) {
+	c := &mdns.Client{Net: "udp", Timeout: 4 * time.Second}
+	resp, _, err := c.ExchangeContext(ctx, req, upstream)
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// RollbackJournal persists crash-recoverable OS DNS configuration state (e.g. macOS
+// SCDynamicStore, Linux resolv.conf, Windows NRPT tags) so abnormal exits restore host DNS.
+type RollbackJournal struct {
+	Path string
+}
+
+// JournalEntry records a single reversible OS DNS change.
+type JournalEntry struct {
+	Platform   string    `json:"platform"`
+	Target     string    `json:"target"`
+	Backup     string    `json:"backup"`
+	UpdatedAt  time.Time `json:"updatedAt"`
+	GlobalDNS  bool      `json:"globalDns"`
+}
+
+// Save atomically persists a DNS rollback journal entry.
+func (j RollbackJournal) Save(entry JournalEntry) error {
+	if j.Path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(j.Path), 0o700); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(entry, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := j.Path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, j.Path)
+}
+
+// Load reads an existing rollback journal entry if present.
+func (j RollbackJournal) Load() (*JournalEntry, error) {
+	if j.Path == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(j.Path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var e JournalEntry
+	if err := json.Unmarshal(raw, &e); err != nil {
+		return nil, err
+	}
+	return &e, nil
+}
+
+// Clear removes the journal file after a clean rollback.
+func (j RollbackJournal) Clear() error {
+	if j.Path == "" {
+		return nil
+	}
+	err := os.Remove(j.Path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}

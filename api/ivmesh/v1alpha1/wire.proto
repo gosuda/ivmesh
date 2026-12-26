@@ -1,0 +1,146 @@
+syntax = "proto3";
+
+package ivmesh.v1alpha1;
+
+import "ivmesh/v1alpha1/trust.proto";
+
+option go_package = "gosuda.org/ivmesh/api/ivmesh/v1alpha1;v1alpha1";
+
+// PskMode is the 2-value canonical enum for peer-to-peer 512-byte PSK presence.
+enum PskMode {
+  PSK_MODE_NONE = 0;
+  PSK_MODE_REQUIRED = 1;
+}
+
+// PskMeta carries canonical PSK presence, epoch, and 16-byte truncated HMAC fingerprint.
+message PskMeta {
+  uint32 mode = 1;
+  uint64 epoch = 2;
+  bytes fingerprint = 3;
+}
+
+// HandshakeInit is flight 1 of the Cat-5 peer handshake over IVNP port-1 stream.
+message HandshakeInit {
+  uint32 protocol_version = 1;
+  string mesh_id = 2;
+  uint32 kem_suite_id = 3;
+  repeated uint32 offered_aeads = 4;
+  bytes ephem_pub_classical = 5;
+  bytes ephem_pub_pq = 6;
+  uint32 session_id_i = 7;
+  SignedNodeCert node_cert_i = 8;
+  uint64 crl_epoch = 9;
+  PskMeta psk_meta = 10;
+}
+
+// HandshakeResp is flight 2 of the Cat-5 peer handshake.
+message HandshakeResp {
+  uint32 selected_aead = 1;
+  uint32 psk_applied = 2;
+  bytes ciphertext_classical = 3;
+  bytes ciphertext_pq = 4;
+  uint32 session_id_r = 5;
+  SignedNodeCert node_cert_r = 6;
+  bytes responder_signature = 7;
+  bytes confirm_r = 8;
+  uint64 crl_epoch = 9;
+}
+
+// HandshakeCommit is flight 3 of the Cat-5 peer handshake.
+message HandshakeCommit {
+  bytes initiator_signature = 1;
+  bytes confirm_i = 2;
+}
+
+// RekeyInit initiates hitless soft rekeying over the port-1 stream.
+message RekeyInit {
+  bytes sender_node_id = 1;
+  bytes receiver_node_id = 2;
+  uint32 prev_local_rx_session_id = 3;
+  uint32 prev_remote_rx_session_id = 4;
+  uint64 rekey_epoch = 5;
+  uint32 new_session_id_i = 6;
+  bytes ephem_pub_classical = 7;
+  bytes ephem_pub_pq = 8;
+  PskMeta psk_meta = 9;
+  SignedNodeCert updated_node_cert_i = 10;
+  uint64 crl_epoch = 11;
+  bytes auth_mac = 12;
+}
+
+// RekeyResp responds to a hitless soft rekey initiation.
+message RekeyResp {
+  bytes ciphertext_classical = 1;
+  bytes ciphertext_pq = 2;
+  uint32 new_session_id_r = 3;
+  SignedNodeCert updated_node_cert_r = 4;
+  bytes confirm_r = 5;
+  uint64 crl_epoch = 6;
+}
+
+// RekeyCommit completes a hitless soft rekey.
+message RekeyCommit {
+  bytes confirm_i = 1;
+}
+
+// CRLSyncReq requests the peer's latest quorum-signed CRL when epochs differ.
+message CRLSyncReq {
+  string mesh_id = 1;
+  uint64 known_crl_epoch = 2;
+}
+
+// CRLSyncResp delivers a quorum-signed CRL to a peer over port-1 stream.
+message CRLSyncResp {
+  SignedCRL crl = 1;
+}
+
+// PeerStreamFrame wraps a single length-prefixed port-1 control stream frame.
+message PeerStreamFrame {
+  oneof payload {
+    HandshakeInit handshake_init = 1;
+    HandshakeResp handshake_resp = 2;
+    HandshakeCommit handshake_commit = 3;
+    RekeyInit rekey_init = 4;
+    RekeyResp rekey_resp = 5;
+    RekeyCommit rekey_commit = 6;
+    CRLSyncReq crl_sync_req = 7;
+    CRLSyncResp crl_sync_resp = 8;
+  }
+}
+
+// PskPairInit starts a LAN/OOB commit-then-reveal 512-byte PSK pairing exchange.
+message PskPairInit {
+  string mesh_id = 1;
+  bytes sender_node_id = 2;
+  uint32 kem_suite_id = 3;
+  uint32 identity_sign_suite_id = 4;
+  bytes identity_pub_key = 5;
+  bytes ephem_pub_classical = 6;
+  bytes ephem_pub_pq = 7;
+  bytes commitment = 8;
+  bytes signature = 9;
+}
+
+// PskPairResp returns responder KEM ciphertexts and commitment for PSK pairing.
+message PskPairResp {
+  bytes responder_node_id = 1;
+  uint32 identity_sign_suite_id = 2;
+  bytes identity_pub_key = 3;
+  bytes ciphertext_classical = 4;
+  bytes ciphertext_pq = 5;
+  bytes commitment = 6;
+  bytes signature = 7;
+}
+
+// PskPairReveal reveals the 512-byte local CSPRNG entropy after both commitments arrive.
+message PskPairReveal {
+  bytes sender_node_id = 1;
+  bytes random_nonce = 2;
+}
+
+// PskPairConfirm confirms operator verification of the Short Authentication String.
+message PskPairConfirm {
+  bytes sender_node_id = 1;
+  bool accepted = 2;
+  bytes sas_digest = 3;
+}

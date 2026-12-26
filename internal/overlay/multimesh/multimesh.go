@@ -1,0 +1,283 @@
+package multimesh
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"sort"
+	"strings"
+	"sync"
+)
+
+var (
+	ErrMeshAlreadyMounted    = errors.New("multimesh: mesh already mounted")
+	ErrDuplicateTUNName      = errors.New("multimesh: TUN interface name already in use")
+	ErrPrimaryCIDROverlap    = errors.New("multimesh: primary mesh CIDR overlaps an already mounted mesh")
+	ErrSubnetPriorityMissing = errors.New("multimesh: overlapping subnet route requires explicit routePriority")
+	ErrSubnetPriorityTie     = errors.New("multimesh: overlapping subnet routes across meshes cannot share the same routePriority")
+	ErrMultipleExitNodes     = errors.New("multimesh: at most one active exit node is permitted globally")
+	ErrMeshNotMounted        = errors.New("multimesh: mesh not mounted")
+)
+
+// SubnetRouteSpec declares a subnet route attached to a mounted mesh.
+type SubnetRouteSpec struct {
+	Prefix        netip.Prefix
+	HasPriority   bool
+	RoutePriority int32
+}
+
+// BridgeRuleSpec describes a Level 2 Linux routed L3 Interop Zone exception inside table inet ivmesh.
+type BridgeRuleSpec struct {
+	LegacyInterface string
+	MeshInterface   string
+	InteropCIDR     netip.Prefix
+	MeshCIDR        netip.Prefix
+	// NonSNATOutbound emits symmetric accept instead of ct state established,related on return path.
+	NonSNATOutbound bool
+}
+
+// MeshMount describes a mounted mesh profile enforced by the multi-mesh guard.
+type MeshMount struct {
+	MeshID         string
+	Slug           string
+	TUNName        string
+	PrimaryCIDRs   []netip.Prefix
+	SubnetRoutes   []SubnetRouteSpec
+	ExitNodeActive bool
+}
+
+// Manager enforces multi-mesh isolation invariants across all meshes attached to one ivmeshd.
+type Manager struct {
+	mu               sync.RWMutex
+	mounts           map[string]MeshMount
+	legacyInterfaces []string
+	bridgeExceptions []BridgeRuleSpec
+}
+
+// NewManager creates a multi-mesh guard manager.
+func NewManager(legacyInterfaces ...string) *Manager {
+	if len(legacyInterfaces) == 0 {
+		legacyInterfaces = []string{"tailscale0", "wt0"}
+	}
+	return &Manager{
+		mounts:           make(map[string]MeshMount),
+		legacyInterfaces: append([]string(nil), legacyInterfaces...),
+	}
+}
+
+// Mount validates all multi-mesh isolation guards and registers m atomically.
+func (m *Manager) Mount(spec MeshMount) error {
+	if spec.MeshID == "" || spec.Slug == "" || spec.TUNName == "" {
+		return fmt.Errorf("multimesh: MeshID, Slug, and TUNName are required")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, exists := m.mounts[spec.MeshID]; exists {
+		return fmt.Errorf("%w: %s", ErrMeshAlreadyMounted, spec.MeshID)
+	}
+
+	for _, existing := range m.mounts {
+		if existing.Slug == spec.Slug {
+			return fmt.Errorf("%w: slug %s", ErrMeshAlreadyMounted, spec.Slug)
+		}
+		if existing.TUNName == spec.TUNName {
+			return fmt.Errorf("%w: %s", ErrDuplicateTUNName, spec.TUNName)
+		}
+		if spec.ExitNodeActive && existing.ExitNodeActive {
+			return fmt.Errorf("%w: %s already owns the global exit node", ErrMultipleExitNodes, existing.Slug)
+		}
+		// Reject overlapping primary CIDRs across mounted meshes.
+		for _, newPfx := range spec.PrimaryCIDRs {
+			np := netip.PrefixFrom(newPfx.Addr().Unmap(), newPfx.Bits()).Masked()
+			for _, oldPfx := range existing.PrimaryCIDRs {
+				op := netip.PrefixFrom(oldPfx.Addr().Unmap(), oldPfx.Bits()).Masked()
+				if np.Overlaps(op) {
+					return fmt.Errorf("%w: %s (%s) overlaps %s (%s)",
+						ErrPrimaryCIDROverlap, spec.Slug, np, existing.Slug, op)
+				}
+			}
+		}
+		// Require explicit disambiguating routePriority for overlapping Subnet Routes.
+		for _, nr := range spec.SubnetRoutes {
+			np := netip.PrefixFrom(nr.Prefix.Addr().Unmap(), nr.Prefix.Bits()).Masked()
+			for _, er := range existing.SubnetRoutes {
+				ep := netip.PrefixFrom(er.Prefix.Addr().Unmap(), er.Prefix.Bits()).Masked()
+				if np.Overlaps(ep) {
+					if !nr.HasPriority || !er.HasPriority {
+						return fmt.Errorf("%w: %s (%s) vs %s (%s)",
+							ErrSubnetPriorityMissing, spec.Slug, np, existing.Slug, ep)
+					}
+					if nr.RoutePriority == er.RoutePriority {
+						return fmt.Errorf("%w: priority %d on %s vs %s",
+							ErrSubnetPriorityTie, nr.RoutePriority, np, ep)
+					}
+				}
+			}
+		}
+	}
+
+	m.mounts[spec.MeshID] = cloneMount(spec)
+	return nil
+}
+
+// Unmount removes a mesh from the manager.
+func (m *Manager) Unmount(meshID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.mounts[meshID]; !ok {
+		return fmt.Errorf("%w: %s", ErrMeshNotMounted, meshID)
+	}
+	delete(m.mounts, meshID)
+	return nil
+}
+
+// SetExitNode updates whether meshID owns the single global Exit Node slot.
+func (m *Manager) SetExitNode(meshID string, active bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	target, ok := m.mounts[meshID]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrMeshNotMounted, meshID)
+	}
+	if active {
+		for id, other := range m.mounts {
+			if id != meshID && other.ExitNodeActive {
+				return fmt.Errorf("%w: %s already active", ErrMultipleExitNodes, other.Slug)
+			}
+		}
+	}
+	target.ExitNodeActive = active
+	m.mounts[meshID] = target
+	return nil
+}
+
+// AddBridgeException registers a validated Level 2 Interop Zone Linux L3 bridge exception.
+func (m *Manager) AddBridgeException(rule BridgeRuleSpec) error {
+	if rule.LegacyInterface == "" || rule.MeshInterface == "" {
+		return fmt.Errorf("multimesh: bridge exception requires legacy and mesh interfaces")
+	}
+	if !rule.InteropCIDR.IsValid() || !rule.MeshCIDR.IsValid() {
+		return fmt.Errorf("multimesh: bridge exception requires valid InteropCIDR and MeshCIDR")
+	}
+	if rule.InteropCIDR.Addr().Is4() != rule.MeshCIDR.Addr().Is4() {
+		return fmt.Errorf("multimesh: bridge exception InteropCIDR and MeshCIDR must share address family")
+	}
+	m.mu.Lock()
+	m.bridgeExceptions = append(m.bridgeExceptions, rule)
+	m.mu.Unlock()
+	return nil
+}
+
+// List returns all currently mounted meshes sorted by MeshID.
+func (m *Manager) List() []MeshMount {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]MeshMount, 0, len(m.mounts))
+	for _, mt := range m.mounts {
+		out = append(out, cloneMount(mt))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].MeshID < out[j].MeshID })
+	return out
+}
+
+// NftablesPlan represents the deterministic Linux `table inet ivmesh` ruleset
+// enforcing inter-mesh and legacy-VPN isolation in the FORWARD hook.
+type NftablesPlan struct {
+	TableName string
+	ChainName string
+	Rules     []string
+}
+
+// Render returns the nftables ruleset text for `table inet ivmesh`.
+func (p NftablesPlan) Render() string {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("table inet %s {\n", p.TableName))
+	b.WriteString(fmt.Sprintf("  chain %s {\n", p.ChainName))
+	b.WriteString("    type filter hook forward priority 0; policy accept;\n")
+	for _, r := range p.Rules {
+		b.WriteString("    ")
+		b.WriteString(r)
+		b.WriteString("\n")
+	}
+	b.WriteString("  }\n")
+	b.WriteString("}\n")
+	return b.String()
+}
+
+// BuildIsolationNftables produces the Linux `table inet ivmesh` FORWARD rules blocking
+// kernel forwarding between ivm* interfaces and between tailscale0/wt0 and ivm* whenever
+// ip_forward=1 is enabled, while placing explicit paired Level 2 Interop Zone bridge
+// exceptions ahead of the default-drop rules.
+func (m *Manager) BuildIsolationNftables() NftablesPlan {
+	m.mu.RLock()
+	legacy := append([]string(nil), m.legacyInterfaces...)
+	bridges := append([]BridgeRuleSpec(nil), m.bridgeExceptions...)
+	m.mu.RUnlock()
+
+	return BuildIsolationNftables(legacy, bridges)
+}
+
+// BuildIsolationNftables constructs the standalone Linux `table inet ivmesh` plan.
+func BuildIsolationNftables(legacyIfaces []string, bridgeExceptions []BridgeRuleSpec) NftablesPlan {
+	plan := NftablesPlan{
+		TableName: "ivmesh",
+		ChainName: "forward",
+	}
+
+	// 1. Explicit paired Level 2 Interop Zone L3 bridge exceptions (IPv4 "ip" and IPv6 "ip6").
+	for _, br := range bridgeExceptions {
+		ic := netip.PrefixFrom(br.InteropCIDR.Addr().Unmap(), br.InteropCIDR.Bits()).Masked()
+		mc := netip.PrefixFrom(br.MeshCIDR.Addr().Unmap(), br.MeshCIDR.Bits()).Masked()
+		proto := "ip6"
+		if ic.Addr().Is4() {
+			proto = "ip"
+		}
+		// Inbound: legacy -> ivm* (forwarded to ivmeshd TUN fd where allowInteropDowngrade ACLs run).
+		plan.Rules = append(plan.Rules, fmt.Sprintf(
+			`iifname "%s" %s saddr %s oifname "%s" %s daddr %s accept`,
+			br.LegacyInterface, proto, ic, br.MeshInterface, proto, mc,
+		))
+		// Paired return: ivm* -> legacy.
+		if br.NonSNATOutbound {
+			plan.Rules = append(plan.Rules, fmt.Sprintf(
+				`iifname "%s" %s saddr %s oifname "%s" %s daddr %s accept`,
+				br.MeshInterface, proto, mc, br.LegacyInterface, proto, ic,
+			))
+		} else {
+			plan.Rules = append(plan.Rules, fmt.Sprintf(
+				`iifname "%s" %s saddr %s oifname "%s" %s daddr %s ct state established,related accept`,
+				br.MeshInterface, proto, mc, br.LegacyInterface, proto, ic,
+			))
+		}
+	}
+
+	// 2. Default-drop inter-mesh forwarding across any ivm* interfaces.
+	plan.Rules = append(plan.Rules, `iifname "ivm*" oifname "ivm*" drop`)
+
+	// 3. Default-drop forwarding between legacy VPN interfaces (tailscale0, wt0) and ivm*.
+	seenLegacy := make(map[string]struct{}, len(legacyIfaces))
+	for _, lif := range legacyIfaces {
+		if lif == "" {
+			continue
+		}
+		if _, dup := seenLegacy[lif]; dup {
+			continue
+		}
+		seenLegacy[lif] = struct{}{}
+		plan.Rules = append(plan.Rules,
+			fmt.Sprintf(`iifname "%s" oifname "ivm*" drop`, lif),
+			fmt.Sprintf(`iifname "ivm*" oifname "%s" drop`, lif),
+		)
+	}
+
+	return plan
+}
+
+func cloneMount(src MeshMount) MeshMount {
+	cp := src
+	cp.PrimaryCIDRs = append([]netip.Prefix(nil), src.PrimaryCIDRs...)
+	cp.SubnetRoutes = append([]SubnetRouteSpec(nil), src.SubnetRoutes...)
+	return cp
+}

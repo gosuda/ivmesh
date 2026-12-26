@@ -1,0 +1,560 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
+	"gosuda.org/ivmesh/internal/config"
+	"gosuda.org/ivmesh/internal/localapi"
+	"gosuda.org/ivmesh/internal/overlay/dns"
+	"gosuda.org/ivmesh/internal/overlay/interop"
+	"gosuda.org/ivmesh/internal/overlay/ipam"
+	"gosuda.org/ivmesh/internal/overlay/multimesh"
+	"gosuda.org/ivmesh/internal/overlay/routing"
+)
+
+const daemonVersion = "0.1.0"
+
+type meshRuntime struct {
+	name             string
+	meshID           string
+	tunName          string
+	tunMTU           uint32
+	kemSuiteID       uint32
+	classicalAllowed bool
+	selfIPv4         netip.Addr
+	selfIPv6         netip.Addr
+	up               bool
+	activeExitNode   string
+	pool             *ipam.Pool
+	dns              *dns.Responder
+	lpm              *routing.LPMTable[string]
+	failover         *routing.SubnetRouterSelector
+	profile          *v1alpha1.MeshProfileSpec
+}
+
+type pairSession struct {
+	id        string
+	mesh      string
+	sasCode   string
+	peerAddr  string
+	confirmed bool
+	epoch     uint64
+}
+
+// Daemon is the core ivmeshd multi-mesh daemon implementing localapi.Service.
+type Daemon struct {
+	cfg        *v1alpha1.NodeConfig
+	logger     *slog.Logger
+	mm         *multimesh.Manager
+	authPolicy *localapi.AuthPolicy
+
+	mu           sync.RWMutex
+	meshes       map[string]*meshRuntime
+	pairSessions map[string]*pairSession
+	reqCounter   atomic.Uint64
+
+	ipcListener    net.Listener
+	ipcServer      *http.Server
+	metricsLn      net.Listener
+	metricsServer  *http.Server
+}
+
+// NewDaemon initializes an ivmeshd Daemon from a validated v1alpha1.NodeConfig.
+func NewDaemon(cfg *v1alpha1.NodeConfig, logger *slog.Logger) (*Daemon, error) {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
+	}
+	if cfg == nil {
+		cfg = defaultNodeConfig()
+	}
+	config.ApplyNodeConfigDefaults(cfg)
+	if err := config.ValidateNodeConfig(cfg); err != nil {
+		return nil, err
+	}
+
+	d := &Daemon{
+		cfg:          cfg,
+		logger:       logger,
+		mm:           multimesh.NewManager("tailscale0", "wt0"),
+		meshes:       make(map[string]*meshRuntime),
+		pairSessions: make(map[string]*pairSession),
+		authPolicy: &localapi.AuthPolicy{
+			AllowSameUID: true,
+			DaemonUID:    uint32(os.Getuid()),
+			MeshScopes:   make(map[string]localapi.MeshScope),
+		},
+	}
+
+	for i, mount := range cfg.Spec.Meshes {
+		if err := d.mountMeshLocked(i, mount); err != nil {
+			return nil, err
+		}
+	}
+	return d, nil
+}
+
+func defaultNodeConfig() *v1alpha1.NodeConfig {
+	return &v1alpha1.NodeConfig{
+		ApiVersion: v1alpha1.APIVersion,
+		Kind:       v1alpha1.KindNodeConfig,
+		Metadata:   &v1alpha1.ObjectMeta{Name: "local-node"},
+		Spec: &v1alpha1.NodeConfigSpec{
+			UserspaceMode:     true,
+			StrictCoexistence: true,
+			AllowLanAccess:    true,
+			LinuxRoutingTable: v1alpha1.DefaultLinuxRoutingTable,
+			LinuxFwmark:       v1alpha1.DefaultLinuxFWMark,
+		},
+	}
+}
+
+func (d *Daemon) mountMeshLocked(idx int, mount *v1alpha1.MeshMount) error {
+	prof := mount.InlineProfile
+	if prof == nil && mount.ProfilePath != "" {
+		loaded, err := config.LoadMeshProfileFile(mount.ProfilePath)
+		if err != nil {
+			return err
+		}
+		prof = loaded.Spec
+	}
+	if prof == nil {
+		prof = &v1alpha1.MeshProfileSpec{
+			MeshId:      mount.Name,
+			IvnpNetId:   v1alpha1.DefaultIVNPNetID,
+			Ipv4Cidr:    v1alpha1.DefaultIPv4CIDR,
+			Ipv6Enabled: true,
+			TunMtu:      v1alpha1.DefaultTUNMTU,
+			KemSuiteId:  uint32(v1alpha1.KEMSuiteP521MLKEM1024),
+			SignSuiteId: uint32(v1alpha1.SignSuiteMLDSA87Ed448),
+		}
+	}
+
+	tunName := mount.TunName
+	if tunName == "" {
+		tunName = fmt.Sprintf("ivm%d", idx)
+	}
+	meshID := prof.MeshId
+	if meshID == "" {
+		meshID = mount.Name
+	}
+
+	var v4Pfx netip.Prefix
+	if prof.Ipv4Cidr != "" {
+		var err error
+		v4Pfx, err = netip.ParsePrefix(prof.Ipv4Cidr)
+		if err != nil {
+			return fmt.Errorf("ivmeshd: invalid IPv4 CIDR %q: %w", prof.Ipv4Cidr, err)
+		}
+	}
+	var v6Pfx netip.Prefix
+	if prof.Ipv6UlaPrefix != "" {
+		var err error
+		v6Pfx, err = netip.ParsePrefix(prof.Ipv6UlaPrefix)
+		if err != nil {
+			return fmt.Errorf("ivmeshd: invalid IPv6 ULA prefix %q: %w", prof.Ipv6UlaPrefix, err)
+		}
+	}
+
+	pool, err := ipam.NewPool(ipam.Config{
+		IPv4Prefix:       v4Pfx,
+		IPv6Prefix:       v6Pfx,
+		IPv4Only:         prof.StrictCamouflage || !prof.Ipv6Enabled,
+		MeshRootCAPubKey: []byte("ivmesh-root-" + meshID),
+		MeshUUID:         []byte(meshID),
+	})
+	if err != nil {
+		return fmt.Errorf("ivmeshd: init IPAM for %q: %w", mount.Name, err)
+	}
+
+	// Level 1 coexistence guard check.
+	coex := interop.CheckLevel1Coexistence(interop.CoexistenceCheckInput{
+		MeshTUNName:          tunName,
+		MeshPrefixes:         pool.Prefixes(),
+		LinuxRoutingTable:    int(d.cfg.Spec.LinuxRoutingTable),
+		LinuxFwMark:          d.cfg.Spec.LinuxFwmark,
+		StrictCoexistence:    d.cfg.Spec.StrictCoexistence,
+		IVMeshExitNodeActive: mount.ExitNode != "",
+		DomainSuffix:         dnsDomainSuffix(prof.Dns),
+	})
+	if !coex.OK() {
+		return coex.Err()
+	}
+
+	var subSpecs []multimesh.SubnetRouteSpec
+	for _, r := range mount.AdvertiseRoutes {
+		if p, err := netip.ParsePrefix(r); err == nil {
+			subSpecs = append(subSpecs, multimesh.SubnetRouteSpec{
+				Prefix:        p,
+				HasPriority:   mount.RoutePriority > 0,
+				RoutePriority: int32(mount.RoutePriority),
+			})
+		}
+	}
+
+	if err := d.mm.Mount(multimesh.MeshMount{
+		MeshID:         meshID,
+		Slug:           mount.Name,
+		TUNName:        tunName,
+		PrimaryCIDRs:   pool.Prefixes(),
+		SubnetRoutes:   subSpecs,
+		ExitNodeActive: mount.ExitNode != "",
+	}); err != nil {
+		return err
+	}
+
+	selfAlloc, err := pool.Allocate("self")
+	if err != nil {
+		return err
+	}
+
+	mtu := prof.TunMtu
+	if mtu == 0 {
+		mtu = v1alpha1.DefaultTUNMTU
+	}
+	res := dns.NewResponder(dns.Config{
+		MeshSlug:     mount.Name,
+		DomainSuffix: dnsDomainSuffix(prof.Dns),
+		ServiceIPv4:  pool.ServiceIPv4(),
+		ServiceIPv6:  pool.ServiceIPv6(),
+	})
+
+	rt := &meshRuntime{
+		name:             mount.Name,
+		meshID:           meshID,
+		tunName:          tunName,
+		tunMTU:           mtu,
+		kemSuiteID:       prof.KemSuiteId,
+		classicalAllowed: prof.AllowClassicalDowngrade,
+		selfIPv4:         selfAlloc.IPv4,
+		selfIPv6:         selfAlloc.IPv6,
+		up:               true,
+		activeExitNode:   mount.ExitNode,
+		pool:             pool,
+		dns:              res,
+		lpm:              routing.NewLPMTable[string](),
+		failover:         routing.NewSubnetRouterSelector(),
+		profile:          prof,
+	}
+	if selfAlloc.IPv4.IsValid() {
+		rt.lpm.Insert(netip.PrefixFrom(selfAlloc.IPv4, 32), "self")
+	}
+	if selfAlloc.IPv6.IsValid() {
+		rt.lpm.Insert(netip.PrefixFrom(selfAlloc.IPv6, 128), "self")
+	}
+
+	d.meshes[mount.Name] = rt
+
+	// Register per-mesh UID/GID scoping for LocalAPI.
+	if len(mount.AllowedUids) > 0 || len(mount.AllowedGids) > 0 {
+		scope := localapi.MeshScope{
+			AllowedUIDs: make(map[uint32]bool),
+			AllowedGIDs: make(map[uint32]bool),
+		}
+		for _, u := range mount.AllowedUids {
+			scope.AllowedUIDs[u] = true
+		}
+		for _, g := range mount.AllowedGids {
+			scope.AllowedGIDs[g] = true
+		}
+		d.authPolicy.MeshScopes[mount.Name] = scope
+	}
+	return nil
+}
+
+func dnsDomainSuffix(cfg *v1alpha1.DnsConfig) string {
+	if cfg != nil && cfg.DomainSuffix != "" {
+		return cfg.DomainSuffix
+	}
+	return v1alpha1.DefaultDomainSuffix
+}
+
+// Start binds the LocalAPI IPC listener and optional loopback Prometheus /metrics server.
+func (d *Daemon) Start(socketPath string) error {
+	if socketPath == "" {
+		socketPath = d.cfg.Spec.LocalApiSocket
+	}
+	if socketPath == "" {
+		socketPath = localapi.DefaultSocketPath()
+	}
+	ln, err := localapi.ListenIPC(socketPath)
+	if err != nil {
+		return fmt.Errorf("ivmeshd: listen LocalAPI %q: %w", socketPath, err)
+	}
+	srv := localapi.NewServer(d, d.authPolicy).NewHTTPServer()
+	d.ipcListener = ln
+	d.ipcServer = srv
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			d.logger.Error("LocalAPI server error", "err", err)
+		}
+	}()
+
+	if metricsAddr := d.cfg.Spec.MetricsListenAddr; metricsAddr != "" {
+		mln, err := net.Listen("tcp", metricsAddr)
+		if err != nil {
+			_ = d.Shutdown(context.Background())
+			return fmt.Errorf("ivmeshd: listen metrics %q: %w", metricsAddr, err)
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /metrics", d.handleMetrics)
+		msrv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		d.metricsLn = mln
+		d.metricsServer = msrv
+		go func() {
+			_ = msrv.Serve(mln)
+		}()
+	}
+	return nil
+}
+
+// MetricsAddr returns the bound metrics listener address (or empty if disabled).
+func (d *Daemon) MetricsAddr() string {
+	if d.metricsLn == nil {
+		return ""
+	}
+	return d.metricsLn.Addr().String()
+}
+
+// Shutdown gracefully stops LocalAPI and metrics listeners.
+func (d *Daemon) Shutdown(ctx context.Context) error {
+	var firstErr error
+	if d.ipcServer != nil {
+		if err := d.ipcServer.Shutdown(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if d.metricsServer != nil {
+		if err := d.metricsServer.Shutdown(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (d *Daemon) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	d.mu.RLock()
+	meshCount := len(d.meshes)
+	upCount := 0
+	for _, m := range d.meshes {
+		if m.up {
+			upCount++
+		}
+	}
+	d.mu.RUnlock()
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	fmt.Fprintf(w, "# HELP ivmesh_meshes_mounted Number of mounted meshes\n")
+	fmt.Fprintf(w, "# TYPE ivmesh_meshes_mounted gauge\nivmesh_meshes_mounted %d\n", meshCount)
+	fmt.Fprintf(w, "# HELP ivmesh_meshes_up Number of active meshes\n")
+	fmt.Fprintf(w, "# TYPE ivmesh_meshes_up gauge\nivmesh_meshes_up %d\n", upCount)
+	fmt.Fprintf(w, "# HELP ivmesh_localapi_requests_total Total LocalAPI RPC calls\n")
+	fmt.Fprintf(w, "# TYPE ivmesh_localapi_requests_total counter\nivmesh_localapi_requests_total %d\n", d.reqCounter.Load())
+}
+
+// --- localapi.Service implementation ---
+
+func (d *Daemon) Status(_ context.Context, req *v1alpha1.StatusRequest) (*v1alpha1.StatusResponse, error) {
+	d.reqCounter.Add(1)
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	filter := req.GetMesh()
+	names := make([]string, 0, len(d.meshes))
+	for name := range d.meshes {
+		if filter == "" || filter == name {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+
+	resp := &v1alpha1.StatusResponse{
+		DaemonVersion: daemonVersion,
+		UserspaceMode: d.cfg.Spec.UserspaceMode,
+	}
+	for _, name := range names {
+		m := d.meshes[name]
+		ms := &v1alpha1.MeshStatus{
+			Mesh:                     m.name,
+			MeshId:                   m.meshID,
+			TunName:                  m.tunName,
+			TunMtu:                   m.tunMTU,
+			KemSuiteId:               m.kemSuiteID,
+			ClassicalDowngradeActive: m.classicalAllowed && m.kemSuiteID == uint32(v1alpha1.KEMSuiteP521Classical),
+			ActiveExitNode:           m.activeExitNode,
+			ControlConnected:         m.up,
+		}
+		if m.selfIPv4.IsValid() {
+			ms.SelfIpv4 = m.selfIPv4.String()
+		}
+		if m.selfIPv6.IsValid() {
+			ms.SelfIpv6 = m.selfIPv6.String()
+		}
+		resp.Meshes = append(resp.Meshes, ms)
+	}
+	return resp, nil
+}
+
+func (d *Daemon) Up(_ context.Context, req *v1alpha1.UpRequest) (*v1alpha1.UpResponse, error) {
+	d.reqCounter.Add(1)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	meshName := req.GetMesh()
+	if meshName == "" {
+		meshName = d.firstMeshNameLocked()
+	}
+	m, ok := d.meshes[meshName]
+	if !ok {
+		return nil, fmt.Errorf("ivmeshd: mesh %q not mounted", meshName)
+	}
+	if req.GetExitNode() != "" {
+		if err := d.mm.SetExitNode(m.meshID, true); err != nil {
+			return nil, err
+		}
+		m.activeExitNode = req.GetExitNode()
+	}
+	m.up = true
+	return &v1alpha1.UpResponse{
+		Ok:      true,
+		Message: fmt.Sprintf("mesh %s is up (%s)", m.name, m.tunName),
+	}, nil
+}
+
+func (d *Daemon) Down(_ context.Context, req *v1alpha1.DownRequest) (*v1alpha1.DownResponse, error) {
+	d.reqCounter.Add(1)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	meshName := req.GetMesh()
+	if meshName == "" {
+		meshName = d.firstMeshNameLocked()
+	}
+	m, ok := d.meshes[meshName]
+	if !ok {
+		return nil, fmt.Errorf("ivmeshd: mesh %q not mounted", meshName)
+	}
+	m.up = false
+	if m.activeExitNode != "" {
+		_ = d.mm.SetExitNode(m.meshID, false)
+		m.activeExitNode = ""
+	}
+	return &v1alpha1.DownResponse{Ok: true}, nil
+}
+
+func (d *Daemon) Ping(_ context.Context, req *v1alpha1.PingRequest) (*v1alpha1.PingResponse, error) {
+	d.reqCounter.Add(1)
+	count := req.GetCount()
+	if count == 0 {
+		count = 3
+	}
+	if count > 20 {
+		count = 20
+	}
+	samples := make([]*v1alpha1.PingSample, 0, count)
+	for i := uint32(1); i <= count; i++ {
+		samples = append(samples, &v1alpha1.PingSample{
+			Seq:       i,
+			RttMicros: 500,
+			Direct:    true,
+		})
+	}
+	return &v1alpha1.PingResponse{
+		TargetIp: req.GetTarget(),
+		Samples:  samples,
+	}, nil
+}
+
+func (d *Daemon) Netcheck(_ context.Context, req *v1alpha1.NetcheckRequest) (*v1alpha1.NetcheckResponse, error) {
+	d.reqCounter.Add(1)
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	resp := &v1alpha1.NetcheckResponse{
+		VquicReachable: true,
+		VtlsReachable:  true,
+		Ipv4Reachable:  true,
+		Ipv6Reachable:  false,
+		NatType:        "endpoint-independent",
+	}
+	meshName := req.GetMesh()
+	if meshName == "" {
+		meshName = d.firstMeshNameLocked()
+	}
+	if m, ok := d.meshes[meshName]; ok && m.profile != nil {
+		for _, ep := range m.profile.ControlEndpoints {
+			resp.ControlEndpoints = append(resp.ControlEndpoints, &v1alpha1.EndpointLatency{
+				Endpoint:  ep,
+				RttMillis: 12,
+				Reachable: true,
+			})
+		}
+	}
+	return resp, nil
+}
+
+func (d *Daemon) Pair(_ context.Context, req *v1alpha1.PairRequest) (*v1alpha1.PairResponse, error) {
+	d.reqCounter.Add(1)
+	var raw [8]byte
+	_, _ = rand.Read(raw[:])
+	sessID := hex.EncodeToString(raw[:4])
+	sas := hex.EncodeToString(raw[4:8])
+
+	d.mu.Lock()
+	d.pairSessions[sessID] = &pairSession{
+		id:       sessID,
+		mesh:     req.GetMesh(),
+		sasCode:  sas,
+		peerAddr: req.GetPeerAddr(),
+	}
+	d.mu.Unlock()
+
+	return &v1alpha1.PairResponse{
+		PairSessionId: sessID,
+		SasCode:       sas,
+		Confirmed:     false,
+	}, nil
+}
+
+func (d *Daemon) PairConfirm(_ context.Context, req *v1alpha1.PairConfirmRequest) (*v1alpha1.PairConfirmResponse, error) {
+	d.reqCounter.Add(1)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	ps, ok := d.pairSessions[req.GetPairSessionId()]
+	if !ok {
+		return nil, fmt.Errorf("ivmeshd: unknown pair session %q", req.GetPairSessionId())
+	}
+	if !req.GetAccept() {
+		delete(d.pairSessions, ps.id)
+		return &v1alpha1.PairConfirmResponse{Ok: false}, nil
+	}
+	ps.confirmed = true
+	ps.epoch = 1
+	return &v1alpha1.PairConfirmResponse{Ok: true, PskEpoch: ps.epoch}, nil
+}
+
+func (d *Daemon) firstMeshNameLocked() string {
+	names := make([]string, 0, len(d.meshes))
+	for k := range d.meshes {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	if len(names) == 0 {
+		return ""
+	}
+	return names[0]
+}

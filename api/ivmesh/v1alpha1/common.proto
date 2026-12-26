@@ -1,0 +1,79 @@
+syntax = "proto3";
+
+package ivmesh.v1alpha1;
+
+option go_package = "gosuda.org/ivmesh/api/ivmesh/v1alpha1;v1alpha1";
+
+// KeyValue represents a deterministic sorted key/value pair.
+// Protobuf map fields are prohibited across ivmesh schemas.
+message KeyValue {
+  string key = 1;
+  string value = 2;
+}
+
+// ObjectMeta carries Kubernetes-style metadata for versioned configuration resources.
+message ObjectMeta {
+  string name = 1;
+  string mesh = 2;
+  repeated KeyValue labels = 3;
+  repeated KeyValue annotations = 4;
+}
+
+// KemSuite enumerates supported NIST Category 5 KEM suites.
+enum KemSuite {
+  KEM_SUITE_UNSPECIFIED = 0;
+  // 0x0001: P-521 + ML-KEM-1024 hybrid (default).
+  KEM_SUITE_P521_MLKEM1024 = 1;
+  // 0x0002: X448 + sntrup1277 hybrid (opt-in diversity suite).
+  KEM_SUITE_X448_SNTRUP1277 = 2;
+  // 0x0003: P-521 classical-only (rejected unless allowClassicalDowngrade is true).
+  KEM_SUITE_P521_CLASSICAL = 3;
+}
+
+// SignSuite enumerates supported NIST Category 5 signature suites.
+enum SignSuite {
+  SIGN_SUITE_UNSPECIFIED = 0;
+  // 0x0101: ML-DSA-87 + Ed448 hybrid (default).
+  SIGN_SUITE_MLDSA87_ED448 = 257;
+  // 0x0102: SLH-DSA-SHAKE-256s (default FIPS 205 hash-based suite).
+  SIGN_SUITE_SLHDSA_SHAKE_256S = 258;
+  // 0x0103: SLH-DSA-SHAKE-256f.
+  SIGN_SUITE_SLHDSA_SHAKE_256F = 259;
+  // 0x0104: SLH-DSA-SHA2-256s.
+  SIGN_SUITE_SLHDSA_SHA2_256S = 260;
+  // 0x0105: SLH-DSA-SHA2-256f.
+  SIGN_SUITE_SLHDSA_SHA2_256F = 261;
+}
+
+// AeadSuite enumerates supported 256-bit AEAD suites.
+enum AeadSuite {
+  AEAD_SUITE_UNSPECIFIED = 0;
+  // 0x0201: AES-256-GCM.
+  AEAD_SUITE_AES256_GCM = 513;
+  // 0x0202: XChaCha20-Poly1305.
+  AEAD_SUITE_XCHACHA20_POLY1305 = 514;
+}
+
+// QuorumSignature is a single voting replica's signature over a canonical digest.
+message QuorumSignature {
+  bytes signer_replica_id = 1;
+  uint32 sign_suite_id = 2;
+  bytes signature = 3;
+}
+
+// RouteKind distinguishes subnet routes, exit nodes, and interop zones.
+enum RouteKind {
+  ROUTE_KIND_UNSPECIFIED = 0;
+  ROUTE_KIND_SUBNET = 1;
+  ROUTE_KIND_EXIT_NODE = 2;
+  ROUTE_KIND_INTEROP_ZONE = 3;
+}
+
+// ApprovedRoute binds a quorum-approved CIDR into a SignedNodeCert.
+message ApprovedRoute {
+  string cidr = 1;
+  RouteKind kind = 2;
+  bool no_snat = 3;
+  string zone_name = 4;
+  uint32 priority = 5;
+}

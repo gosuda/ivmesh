@@ -1,0 +1,411 @@
+syntax = "proto3";
+
+package ivmesh.v1alpha1;
+
+import "ivmesh/v1alpha1/common.proto";
+import "ivmesh/v1alpha1/config.proto";
+import "ivmesh/v1alpha1/policy.proto";
+import "ivmesh/v1alpha1/trust.proto";
+
+option go_package = "gosuda.org/ivmesh/api/ivmesh/v1alpha1;v1alpha1";
+
+// EncryptedEnvelope carries a Cat-5 AEAD-encrypted RPC payload over ConnectRPC.
+message EncryptedEnvelope {
+  bytes session_id = 1;
+  uint64 seq = 2;
+  bytes ciphertext = 3;
+}
+
+// ControlAuthMode isolates unauthenticated enrollment from steady-state node RPCs.
+enum ControlAuthMode {
+  CONTROL_AUTH_MODE_UNSPECIFIED = 0;
+  CONTROL_AUTH_MODE_ENROLL = 1;
+  CONTROL_AUTH_MODE_NODE = 2;
+}
+
+// ControlHandshakeRequest establishes a Cat-5 control RPC session with a replica.
+message ControlHandshakeRequest {
+  uint32 protocol_version = 1;
+  ControlAuthMode auth_mode = 2;
+  string mesh_id = 3;
+  uint32 kem_suite_id = 4;
+  repeated uint32 offered_aeads = 5;
+  bytes ephem_pub_classical = 6;
+  bytes ephem_pub_pq = 7;
+  bytes client_nonce = 8;
+  SignedNodeCert node_cert = 9;
+  bytes client_signature = 10;
+}
+
+// ControlHandshakeResponse completes Cat-5 control RPC session establishment.
+message ControlHandshakeResponse {
+  bytes session_id = 1;
+  uint32 selected_aead = 2;
+  bytes ciphertext_classical = 3;
+  bytes ciphertext_pq = 4;
+  SignedReplicaCert replica_cert = 5;
+  bytes replica_signature = 6;
+  bytes confirm = 7;
+  int64 expires_at_unix = 8;
+}
+
+// ShardRedirect routes a client to the VSR cluster owning a mesh.
+message ShardRedirect {
+  string mesh_id = 1;
+  uint64 target_group_id = 2;
+  repeated string target_endpoints = 3;
+  bytes signature = 4;
+}
+
+// CommandStatus reports deterministic per-command outcomes inside Commit.
+enum CommandStatus {
+  COMMAND_STATUS_OK = 0;
+  COMMAND_STATUS_INVALID_ARGUMENT = 1;
+  COMMAND_STATUS_NOT_FOUND = 2;
+  COMMAND_STATUS_ALREADY_EXISTS = 3;
+  COMMAND_STATUS_CONFLICT = 4;
+  COMMAND_STATUS_UNAUTHORIZED = 5;
+  COMMAND_STATUS_EXPIRED = 6;
+  COMMAND_STATUS_SHARD_LIMIT_REACHED = 7;
+  COMMAND_STATUS_BUCKET_CAPACITY_REACHED = 8;
+  COMMAND_STATUS_IPAM_EXHAUSTED = 9;
+  COMMAND_STATUS_DUPLICATE_IGNORED = 10;
+}
+
+// ControlCommandBatch is the canonical vtprotobuf payload submitted to supervsr OpControlBatch.
+message ControlCommandBatch {
+  bool atomic = 1;
+  repeated ControlCommand commands = 2;
+}
+
+// ControlCommand is a single deterministic control-plane mutation.
+message ControlCommand {
+  bytes client_request_id = 1;
+  string mesh_id = 2;
+  oneof body {
+    CreateMeshCmd create_mesh = 10;
+    UpdateTrustBundleCmd update_trust_bundle = 11;
+    EnrollNodeCmd enroll_node = 12;
+    ApproveNodeCmd approve_node = 13;
+    UpdateEndpointsCmd update_endpoints = 14;
+    UpdateRoutesCmd update_routes = 15;
+    UpdatePolicyCmd update_policy = 16;
+    RevokeNodeCmd revoke_node = 17;
+    CreatePreAuthKeyCmd create_pre_auth_key = 18;
+    UpsertUserCmd upsert_user = 19;
+    RenewLeaseCmd renew_lease = 20;
+    CertSpecCommitCmd cert_spec_commit = 21;
+    EpochOpenCmd epoch_open = 22;
+    SignatureInstallBatchCmd signature_install_batch = 23;
+    SetFormatVersionCmd set_format_version = 24;
+  }
+}
+
+message CreateMeshCmd {
+  MeshProfileSpec profile = 1;
+  SignedReplicaTrustBundle trust_bundle = 2;
+  MeshPolicySpec initial_policy = 3;
+}
+
+message UpdateTrustBundleCmd {
+  SignedReplicaTrustBundle trust_bundle = 1;
+}
+
+message EnrollNodeCmd {
+  bytes node_id = 1;
+  string hostname = 2;
+  uint32 identity_sign_suite_id = 3;
+  bytes identity_pub_key = 4;
+  bytes ivnp_dest_hash = 5;
+  repeated string requested_tags = 6;
+  repeated string requested_routes = 7;
+  bytes pre_auth_key_hash = 8;
+  string user_id = 9;
+  bool ephemeral = 10;
+  int64 lease_ttl_seconds = 11;
+  bool require_manual_approval = 12;
+  SignedNodeEndpoints initial_endpoints = 13;
+}
+
+message ApproveNodeCmd {
+  bytes node_id = 1;
+  repeated string approved_tags = 2;
+  repeated ApprovedRoute approved_routes = 3;
+}
+
+message UpdateEndpointsCmd {
+  bytes node_id = 1;
+  SignedNodeEndpoints endpoints = 2;
+}
+
+message UpdateRoutesCmd {
+  bytes node_id = 1;
+  repeated ApprovedRoute approved_routes = 2;
+  uint64 expected_mesh_revision = 3;
+}
+
+message UpdatePolicyCmd {
+  MeshPolicySpec policy = 1;
+  uint64 expected_mesh_revision = 2;
+}
+
+message RevokeNodeCmd {
+  bytes node_id = 1;
+  string reason = 2;
+}
+
+message CreatePreAuthKeyCmd {
+  bytes key_hash = 1;
+  string created_by = 2;
+  repeated string tags = 3;
+  bool reusable = 4;
+  bool ephemeral = 5;
+  int64 expires_at_nano = 6;
+}
+
+message UpsertUserCmd {
+  string user_id = 1;
+  string subject = 2;
+  repeated string groups = 3;
+  bool disabled = 4;
+}
+
+message RenewLeaseCmd {
+  bytes node_id = 1;
+  int64 new_expires_at_nano = 2;
+}
+
+message CertSpecCommitCmd {
+  NodeCertBody cert_body = 1;
+  bytes digest_sha512 = 2;
+}
+
+enum EpochKind {
+  EPOCH_KIND_UNSPECIFIED = 0;
+  EPOCH_KIND_POLICY = 1;
+  EPOCH_KIND_CRL = 2;
+}
+
+message EpochOpenCmd {
+  EpochKind kind = 1;
+  uint64 epoch = 2;
+  bytes body_bytes = 3;
+  bytes digest_sha512 = 4;
+}
+
+enum SignatureTargetKind {
+  SIGNATURE_TARGET_KIND_UNSPECIFIED = 0;
+  SIGNATURE_TARGET_KIND_NODE_CERT = 1;
+  SIGNATURE_TARGET_KIND_POLICY_EPOCH = 2;
+  SIGNATURE_TARGET_KIND_CRL = 3;
+}
+
+message SignatureInstallItem {
+  SignatureTargetKind kind = 1;
+  bytes target_id = 2;
+  uint64 target_epoch_or_serial = 3;
+  bytes digest_sha512 = 4;
+  QuorumSignature signature = 5;
+}
+
+message SignatureInstallBatchCmd {
+  repeated SignatureInstallItem items = 1;
+}
+
+message SetFormatVersionCmd {
+  uint32 format_version = 1;
+}
+
+// ControlCommandResult holds the deterministic outcome for one command in a batch.
+message ControlCommandResult {
+  CommandStatus status = 1;
+  string error_message = 2;
+  uint64 mesh_revision = 3;
+  bytes node_id = 4;
+  string assigned_ipv4 = 5;
+  string assigned_ipv6 = 6;
+  uint64 assigned_serial_or_epoch = 7;
+  bool sealed = 8;
+}
+
+// ControlCommandBatchReply is returned by supervsr Commit for OpControlBatch.
+message ControlCommandBatchReply {
+  uint64 cluster_op = 1;
+  repeated ControlCommandResult results = 2;
+}
+
+// LinearizableReadRequest is submitted via OpControlReadLinearizable.
+message LinearizableReadRequest {
+  string mesh_id = 1;
+}
+
+// LinearizableReadReply returns the linearizable cluster op and optional mesh revision.
+message LinearizableReadReply {
+  uint64 cluster_op = 1;
+  uint64 mesh_revision = 2;
+}
+
+// --- State machine shard payloads (Domains 0..5) ---
+
+message MeshDirectoryEntry {
+  string mesh_id = 1;
+  uint32 mesh_slot = 2;
+}
+
+message ClusterMetaShard {
+  uint32 format_version = 1;
+  uint32 next_mesh_slot = 2;
+  repeated MeshDirectoryEntry meshes = 3;
+}
+
+message BucketDepthEntry {
+  uint32 bucket = 1;
+  uint32 depth = 2;
+}
+
+message DomainBucketTable {
+  uint32 domain = 1;
+  uint32 max_depth = 2;
+  repeated BucketDepthEntry buckets = 3;
+}
+
+message UnsealedSpec {
+  SignatureTargetKind kind = 1;
+  bytes target_id = 2;
+  uint64 serial_or_epoch = 3;
+  uint64 mesh_revision = 4;
+  bytes body_bytes = 5;
+  bytes digest_sha512 = 6;
+  repeated QuorumSignature signatures = 7;
+  int64 expires_at_nano = 8;
+}
+
+message MeshMetaAndPolicyShard {
+  string mesh_id = 1;
+  uint32 mesh_slot = 2;
+  SignedReplicaTrustBundle trust_bundle = 3;
+  MeshProfileSpec profile = 4;
+  uint64 mesh_revision = 5;
+  uint32 next_ipv4_cursor = 6;
+  uint64 next_ipv6_host_offset = 7;
+  uint64 next_cert_serial = 8;
+  uint64 current_policy_epoch = 9;
+  uint64 current_crl_epoch = 10;
+  SignedPolicyEpoch sealed_policy = 11;
+  SignedCRL latest_crl = 12;
+  repeated DomainBucketTable bucket_tables = 13;
+  repeated UnsealedSpec unsealed_specs = 14;
+}
+
+message NodeRecord {
+  bytes node_id = 1;
+  string hostname = 2;
+  string user_id = 3;
+  uint32 identity_sign_suite_id = 4;
+  bytes identity_pub_key = 5;
+  bytes ivnp_dest_hash = 6;
+  string mesh_ipv4 = 7;
+  string mesh_ipv6 = 8;
+  repeated string tags = 9;
+  repeated ApprovedRoute approved_routes = 10;
+  SignedNodeCert cert = 11;
+  SignedNodeEndpoints endpoints = 12;
+  bool approved = 13;
+  bool ephemeral = 14;
+  bool revoked = 15;
+  int64 created_at_nano = 16;
+  int64 expires_at_nano = 17;
+  uint64 last_modified_revision = 18;
+}
+
+message NodesBucketShard {
+  repeated NodeRecord nodes = 1;
+}
+
+message CRLBucketShard {
+  repeated RevokedCertEntry entries = 1;
+}
+
+message UserRecord {
+  string user_id = 1;
+  string subject = 2;
+  repeated string groups = 3;
+  bool disabled = 4;
+}
+
+message PreAuthKeyRecord {
+  bytes key_hash = 1;
+  string created_by = 2;
+  repeated string tags = 3;
+  bool reusable = 4;
+  bool ephemeral = 5;
+  bool used = 6;
+  int64 expires_at_nano = 7;
+}
+
+message UsersPreAuthBucketShard {
+  repeated UserRecord users = 1;
+  repeated PreAuthKeyRecord pre_auth_keys = 2;
+}
+
+message IdempotencyRecord {
+  bytes client_request_id = 1;
+  int64 expires_at_nano = 2;
+  bytes compact_reply_bytes = 3;
+}
+
+message IdempotencyBucketShard {
+  repeated IdempotencyRecord records = 1;
+}
+
+// ShardPayload is the canonical vtprotobuf payload stored in each supervsr BlockValue.
+message ShardPayload {
+  oneof payload {
+    ClusterMetaShard cluster_meta = 1;
+    MeshMetaAndPolicyShard mesh_meta_and_policy = 2;
+    NodesBucketShard nodes_bucket = 3;
+    CRLBucketShard crl_bucket = 4;
+    UsersPreAuthBucketShard users_pre_auth_bucket = 5;
+    IdempotencyBucketShard idempotency_bucket = 6;
+  }
+}
+
+// --- Incremental SyncStream and MeshDelta push fan-out ---
+
+message BucketVersion {
+  uint32 bucket = 1;
+  uint64 last_modified_revision = 2;
+}
+
+message SyncStreamRequest {
+  string mesh_id = 1;
+  bytes node_id = 2;
+  uint64 last_seen_revision = 3;
+  uint64 min_required_revision = 4;
+  uint64 known_root_epoch = 5;
+  uint64 known_policy_epoch = 6;
+  uint64 known_crl_epoch = 7;
+  repeated BucketVersion bucket_versions = 8;
+}
+
+message PeerState {
+  bytes node_id = 1;
+  string hostname = 2;
+  SignedNodeCert cert = 3;
+  SignedNodeEndpoints endpoints = 4;
+}
+
+message MeshDelta {
+  string mesh_id = 1;
+  uint64 mesh_revision = 2;
+  bool full_resync = 3;
+  SignedReplicaTrustBundle trust_bundle = 4;
+  SignedPolicyEpoch policy_epoch = 5;
+  SignedCRL crl = 6;
+  SignedNodeCert self_cert = 7;
+  repeated PeerState nodes_added = 8;
+  repeated PeerState nodes_updated = 9;
+  repeated bytes nodes_removed = 10;
+  repeated BucketVersion bucket_versions = 11;
+  repeated BootstrapPeer relays = 12;
+}

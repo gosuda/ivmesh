@@ -6,14 +6,16 @@ Most mesh VPNs rely on WireGuard (`X25519`) over raw UDP, which makes them easy 
 
 ## Status
 
-We're still in the design phase and haven't scaffolded the Go packages or cut binaries yet.
+The core packages and all four binaries are implemented and tested in-tree, along with the `supervsr/replication/sim` chaos tests and live multi-node IVNP verification suite. We haven't cut tagged releases yet.
+
+Use `make vet`, `make test`, `make test-sim`, `make test-netverify`, or `make build` to verify or build locally.
 
 ## Design documents
 
 - [Architecture Specification](docs/architecture.md) covers the client data plane, IVNP framing and MTU math, overlay addressing, NIST Category 5 handshakes and 512-byte peer PSKs, Tailscale/NetBird interop, and desktop/mobile packaging.
 - [Control-Plane State Machine Design](docs/state-machine.md) details the `supervsr` replicated state machine for `ivmesh-control`, including incremental copy-on-write block checkpoints, `BlockValidator` reachability, quorum CA signing, and delta fan-out.
 
-## Planned binaries and packages
+## Binaries and packages
 
 Everything lives in one Go module (`gosuda.org/ivmesh`) sharing versioned `api/ivmesh/v1alpha1` schemas:
 

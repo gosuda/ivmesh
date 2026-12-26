@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ivmesh-control Admin</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <h1>ivmesh-control</h1>
+    <span id="status-badge">Ready</span>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>Admin Sign In / Unlock</h2>
+      <form id="auth-form" autocomplete="off">
+        <label for="admin-secret">Administrator Password or Pre-Auth Secret</label>
+        <div class="secret-wrap">
+          <input id="admin-secret" name="secret" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" data-vkb-input="true" placeholder="Enter secret">
+          <button type="button" class="vkb-toggle" data-vkb-for="admin-secret" aria-label="Toggle secure virtual keyboard" aria-pressed="false" title="Secure virtual keyboard">KB</button>
+        </div>
+        <div id="vkb-panel" class="vkb-panel" hidden>
+          <div class="vkb-toolbar">
+            <button type="button" id="vkb-shuffle" title="Rearrange keys">Shuffle</button>
+            <label class="vkb-auto"><input type="checkbox" id="vkb-auto-shuffle"> Auto-shuffle</label>
+            <button type="button" id="vkb-shift" aria-pressed="false">Shift</button>
+            <button type="button" id="vkb-backspace">Backspace</button>
+            <button type="button" id="vkb-clear">Clear</button>
+            <button type="button" id="vkb-done">Done</button>
+          </div>
+          <div id="vkb-grid" class="vkb-grid" role="group" aria-label="Secure virtual keyboard"></div>
+        </div>
+        <button type="submit">Authenticate</button>
+      </form>
+      <p id="auth-msg" role="status"></p>
+    </section>
+
+    <section class="card">
+      <h2>Pending Node Approvals</h2>
+      <div id="approvals-list">Sign in to inspect pending nodes.</div>
+    </section>
+
+    <section class="card">
+      <h2>Pre-Auth Keys</h2>
+      <form id="preauth-form" autocomplete="off">
+        <label for="preauth-tags">Tags (comma-separated)</label>
+        <input id="preauth-tags" type="text" autocomplete="off" placeholder="tag:server">
+        <label for="preauth-pass">Key Label / Secret</label>
+        <div class="secret-wrap">
+          <input id="preauth-pass" name="preauth" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" data-vkb-input="true" placeholder="Optional label">
+          <button type="button" class="vkb-toggle" data-vkb-for="preauth-pass" aria-label="Toggle secure virtual keyboard" aria-pressed="false" title="Secure virtual keyboard">KB</button>
+        </div>
+        <button type="submit">Create Pre-Auth Key</button>
+      </form>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

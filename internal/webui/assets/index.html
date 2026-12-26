@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="ivmesh-csrf" content="{{.CSRFToken}}">
+  <title>ivmesh Local Console</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <main>
+    <h1>ivmesh Local Console</h1>
+
+    <section class="card">
+      <h2>KeyStore Unlock</h2>
+      <form id="form-unlock" autocomplete="off">
+        <label for="keystore-passphrase">KeyStore Passphrase</label>
+        <div class="secret-field">
+          <input id="keystore-passphrase" type="password" autocomplete="off" data-default-placeholder="Enter KeyStore passphrase" placeholder="Enter KeyStore passphrase">
+          <button type="button" class="vkb-inline-toggle" title="Toggle Secure Virtual Keyboard" aria-label="Toggle Secure Virtual Keyboard">KB</button>
+          <span class="vkb-bullet-mirror" aria-hidden="true"></span>
+        </div>
+        <button type="submit">Unlock KeyStore</button>
+        <div id="status-unlock" class="status-msg"></div>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>Pre-Auth Enrollment Key</h2>
+      <form id="form-preauth" autocomplete="off">
+        <label for="preauth-key">Pre-Auth Key</label>
+        <div class="secret-field">
+          <input id="preauth-key" type="password" autocomplete="off" data-default-placeholder="Enter Pre-Auth key" placeholder="Enter Pre-Auth key">
+          <button type="button" class="vkb-inline-toggle" title="Toggle Secure Virtual Keyboard" aria-label="Toggle Secure Virtual Keyboard">KB</button>
+          <span class="vkb-bullet-mirror" aria-hidden="true"></span>
+        </div>
+        <button type="submit">Enroll Node</button>
+        <div id="status-preauth" class="status-msg"></div>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>Manual 512-Byte Peer PSK</h2>
+      <form id="form-psk" autocomplete="off">
+        <label for="manual-psk">Peer PSK</label>
+        <div class="secret-field">
+          <input id="manual-psk" type="password" autocomplete="off" data-default-placeholder="Enter peer PSK secret" placeholder="Enter peer PSK secret">
+          <button type="button" class="vkb-inline-toggle" title="Toggle Secure Virtual Keyboard" aria-label="Toggle Secure Virtual Keyboard">KB</button>
+          <span class="vkb-bullet-mirror" aria-hidden="true"></span>
+        </div>
+        <button type="submit">Save Peer PSK</button>
+        <div id="status-psk" class="status-msg"></div>
+      </form>
+    </section>
+  </main>
+
+  <script src="/static/vkb.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

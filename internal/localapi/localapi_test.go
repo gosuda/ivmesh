@@ -1,0 +1,132 @@
+package localapi
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
+)
+
+type stubService struct {
+	lastCred PeerCred
+}
+
+func (s *stubService) Status(ctx context.Context, req *v1alpha1.StatusRequest) (*v1alpha1.StatusResponse, error) {
+	s.lastCred, _ = PeerCredFromContext(ctx)
+	return &v1alpha1.StatusResponse{
+		DaemonVersion: "test-1.0",
+		Meshes: []*v1alpha1.MeshStatus{
+			{Mesh: req.GetMesh(), TunName: "ivm0", TunMtu: 1280},
+		},
+	}, nil
+}
+
+func (s *stubService) Up(_ context.Context, req *v1alpha1.UpRequest) (*v1alpha1.UpResponse, error) {
+	return &v1alpha1.UpResponse{Ok: true, Message: "up:" + req.GetMesh()}, nil
+}
+
+func (s *stubService) Down(_ context.Context, _ *v1alpha1.DownRequest) (*v1alpha1.DownResponse, error) {
+	return &v1alpha1.DownResponse{Ok: true}, nil
+}
+
+func (s *stubService) Ping(_ context.Context, req *v1alpha1.PingRequest) (*v1alpha1.PingResponse, error) {
+	return &v1alpha1.PingResponse{
+		TargetIp: req.GetTarget(),
+		Samples:  []*v1alpha1.PingSample{{Seq: 1, RttMicros: 1200, Direct: true}},
+	}, nil
+}
+
+func (s *stubService) Netcheck(_ context.Context, _ *v1alpha1.NetcheckRequest) (*v1alpha1.NetcheckResponse, error) {
+	return &v1alpha1.NetcheckResponse{VquicReachable: true, VtlsReachable: true, Ipv4Reachable: true, NatType: "cone"}, nil
+}
+
+func (s *stubService) Pair(_ context.Context, _ *v1alpha1.PairRequest) (*v1alpha1.PairResponse, error) {
+	return &v1alpha1.PairResponse{PairSessionId: "sess-1", SasCode: "ABCD1234"}, nil
+}
+
+func (s *stubService) PairConfirm(_ context.Context, _ *v1alpha1.PairConfirmRequest) (*v1alpha1.PairConfirmResponse, error) {
+	return &v1alpha1.PairConfirmResponse{Ok: true, PskEpoch: 1}, nil
+}
+
+func TestLocalAPIConnectRPCUnixSocketPeerCredRBACAndPerMeshScoping(t *testing.T) {
+	uid := uint32(os.Getuid())
+	tmpDir, err := os.MkdirTemp("", "ivm-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+	sockPath := filepath.Join(tmpDir, "d.sock")
+	ln, err := ListenIPC(sockPath)
+	if err != nil {
+		t.Fatalf("ListenIPC: %v", err)
+	}
+	defer ln.Close()
+
+	svc := &stubService{}
+	// Configure RBAC: current OS UID gets ReadOnly (not Admin), while "admin-tok" gets Admin.
+	// Mesh "secret-mesh" is scoped strictly to "secret-tok" or admin UID 99999.
+	policy := &AuthPolicy{
+		ReadUIDs:    map[uint32]bool{uid: true},
+		AdminTokens: []string{"admin-tok"},
+		MeshScopes: map[string]MeshScope{
+			"ops": {
+				AllowedUIDs:   map[uint32]bool{uid: true},
+				AllowedTokens: []string{"admin-tok"},
+			},
+			"secret-mesh": {
+				AllowedTokens: []string{"secret-tok"},
+			},
+		},
+	}
+
+	srv := NewServer(svc, policy)
+	httpSrv := srv.NewHTTPServer()
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer httpSrv.Close()
+
+	ctx := context.Background()
+
+	// 1. Read-only caller (via OS SO_PEERCRED/LOCAL_PEERCRED) can call Status on "ops".
+	roCli := NewClient(sockPath, "")
+	st, err := roCli.Status(ctx, &v1alpha1.StatusRequest{Mesh: "ops"})
+	if err != nil {
+		t.Fatalf("read-only Status on ops failed: %v", err)
+	}
+	if st.DaemonVersion != "test-1.0" || !svc.lastCred.HasOSCred || svc.lastCred.UID != uid {
+		t.Fatalf("expected OS peer cred UID %d, got %+v", uid, svc.lastCred)
+	}
+
+	// 2. Read-only caller CANNOT call privileged Up RPC.
+	if _, err := roCli.Up(ctx, &v1alpha1.UpRequest{Mesh: "ops"}); !IsPermissionDenied(err) {
+		t.Fatalf("expected PermissionDenied for read-only Up, got %v", err)
+	}
+
+	// 3. Read-only caller CANNOT access unscoped "secret-mesh".
+	if _, err := roCli.Status(ctx, &v1alpha1.StatusRequest{Mesh: "secret-mesh"}); !IsPermissionDenied(err) {
+		t.Fatalf("expected PermissionDenied for unscoped secret-mesh, got %v", err)
+	}
+
+	// 4. Admin token caller CAN call privileged Up/Down/Pair/PairConfirm on "ops".
+	adminCli := NewClient(sockPath, "admin-tok")
+	upResp, err := adminCli.Up(ctx, &v1alpha1.UpRequest{Mesh: "ops"})
+	if err != nil || !upResp.Ok {
+		t.Fatalf("admin Up failed: resp=%+v err=%v", upResp, err)
+	}
+	if _, err := adminCli.Ping(ctx, &v1alpha1.PingRequest{Mesh: "ops", Target: "10.240.0.5"}); err != nil {
+		t.Fatalf("admin Ping failed: %v", err)
+	}
+	if _, err := adminCli.Netcheck(ctx, &v1alpha1.NetcheckRequest{Mesh: "ops"}); err != nil {
+		t.Fatalf("admin Netcheck failed: %v", err)
+	}
+	if _, err := adminCli.Pair(ctx, &v1alpha1.PairRequest{Mesh: "ops", LanMdns: true}); err != nil {
+		t.Fatalf("admin Pair failed: %v", err)
+	}
+	if _, err := adminCli.PairConfirm(ctx, &v1alpha1.PairConfirmRequest{PairSessionId: "sess-1", Accept: true}); err != nil {
+		t.Fatalf("admin PairConfirm failed: %v", err)
+	}
+	if _, err := adminCli.Down(ctx, &v1alpha1.DownRequest{Mesh: "ops"}); err != nil {
+		t.Fatalf("admin Down failed: %v", err)
+	}
+}

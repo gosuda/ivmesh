@@ -1,0 +1,75 @@
+syntax = "proto3";
+
+package ivmesh.v1alpha1;
+
+import "ivmesh/v1alpha1/common.proto";
+
+option go_package = "gosuda.org/ivmesh/api/ivmesh/v1alpha1;v1alpha1";
+
+// MeshPolicy is a Kubernetes-style versioned ACL and route-grant manifest.
+message MeshPolicy {
+  string api_version = 1;
+  string kind = 2;
+  ObjectMeta metadata = 3;
+  MeshPolicySpec spec = 4;
+}
+
+// MeshPolicySpec defines ACL rules, route grants, groups, tag owners, and CLI assertions.
+// The assertions field is evaluated locally by `ivmesh policy test` and stripped on admission.
+message MeshPolicySpec {
+  string default_action = 1;
+  repeated PolicyRule rules = 2;
+  repeated RouteGrant grants = 3;
+  repeated PolicyAssertion assertions = 4;
+  repeated PolicyGroup groups = 5;
+  repeated TagOwner tag_owners = 6;
+}
+
+// PolicyRule defines a single L3/L4 ACL rule.
+message PolicyRule {
+  string id = 1;
+  repeated string src = 2;
+  repeated string dst = 3;
+  string proto = 4;
+  repeated string ports = 5;
+  string action = 6;
+  bool allow_interop_downgrade = 7;
+}
+
+// RouteGrant defines which subjects may advertise subnet routes, exit nodes, or interop zones.
+message RouteGrant {
+  repeated string subjects = 1;
+  repeated string advertise_routes = 2;
+  bool auto_approve_routes = 3;
+  bool no_snat = 4;
+  bool allow_exit_node = 5;
+  repeated InteropZoneGrant interop_zones = 6;
+  uint32 route_priority = 7;
+}
+
+// InteropZoneGrant authorizes a named legacy bridge interop zone CIDR.
+message InteropZoneGrant {
+  string zone_name = 1;
+  repeated string cidrs = 2;
+  bool auto_approve = 3;
+}
+
+// PolicyAssertion is a local unit test case checked by `ivmesh policy test`.
+message PolicyAssertion {
+  string src = 1;
+  string dst = 2;
+  string proto = 3;
+  string expect = 4;
+}
+
+// PolicyGroup maps a named group to member subjects.
+message PolicyGroup {
+  string name = 1;
+  repeated string members = 2;
+}
+
+// TagOwner lists subjects permitted to assign a given tag.
+message TagOwner {
+  string tag = 1;
+  repeated string owners = 2;
+}

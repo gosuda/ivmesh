@@ -1,0 +1,353 @@
+package l3
+
+import (
+	"bytes"
+	"encoding/binary"
+	"net/netip"
+	"testing"
+)
+
+func buildIPv4TCPSYN(src, dst netip.Addr, srcPort, dstPort uint16, mss uint16, includeMSS bool, oddPad bool, payload []byte) []byte {
+	var opts []byte
+	if oddPad {
+		opts = append(opts, 1) // NOP to force odd alignment
+	}
+	if includeMSS {
+		opts = append(opts, 2, 4, byte(mss>>8), byte(mss))
+	}
+	for len(opts)%4 != 0 {
+		opts = append(opts, 1) // NOP pad to 32-bit boundary
+	}
+	tcpLen := 20 + len(opts) + len(payload)
+	totalLen := 20 + tcpLen
+	pkt := make([]byte, totalLen)
+	pkt[0] = 0x45
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(totalLen))
+	binary.BigEndian.PutUint16(pkt[6:8], 0x4000) // DF
+	pkt[8] = 64
+	pkt[9] = ProtoTCP
+	s4 := src.As4()
+	d4 := dst.As4()
+	copy(pkt[12:16], s4[:])
+	copy(pkt[16:20], d4[:])
+	binary.BigEndian.PutUint16(pkt[10:12], ComputeChecksum(pkt[:20]))
+
+	tcp := pkt[20:]
+	binary.BigEndian.PutUint16(tcp[0:2], srcPort)
+	binary.BigEndian.PutUint16(tcp[2:4], dstPort)
+	dataOff := uint8((20 + len(opts)) / 4)
+	tcp[12] = dataOff << 4
+	tcp[13] = TCPFlagSYN
+	binary.BigEndian.PutUint16(tcp[14:16], 65535)
+	copy(tcp[20:], opts)
+	copy(tcp[20+len(opts):], payload)
+
+	info, err := Parse(pkt)
+	if err != nil {
+		panic(err)
+	}
+	binary.BigEndian.PutUint16(tcp[16:18], ComputeTCPChecksum(pkt, info))
+	return pkt
+}
+
+func buildIPv6TCPSYN(src, dst netip.Addr, srcPort, dstPort uint16, mss uint16, includeMSS bool, extraOpts []byte, tfoPayload []byte) []byte {
+	var opts []byte
+	if includeMSS {
+		opts = append(opts, 2, 4, byte(mss>>8), byte(mss))
+	}
+	opts = append(opts, extraOpts...)
+	for len(opts)%4 != 0 {
+		opts = append(opts, 1)
+	}
+	tcpLen := 20 + len(opts) + len(tfoPayload)
+	totalLen := 40 + tcpLen
+	pkt := make([]byte, totalLen, totalLen+16) // include tailroom for in-place insertion
+	pkt[0] = 0x60
+	binary.BigEndian.PutUint16(pkt[4:6], uint16(tcpLen))
+	pkt[6] = ProtoTCP
+	pkt[7] = 64
+	s6 := src.As16()
+	d6 := dst.As16()
+	copy(pkt[8:24], s6[:])
+	copy(pkt[24:40], d6[:])
+
+	tcp := pkt[40:]
+	binary.BigEndian.PutUint16(tcp[0:2], srcPort)
+	binary.BigEndian.PutUint16(tcp[2:4], dstPort)
+	dataOff := uint8((20 + len(opts)) / 4)
+	tcp[12] = dataOff << 4
+	tcp[13] = TCPFlagSYN
+	binary.BigEndian.PutUint16(tcp[14:16], 65535)
+	copy(tcp[20:], opts)
+	copy(tcp[20+len(opts):], tfoPayload)
+
+	info, err := Parse(pkt)
+	if err != nil {
+		panic(err)
+	}
+	binary.BigEndian.PutUint16(tcp[16:18], ComputeTCPChecksum(pkt, info))
+	return pkt
+}
+
+func TestEffectiveL3BudgetAndMSS(t *testing.T) {
+	cases := []struct {
+		name       string
+		recPayload int
+		unreliable bool
+		cfg        PathBudgetConfig
+		wantE      int
+		wantMSS4   uint16
+		wantMSS6   uint16
+	}{
+		{
+			name:       "ShapedVQUIC",
+			recPayload: ShapedVQUICRecommended,
+			unreliable: true,
+			cfg:        PathBudgetConfig{VQUICEnabled: true, TUNMTU: DefaultTUNMTU},
+			wantE:      ShapedVQUICBudget,
+			wantMSS4:   ShapedMSSIPv4,
+			wantMSS6:   ShapedMSSIPv6,
+		},
+		{
+			name:       "UnshapedVQUIC",
+			recPayload: UnshapedRecommended,
+			unreliable: true,
+			cfg:        PathBudgetConfig{VQUICEnabled: true, TUNMTU: DefaultTUNMTU},
+			wantE:      UnshapedVQUICBudget,
+			wantMSS4:   UnshapedMSSIPv4,
+			wantMSS6:   UnshapedMSSIPv6,
+		},
+		{
+			name:       "VTLSOrRelayedWithVQUICEnabled",
+			recPayload: UnshapedRecommended,
+			unreliable: false,
+			cfg:        PathBudgetConfig{VQUICEnabled: true, TUNMTU: DefaultTUNMTU},
+			wantE:      UnshapedVQUICBudget,
+			wantMSS4:   UnshapedMSSIPv4,
+			wantMSS6:   UnshapedMSSIPv6,
+		},
+		{
+			name:       "VTLSOnly1280",
+			recPayload: UnshapedRecommended,
+			unreliable: false,
+			cfg:        PathBudgetConfig{VQUICEnabled: false, TUNMTU: DefaultTUNMTU},
+			wantE:      1280,
+			wantMSS4:   VTLSOnlyMSSIPv4,
+			wantMSS6:   VTLSOnlyMSSIPv6,
+		},
+		{
+			name:       "VTLSOnly1420",
+			recPayload: UnshapedRecommended,
+			unreliable: false,
+			cfg:        PathBudgetConfig{VQUICEnabled: false, TUNMTU: 1420},
+			wantE:      1420,
+			wantMSS4:   1380,
+			wantMSS6:   1360,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := EffectiveL3Budget(tc.recPayload, tc.unreliable, tc.cfg)
+			if e != tc.wantE {
+				t.Fatalf("EffectiveL3Budget = %d, want %d", e, tc.wantE)
+			}
+			if got := TargetTCPMSS(e, 20); got != tc.wantMSS4 {
+				t.Fatalf("IPv4 TargetTCPMSS = %d, want %d", got, tc.wantMSS4)
+			}
+			if got := TargetTCPMSS(e, 40); got != tc.wantMSS6 {
+				t.Fatalf("IPv6 TargetTCPMSS = %d, want %d", got, tc.wantMSS6)
+			}
+		})
+	}
+}
+
+func TestClampTCPMSSIPv4EvenAndOddAlignment(t *testing.T) {
+	src := netip.MustParseAddr("10.240.0.10")
+	dst := netip.MustParseAddr("10.240.0.20")
+
+	for _, oddPad := range []bool{false, true} {
+		pkt := buildIPv4TCPSYN(src, dst, 40000, 443, 1460, true, oddPad, nil)
+		info, err := Parse(pkt)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		out, modified, err := ClampTCPMSS(pkt, info, ShapedVQUICBudget, DefaultTUNMTU)
+		if err != nil || !modified {
+			t.Fatalf("ClampTCPMSS(odd=%v) = (mod=%v, err=%v), want true, nil", oddPad, modified, err)
+		}
+		newInfo, err := Parse(out)
+		if err != nil {
+			t.Fatalf("re-parse: %v", err)
+		}
+		wantCsum := ComputeTCPChecksum(out, newInfo)
+		gotCsum := binary.BigEndian.Uint16(out[newInfo.IPHeaderLen+16 : newInfo.IPHeaderLen+18])
+		if gotCsum != wantCsum {
+			t.Fatalf("incremental checksum mismatch (odd=%v): got 0x%04x, want 0x%04x", oddPad, gotCsum, wantCsum)
+		}
+		// Clamping a second time with same budget must be a no-op.
+		_, mod2, err := ClampTCPMSS(out, newInfo, ShapedVQUICBudget, DefaultTUNMTU)
+		if err != nil || mod2 {
+			t.Fatalf("second clamp = (mod=%v, err=%v), want false, nil", mod2, err)
+		}
+	}
+}
+
+func TestClampTCPMSSIPv6InsertionPreservesTFO(t *testing.T) {
+	src := netip.MustParseAddr("fd11:2233:4455::10")
+	dst := netip.MustParseAddr("fd11:2233:4455::20")
+	tfoData := []byte("GET /hello HTTP/1.1\r\n\r\n")
+	// Build IPv6 SYN without MSS option, with a SACK-Permitted option and TFO payload.
+	extraOpt := []byte{4, 2, 1, 1}
+	pkt := buildIPv6TCPSYN(src, dst, 50000, 443, 0, false, extraOpt, tfoData)
+	origLen := len(pkt)
+
+	info, err := Parse(pkt)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	out, modified, err := ClampTCPMSS(pkt, info, ShapedVQUICBudget, DefaultTUNMTU)
+	if err != nil || !modified {
+		t.Fatalf("ClampTCPMSS = (mod=%v, err=%v), want true, nil", modified, err)
+	}
+	if len(out) != origLen+4 {
+		t.Fatalf("len(out) = %d, want %d", len(out), origLen+4)
+	}
+
+	newInfo, err := Parse(out)
+	if err != nil {
+		t.Fatalf("Parse(out): %v", err)
+	}
+	// Verify MSS option inserted at TCP header offset 20 with value 986.
+	mssOpt := out[newInfo.IPHeaderLen+20 : newInfo.IPHeaderLen+24]
+	if mssOpt[0] != 2 || mssOpt[1] != 4 || binary.BigEndian.Uint16(mssOpt[2:4]) != ShapedMSSIPv6 {
+		t.Fatalf("inserted MSS opt = %x, want kind=2 len=4 mss=%d", mssOpt, ShapedMSSIPv6)
+	}
+	// Verify TFO payload preserved verbatim.
+	gotPayload := out[newInfo.IPHeaderLen+newInfo.L4HeaderLen:]
+	if !bytes.Equal(gotPayload, tfoData) {
+		t.Fatalf("TFO payload = %q, want %q", gotPayload, tfoData)
+	}
+	// Verify TCP checksum is valid.
+	wantCsum := ComputeTCPChecksum(out, newInfo)
+	gotCsum := binary.BigEndian.Uint16(out[newInfo.IPHeaderLen+16 : newInfo.IPHeaderLen+18])
+	if gotCsum != wantCsum {
+		t.Fatalf("TCP checksum = 0x%04x, want 0x%04x", gotCsum, wantCsum)
+	}
+}
+
+func TestClampTCPMSSIPv6SkipsInsertionWhenDataOffsetFullOrMTUExceeded(t *testing.T) {
+	src := netip.MustParseAddr("fd11:2233:4455::10")
+	dst := netip.MustParseAddr("fd11:2233:4455::20")
+
+	// Case 1: DataOffset == 15 (40 bytes of options).
+	fullOpts := bytes.Repeat([]byte{1}, 40)
+	pktFull := buildIPv6TCPSYN(src, dst, 50001, 443, 0, false, fullOpts, nil)
+	infoFull, err := Parse(pktFull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, mod, err := ClampTCPMSS(pktFull, infoFull, ShapedVQUICBudget, DefaultTUNMTU)
+	if err != nil || mod {
+		t.Fatalf("full DataOffset insert = (%v, %v), want (false, nil)", mod, err)
+	}
+
+	// Case 2: len(pkt)+4 > tunMTU (1278 bytes + 4 = 1282 > 1280).
+	bigPayload := bytes.Repeat([]byte{'A'}, DefaultTUNMTU-40-20-2)
+	pktBig := buildIPv6TCPSYN(src, dst, 50002, 443, 0, false, nil, bigPayload)
+	infoBig, err := Parse(pktBig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, mod, err = ClampTCPMSS(pktBig, infoBig, ShapedVQUICBudget, DefaultTUNMTU)
+	if err != nil || mod {
+		t.Fatalf("MTU exceeded insert = (%v, %v), want (false, nil)", mod, err)
+	}
+}
+
+func TestSynthesizeICMPv4FragNeeded(t *testing.T) {
+	src := netip.MustParseAddr("10.240.0.10")
+	dst := netip.MustParseAddr("10.240.0.20")
+	routerIP := netip.MustParseAddr("10.240.0.1")
+	orig := buildIPv4TCPSYN(src, dst, 12345, 443, 1212, true, false, bytes.Repeat([]byte{0xab}, 1100))
+	origInfo, err := Parse(orig)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var buf [128]byte
+	icmpPkt, err := SynthesizeICMPv4FragNeeded(buf[:0], orig, origInfo, routerIP, ShapedVQUICBudget)
+	if err != nil {
+		t.Fatalf("SynthesizeICMPv4FragNeeded: %v", err)
+	}
+	icmpInfo, err := Parse(icmpPkt)
+	if err != nil {
+		t.Fatalf("Parse(icmpPkt): %v", err)
+	}
+	if icmpInfo.IPVersion != 4 || icmpInfo.Proto != ProtoICMP || icmpInfo.ICMPType != 3 || icmpInfo.ICMPCode != 4 {
+		t.Fatalf("unexpected ICMP info: %+v", icmpInfo)
+	}
+	if icmpInfo.SrcIP != routerIP || icmpInfo.DstIP != src {
+		t.Fatalf("ICMP src/dst = %v -> %v, want %v -> %v", icmpInfo.SrcIP, icmpInfo.DstIP, routerIP, src)
+	}
+	if gotMTU := binary.BigEndian.Uint16(icmpPkt[26:28]); gotMTU != ShapedVQUICBudget {
+		t.Fatalf("Next-Hop MTU = %d, want %d", gotMTU, ShapedVQUICBudget)
+	}
+	// Verify IPv4 and ICMP checksums fold to 0.
+	if c := ComputeChecksum(icmpPkt[:20]); c != 0 {
+		t.Fatalf("IPv4 header checksum invalid: 0x%04x", c)
+	}
+	if c := ComputeChecksum(icmpPkt[20:]); c != 0 {
+		t.Fatalf("ICMP checksum invalid: 0x%04x", c)
+	}
+	// Verify ParseICMPErrorEmbedded recovers the original 5-tuple.
+	emb, ok := ParseICMPErrorEmbedded(icmpPkt, icmpInfo)
+	if !ok {
+		t.Fatal("ParseICMPErrorEmbedded failed")
+	}
+	if emb.SrcIP != src || emb.DstIP != dst || emb.Proto != ProtoTCP || emb.SrcPort != 12345 || emb.DstPort != 443 {
+		t.Fatalf("embedded flow mismatch: %+v", emb)
+	}
+}
+
+func TestFinalizePartialChecksum(t *testing.T) {
+	src := netip.MustParseAddr("10.240.0.10")
+	dst := netip.MustParseAddr("10.240.0.20")
+	pkt := buildIPv4TCPSYN(src, dst, 40000, 443, 1460, true, false, nil)
+	info, err := Parse(pkt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCsum := binary.BigEndian.Uint16(pkt[info.IPHeaderLen+16 : info.IPHeaderLen+18])
+
+	// Replace TCP checksum with uncomplemented pseudo-header sum (as virtio_net_hdr does).
+	phSum := PseudoHeaderSum(src, dst, ProtoTCP, info.TotalLen-info.IPHeaderLen)
+	for (phSum >> 16) != 0 {
+		phSum = (phSum & 0xffff) + (phSum >> 16)
+	}
+	binary.BigEndian.PutUint16(pkt[info.IPHeaderLen+16:info.IPHeaderLen+18], uint16(phSum))
+
+	if err := FinalizePartialChecksum(pkt, uint16(info.IPHeaderLen), 16, false); err != nil {
+		t.Fatalf("FinalizePartialChecksum: %v", err)
+	}
+	gotCsum := binary.BigEndian.Uint16(pkt[info.IPHeaderLen+16 : info.IPHeaderLen+18])
+	if gotCsum != wantCsum {
+		t.Fatalf("finalized checksum = 0x%04x, want 0x%04x", gotCsum, wantCsum)
+	}
+}
+
+func TestParseZeroAllocs(t *testing.T) {
+	src := netip.MustParseAddr("10.240.0.10")
+	dst := netip.MustParseAddr("10.240.0.20")
+	pkt := buildIPv4TCPSYN(src, dst, 40000, 443, 1460, true, false, nil)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		info, err := Parse(pkt)
+		if err != nil || info.DstPort != 443 {
+			t.Fatal("unexpected parse failure")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("Parse allocs = %v, want 0", allocs)
+	}
+}

@@ -1,0 +1,132 @@
+syntax = "proto3";
+
+package ivmesh.v1alpha1;
+
+import "ivmesh/v1alpha1/common.proto";
+import "ivmesh/v1alpha1/policy.proto";
+
+option go_package = "gosuda.org/ivmesh/api/ivmesh/v1alpha1;v1alpha1";
+
+// ReplicaCertBody is the canonical payload signed by the offline Mesh Root CA
+// for either a voting ReplicaSigningCert (can_sign_ca=true) or a StandbyTransportCert.
+message ReplicaCertBody {
+  string mesh_id = 1;
+  bytes replica_id = 2;
+  uint32 sign_suite_id = 3;
+  bytes public_key = 4;
+  bool can_sign_ca = 5;
+  int64 not_before_unix = 6;
+  int64 not_after_unix = 7;
+  uint64 serial = 8;
+}
+
+// SignedReplicaCert binds ReplicaCertBody to a Mesh Root CA signature.
+message SignedReplicaCert {
+  bytes body_bytes = 1;
+  uint32 root_sign_suite_id = 2;
+  bytes root_signature = 3;
+}
+
+// ReplicaTrustBundleBody is the per-mesh Root-signed trust anchor listing active replicas.
+message ReplicaTrustBundleBody {
+  string mesh_id = 1;
+  uint64 root_epoch = 2;
+  uint32 required_quorum = 3;
+  uint32 root_sign_suite_id = 4;
+  bytes root_public_key = 5;
+  repeated SignedReplicaCert active_voting_replica_certs = 6;
+  repeated SignedReplicaCert active_standby_transport_certs = 7;
+  int64 issued_at_unix = 8;
+}
+
+// SignedReplicaTrustBundle carries a monotonic Root-signed replica trust bundle.
+message SignedReplicaTrustBundle {
+  bytes body_bytes = 1;
+  uint32 root_sign_suite_id = 2;
+  bytes root_signature = 3;
+  bytes previous_root_signature = 4;
+}
+
+// NodeCertBody is the canonical payload for a quorum-signed node certificate.
+message NodeCertBody {
+  string mesh_id = 1;
+  bytes node_id = 2;
+  uint32 identity_sign_suite_id = 3;
+  bytes identity_pub_key = 4;
+  bytes ivnp_dest_hash = 5;
+  string mesh_ipv4 = 6;
+  string mesh_ipv6 = 7;
+  repeated string tags = 8;
+  repeated ApprovedRoute approved_routes = 9;
+  int64 not_before_unix = 10;
+  int64 not_after_unix = 11;
+  uint64 serial = 12;
+  uint64 root_epoch = 13;
+  uint64 mesh_revision = 14;
+}
+
+// SignedNodeCert holds a canonical NodeCertBody plus Qr voting replica signatures.
+message SignedNodeCert {
+  bytes body_bytes = 1;
+  repeated QuorumSignature quorum_signatures = 2;
+}
+
+// NodeEndpointsBody is the self-signed IVNP locator record published by each node.
+message NodeEndpointsBody {
+  string mesh_id = 1;
+  bytes node_id = 2;
+  uint64 seq = 3;
+  int64 expires_at_unix = 4;
+  bytes ivnp_router_hash = 5;
+  string ivnp_dest_b32 = 6;
+  bytes ivnp_router_info_wire = 7;
+}
+
+// SignedNodeEndpoints binds NodeEndpointsBody to the node's Cat-5 identity signature.
+message SignedNodeEndpoints {
+  bytes body_bytes = 1;
+  uint32 sign_suite_id = 2;
+  bytes signature = 3;
+}
+
+// RevokedCertEntry records a revoked node certificate serial and its expiry for GC.
+message RevokedCertEntry {
+  uint64 cert_serial = 1;
+  bytes node_id = 2;
+  int64 revoked_at_unix = 3;
+  int64 cert_not_after_unix = 4;
+  string reason = 5;
+}
+
+// CRLBody is the canonical payload for a quorum-signed certificate revocation list.
+message CRLBody {
+  string mesh_id = 1;
+  uint64 crl_epoch = 2;
+  uint64 root_epoch = 3;
+  int64 issued_at_unix = 4;
+  repeated RevokedCertEntry entries = 5;
+  bytes shard_digest_sha512 = 6;
+}
+
+// SignedCRL holds a canonical CRLBody plus Qr voting replica signatures.
+message SignedCRL {
+  bytes body_bytes = 1;
+  repeated QuorumSignature quorum_signatures = 2;
+}
+
+// PolicyEpochBody is the canonical payload for a quorum-signed mesh policy snapshot.
+// Assertions are always stripped before serialization.
+message PolicyEpochBody {
+  string mesh_id = 1;
+  uint64 policy_epoch = 2;
+  uint64 root_epoch = 3;
+  uint64 mesh_revision = 4;
+  int64 issued_at_unix = 5;
+  MeshPolicySpec policy = 6;
+}
+
+// SignedPolicyEpoch holds a canonical PolicyEpochBody plus Qr voting replica signatures.
+message SignedPolicyEpoch {
+  bytes body_bytes = 1;
+  repeated QuorumSignature quorum_signatures = 2;
+}
