@@ -1,12 +1,27 @@
 package cryptokey
 
 import (
+	"encoding/hex"
 	"fmt"
 	"net/netip"
+	"sync/atomic"
 
 	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
 	"gosuda.org/ivmesh/internal/crypto/cert"
 )
+
+var nextCertGen atomic.Uint64
+
+// CloneWithNewCertGen returns a shallow copy of v with a freshly assigned
+// monotonic CertGen so rollback restores never move CertGen backward.
+func (v *PeerCertView) CloneWithNewCertGen() *PeerCertView {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	cp.CertGen = nextCertGen.Add(1)
+	return &cp
+}
 
 // PeerCertViewFromCert converts a verified crypto/cert.NodeCert into a
 // PeerCertView for Ingress Cryptokey Routing.
@@ -19,10 +34,12 @@ func PeerCertViewFromCert(nc *cert.NodeCert) (*PeerCertView, error) {
 		return nil, err
 	}
 	view := &PeerCertView{
-		NodeID:   nc.NodeID,
-		MeshIPv4: v4,
-		MeshIPv6: v6,
-		Tags:     append([]string(nil), nc.Tags...),
+		CertGen:   nextCertGen.Add(1),
+		NodeID:    nc.NodeID,
+		NodeIDHex: hex.EncodeToString(nc.NodeID[:]),
+		MeshIPv4:  v4,
+		MeshIPv6:  v6,
+		Tags:      append([]string(nil), nc.Tags...),
 	}
 	for _, rt := range nc.ApprovedRoutes {
 		if err := appendApprovedRoute(view, rt.Kind, rt.CIDR, rt.NoSNAT, rt.ZoneName); err != nil {
@@ -46,11 +63,13 @@ func PeerCertViewFromProto(body *v1alpha1.NodeCertBody) (*PeerCertView, error) {
 		return nil, err
 	}
 	view := &PeerCertView{
+		CertGen:  nextCertGen.Add(1),
 		MeshIPv4: v4,
 		MeshIPv6: v6,
 		Tags:     append([]string(nil), body.GetTags()...),
 	}
 	copy(view.NodeID[:], body.GetNodeId())
+	view.NodeIDHex = hex.EncodeToString(view.NodeID[:])
 	for _, rt := range body.GetApprovedRoutes() {
 		if rt == nil {
 			continue
@@ -105,16 +124,18 @@ func appendApprovedRoute(view *PeerCertView, kind uint8, cidr string, noSNAT boo
 			return nil
 		}
 		view.ApprovedSubnetRoutes = append(view.ApprovedSubnetRoutes, SubnetRoute{
-			Prefix: pfx,
-			NoSNAT: noSNAT,
+			Prefix:    pfx,
+			PrefixStr: pfx.String(),
+			NoSNAT:    noSNAT,
 		})
 	case 1: // exit node
 		markExitNodePrefix(view, pfx)
 	case 2: // interop zone
 		if pfx.Bits() > 0 && zoneName != "" {
 			view.ApprovedInteropZones = append(view.ApprovedInteropZones, InteropZoneRoute{
-				Name:   zoneName,
-				Prefix: pfx,
+				Name:         zoneName,
+				ZoneSelector: "zone:" + zoneName,
+				Prefix:       pfx,
 			})
 		}
 	}

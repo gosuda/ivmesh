@@ -94,8 +94,8 @@ func MobileRouterLimits() ivnp.RouterLimits {
 // DesktopPacketQueue returns the desktop/server Destination PacketQueueConfig.
 func DesktopPacketQueue() ivnp.PacketQueueConfig {
 	return ivnp.PacketQueueConfig{
-		MaxPackets: 1024,
-		MaxBytes:   4 << 20,
+		MaxPackets: 4096,
+		MaxBytes:   8 << 20,
 	}
 }
 
@@ -124,12 +124,12 @@ func OutboundShardCount(profile ResourceProfile) int {
 }
 
 // CoDelCapacity returns the per-peer bounded CoDel egress queue slot cap:
-// 256 on desktop/server, 32 on mobile.
+// 1024 on desktop/server, 32 on mobile.
 func CoDelCapacity(profile ResourceProfile) int {
 	if profile == ProfileMobile {
 		return 32
 	}
-	return 256
+	return 1024
 }
 
 // DerivePartitionKey derives the 32-byte IVNP Veil PartitionKey as
@@ -293,10 +293,23 @@ func buildIVNPNetworkOptions(opts IVNPOptions, useVTLS, useVQUIC bool) []ivnp.Ne
 		netOpts = append(netOpts, ivnp.WithPeerAddressPolicy(opts.PeerAddressPol))
 	}
 	if useVTLS {
-		netOpts = append(netOpts, ivnp.WithVTLS(buildVeilTransportConfig(opts, opts.VTLSBind, opts.VTLSAdvertised, opts.VTLSSNIs, opts.VTLSFallbackAddr, maxSessions)))
+		netOpts = append(netOpts, ivnp.WithVTLS(buildVeilTransportConfig(opts, veilTransportSpec{
+			bind:        opts.VTLSBind,
+			adv:         opts.VTLSAdvertised,
+			snis:        opts.VTLSSNIs,
+			fallback:    opts.VTLSFallbackAddr,
+			maxSessions: maxSessions,
+		})))
 	}
 	if useVQUIC {
-		netOpts = append(netOpts, ivnp.WithVQUIC(buildVeilTransportConfig(opts, opts.VQUICBind, opts.VQUICAdvertised, opts.VQUICSNIs, opts.VQUICFallbackAddr, maxSessions)))
+		netOpts = append(netOpts, ivnp.WithVQUIC(buildVeilTransportConfig(opts, veilTransportSpec{
+			bind:           opts.VQUICBind,
+			adv:            opts.VQUICAdvertised,
+			snis:           opts.VQUICSNIs,
+			fallback:       opts.VQUICFallbackAddr,
+			maxSessions:    maxSessions,
+			highThroughput: opts.Profile == ProfileDesktop,
+		})))
 	}
 
 	// Order invariant: WithOutboundOnly MUST be placed AFTER WithVTLS/WithVQUIC
@@ -324,31 +337,41 @@ func buildIVNPNetworkOptions(opts IVNPOptions, useVTLS, useVQUIC bool) []ivnp.Ne
 	return netOpts
 }
 
-func buildVeilTransportConfig(opts IVNPOptions, bind, adv netip.AddrPort, snis []string, fallback string, maxSessions int) ivnp.VeilTransportConfig {
+type veilTransportSpec struct {
+	bind           netip.AddrPort
+	adv            netip.AddrPort
+	snis           []string
+	fallback       string
+	maxSessions    int
+	highThroughput bool
+}
+
+func buildVeilTransportConfig(opts IVNPOptions, spec veilTransportSpec) ivnp.VeilTransportConfig {
 	outboundOnly := opts.Mode == ModeClientOutboundOnly
 	var effectiveBind, effectiveAdv netip.AddrPort
 	if !outboundOnly {
-		effectiveBind = bind
+		effectiveBind = spec.bind
 		if !effectiveBind.IsValid() {
-			effectiveBind = defaultBindForAdvertised(adv)
+			effectiveBind = defaultBindForAdvertised(spec.adv)
 		}
-		effectiveAdv = adv
+		effectiveAdv = spec.adv
 	}
 	return ivnp.VeilTransportConfig{
 		Enabled:              true,
 		OutboundOnly:         outboundOnly,
 		Bind:                 effectiveBind,
 		Advertised:           effectiveAdv,
-		MaxSessions:          maxSessions,
+		MaxSessions:          spec.maxSessions,
 		IdleTimeout:          10 * time.Minute,
-		SNIs:                 append([]string(nil), snis...),
+		SNIs:                 append([]string(nil), spec.snis...),
 		SNIClasses:           opts.SNIClasses,
 		DeniedProviders:      opts.DeniedProviders,
 		AllowMITMBypass:      opts.AllowMITMBypass,
 		DisableAutoPin:       opts.DisableAutoPin,
-		FallbackAddr:         fallback,
+		FallbackAddr:         spec.fallback,
 		ShortID:              opts.ShortID,
 		DisableRecordPadding: opts.DisableRecordPadding,
+		HighThroughput:       spec.highThroughput,
 	}
 }
 

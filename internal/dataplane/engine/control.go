@@ -208,7 +208,7 @@ func (e *Engine) handleInboundHandshake(r net.Conn, rawConn net.Conn, peer *peer
 	e.rxMu.Unlock()
 	defer func() {
 		e.rxMu.Lock()
-		delete(e.pendingRx, localSessionID)
+		e.deletePendingRxLocked(localSessionID)
 		e.rxMu.Unlock()
 	}()
 
@@ -261,7 +261,7 @@ func (e *Engine) handleInboundRekey(r net.Conn, peer *peerEntry) error {
 	e.rxMu.Unlock()
 	defer func() {
 		e.rxMu.Lock()
-		delete(e.pendingRx, newSessionID)
+		e.deletePendingRxLocked(newSessionID)
 		e.rxMu.Unlock()
 	}()
 
@@ -338,8 +338,7 @@ func (e *Engine) maybeStartHandshake(peer *peerEntry) {
 		return
 	}
 	if peer.active != nil {
-		expired = peer.active
-		peer.active = nil
+		expired = clearPeerActiveLocked(peer)
 	}
 	peer.handshaking = true
 	peer.mu.Unlock()
@@ -535,6 +534,7 @@ func (e *Engine) performOutboundRekeyLockedFlag(ctx context.Context, peer *peerE
 func clearPendingRekeyLocked(peer *peerEntry) {
 	peer.pendingRekey = nil
 	peer.pendingRekeyBase = nil
+	peer.pendingRekeyPtr.Store(nil)
 	if peer.pendingRekeyTimer != nil {
 		peer.pendingRekeyTimer.Stop()
 		peer.pendingRekeyTimer = nil
@@ -564,31 +564,43 @@ func updatePeerCertLocked(peer *peerEntry, peerCert *cert.NodeCert) bool {
 	return prevCert == nil || prevCert.Serial != peerCert.Serial || prevCert.KeyEpoch != peerCert.KeyEpoch
 }
 
-func (e *Engine) registerRxAndPopEarly(idx uint32, binding rxBinding, oldToDelete *handshake.SessionState) [][]byte {
+func (e *Engine) detachPendingRxFrames(idx uint32) [][]byte {
 	e.rxMu.Lock()
 	defer e.rxMu.Unlock()
-	if oldToDelete != nil && oldToDelete.Cipher != nil {
-		if cur, ok := e.rxSessions[oldToDelete.Cipher.LocalRxIndex()]; ok && cur.state == oldToDelete {
-			delete(e.rxSessions, oldToDelete.Cipher.LocalRxIndex())
-		}
+	pbuf, ok := e.pendingRx[idx]
+	if !ok || len(pbuf.frames) == 0 {
+		return nil
 	}
-	e.rxSessions[idx] = binding
-	var earlyFrames [][]byte
-	if pbuf, ok := e.pendingRx[idx]; ok {
-		earlyFrames = pbuf.frames
-		delete(e.pendingRx, idx)
-	}
-	return earlyFrames
+	frames := pbuf.frames
+	pbuf.frames = nil
+	return frames
 }
 
-func (e *Engine) replayEarlyFrames(destHash ivnp.Hash, earlyFrames [][]byte) {
+func (e *Engine) popAndDeletePendingRxLocked(idx uint32) [][]byte {
+	pbuf, ok := e.pendingRx[idx]
+	if !ok {
+		return nil
+	}
+	frames := pbuf.frames
+	pbuf.frames = nil
+	delete(e.pendingRx, idx)
+	return frames
+}
+
+func (e *Engine) replayEarlyFramesWithBinding(binding rxBinding, earlyFrames [][]byte) {
 	if len(earlyFrames) == 0 {
 		return
 	}
 	ptBuf := make([]byte, 4096)
 	outBuf := make([]byte, device.Headroom+4096+device.Tailroom)
+	var writeBatch [1][]byte
+	defer func() {
+		clearRawFrames(earlyFrames)
+		clear(ptBuf)
+		clear(outBuf)
+	}()
 	for _, frame := range earlyFrames {
-		e.processInboundRaw(destHash, frame, ptBuf, outBuf)
+		e.processInboundWithBinding(binding, frame, ptBuf, outBuf, &writeBatch)
 	}
 }
 
@@ -596,7 +608,11 @@ func (e *Engine) installProvisionalRekey(peer *peerEntry, base *handshake.Sessio
 	if provisional == nil || provisional.Cipher == nil {
 		return
 	}
+	newIdx := provisional.Cipher.LocalRxIndex()
 	if e.ctx.Err() != nil {
+		e.rxMu.Lock()
+		e.deletePendingRxLocked(newIdx)
+		e.rxMu.Unlock()
 		provisional.Clear()
 		return
 	}
@@ -605,6 +621,9 @@ func (e *Engine) installProvisionalRekey(peer *peerEntry, base *handshake.Sessio
 	peer.mu.Lock()
 	if peer.revoked || e.ctx.Err() != nil || peer.active != base {
 		peer.mu.Unlock()
+		e.rxMu.Lock()
+		e.deletePendingRxLocked(newIdx)
+		e.rxMu.Unlock()
 		provisional.Clear()
 		return
 	}
@@ -612,19 +631,43 @@ func (e *Engine) installProvisionalRekey(peer *peerEntry, base *handshake.Sessio
 		oldPending = peer.pendingRekey
 	}
 	clearPendingRekeyLocked(peer)
-	peer.pendingRekey = provisional
-	peer.pendingRekeyBase = base
+	setPeerPendingRekeyLocked(peer, provisional, base)
 	peer.pendingRekeyTimer = time.AfterFunc(envelope.RekeyOverlapTime, func() {
 		e.expirePendingRekey(peer, provisional)
 	})
 	peer.mu.Unlock()
 
-	newIdx := provisional.Cipher.LocalRxIndex()
-	earlyFrames := e.registerRxAndPopEarly(newIdx, rxBinding{peer: peer, state: provisional, provisional: true}, oldPending)
 	if oldPending != nil {
-		oldPending.Clear()
+		e.removeRxSessionAndClear(oldPending)
 	}
-	e.replayEarlyFrames(peer.destHash, earlyFrames)
+
+	binding := rxBinding{peer: peer, state: provisional, provisional: true}
+
+	// Step 2: detach earlyFrames while keeping pendingRx[newIdx] alive for stragglers,
+	// and replay them directly with binding (preserving order before publishing rxSessions).
+	earlyFrames := e.detachPendingRxFrames(newIdx)
+	e.replayEarlyFramesWithBinding(binding, earlyFrames)
+
+	// Step 3: re-acquire rxMu without nested peer.mu, pop stragglers, delete
+	// pendingRx[newIdx], and re-verify linearizable atomic peer state.
+	e.rxMu.Lock()
+	stragglers := e.popAndDeletePendingRxLocked(newIdx)
+	curActive := peer.activePtr.Load()
+	curPending := peer.pendingRekeyPtr.Load()
+	if peer.revokedFlag.Load() || e.ctx.Err() != nil || (curActive != provisional && curPending != provisional) {
+		e.rxMu.Unlock()
+		clearRawFrames(stragglers)
+		return
+	}
+	if curActive == provisional {
+		// Promoted to active during Step 2 replay: publish non-provisional binding.
+		binding.provisional = false
+	}
+	e.rxSessions[newIdx] = binding
+	e.publishRxSessionsLocked()
+	e.rxMu.Unlock()
+
+	e.replayEarlyFramesWithBinding(binding, stragglers)
 }
 
 func (e *Engine) promoteProvisionalRekey(peer *peerEntry, target *handshake.SessionState) bool {
@@ -644,13 +687,14 @@ func (e *Engine) promoteProvisionalRekey(peer *peerEntry, target *handshake.Sess
 	if cur, ok := e.rxSessions[idx]; ok && cur.state == target {
 		cur.provisional = false
 		e.rxSessions[idx] = cur
+		e.publishRxSessionsLocked()
 	}
 	e.rxMu.Unlock()
 
 	if certUpdated {
-		e.peersMu.RLock()
+		e.peersMu.Lock()
 		e.rebuildRouteTableLocked()
-		e.peersMu.RUnlock()
+		e.peersMu.Unlock()
 	}
 	if immediateWipe != nil {
 		e.removeRxSessionAndClear(immediateWipe)
@@ -680,8 +724,8 @@ func (e *Engine) commitProvisionalPeerState(peer *peerEntry, target *handshake.S
 		peer.prevTimer.Stop()
 		peer.prevTimer = nil
 	}
-	peer.active = target
-	peer.lastActivity = e.nowTime()
+	setPeerActiveLocked(peer, target)
+	setPeerLastActivity(peer, e.nowTime())
 	e.rotateActiveToPrevLocked(peer, oldActive)
 	certUpdated := updatePeerCertLocked(peer, target.PeerCert)
 	peer.mu.Unlock()
@@ -717,7 +761,17 @@ type installSessionResult struct {
 }
 
 func (e *Engine) installSession(peer *peerEntry, next *handshake.SessionState, ctrlStream net.Conn, isRekey bool, expectedPrev *handshake.SessionState) bool {
+	if next == nil || next.Cipher == nil {
+		if ctrlStream != nil {
+			_ = ctrlStream.Close()
+		}
+		return false
+	}
+	newIdx := next.Cipher.LocalRxIndex()
 	if e.ctx.Err() != nil {
+		e.rxMu.Lock()
+		e.deletePendingRxLocked(newIdx)
+		e.rxMu.Unlock()
 		next.Clear()
 		if ctrlStream != nil {
 			_ = ctrlStream.Close()
@@ -725,13 +779,14 @@ func (e *Engine) installSession(peer *peerEntry, next *handshake.SessionState, c
 		return false
 	}
 
-	// Register new rxIndex first so inbound packets on new session work immediately,
-	// and pop any early frames buffered during responder HandshakeCommit verification.
-	earlyFrames := e.registerRxAndPopEarly(next.Cipher.LocalRxIndex(), rxBinding{peer: peer, state: next}, nil)
-
+	// Step 1: swapPeerSessionState FIRST while keeping pendingRx[newIdx] alive
+	// so live datagrams arriving during the swap are buffered instead of dropped.
 	res := e.swapPeerSessionState(peer, next, ctrlStream, isRekey, expectedPrev)
 	if !res.installed {
-		e.removeRxSessionAndClear(next)
+		e.rxMu.Lock()
+		e.deletePendingRxLocked(newIdx)
+		e.rxMu.Unlock()
+		next.Clear()
 		if ctrlStream != nil {
 			_ = ctrlStream.Close()
 		}
@@ -741,9 +796,9 @@ func (e *Engine) installSession(peer *peerEntry, next *handshake.SessionState, c
 		_ = res.replacedStream.Close()
 	}
 	if res.certUpdated {
-		e.peersMu.RLock()
+		e.peersMu.Lock()
 		e.rebuildRouteTableLocked()
-		e.peersMu.RUnlock()
+		e.peersMu.Unlock()
 	}
 	if res.immediateWipe != nil {
 		e.removeRxSessionAndClear(res.immediateWipe)
@@ -752,11 +807,44 @@ func (e *Engine) installSession(peer *peerEntry, next *handshake.SessionState, c
 		e.removeRxSessionAndClear(res.supersededPending)
 	}
 
+	binding := rxBinding{peer: peer, state: next}
+
+	// Step 2: detach earlyFrames (keeping pendingRx[newIdx] alive with frames=nil)
+	// and replay them directly with binding before exposing rxSessions[newIdx].
+	earlyFrames := e.detachPendingRxFrames(newIdx)
+	e.replayEarlyFramesWithBinding(binding, earlyFrames)
+
+	// Step 3: re-acquire rxMu without nested peer.mu, pop stragglers, delete
+	// pendingRx[newIdx], and re-verify linearizable atomic peer state.
+	e.rxMu.Lock()
+	stragglers := e.popAndDeletePendingRxLocked(newIdx)
+	if peer.revokedFlag.Load() || e.ctx.Err() != nil || peer.activePtr.Load() != next {
+		e.rxMu.Unlock()
+		clearRawFrames(stragglers)
+		detachAndCloseCtrlStream(peer, ctrlStream)
+		return false
+	}
+	e.rxSessions[newIdx] = binding
+	e.publishRxSessionsLocked()
+	e.rxMu.Unlock()
+
+	e.replayEarlyFramesWithBinding(binding, stragglers)
+
 	// Flush any pre-handshake staged packets into the peer's CoDel egress queue.
 	e.flushStagedToEgress(peer)
-	// Replay any early frames buffered while verifying HandshakeCommit.
-	e.replayEarlyFrames(peer.destHash, earlyFrames)
 	return true
+}
+
+func detachAndCloseCtrlStream(peer *peerEntry, ctrlStream net.Conn) {
+	if ctrlStream == nil {
+		return
+	}
+	peer.mu.Lock()
+	if peer.ctrlStream == ctrlStream {
+		peer.ctrlStream = nil
+	}
+	peer.mu.Unlock()
+	_ = ctrlStream.Close()
 }
 
 func (e *Engine) swapPeerSessionState(peer *peerEntry, next *handshake.SessionState, ctrlStream net.Conn, isRekey bool, expectedPrev *handshake.SessionState) installSessionResult {
@@ -782,8 +870,8 @@ func (e *Engine) swapPeerSessionState(peer *peerEntry, next *handshake.SessionSt
 	}
 	clearPendingRekeyLocked(peer)
 
-	peer.active = next
-	peer.lastActivity = e.nowTime()
+	setPeerActiveLocked(peer, next)
+	setPeerLastActivity(peer, e.nowTime())
 	if ctrlStream != nil {
 		if peer.ctrlStream != nil && peer.ctrlStream != ctrlStream {
 			res.replacedStream = peer.ctrlStream

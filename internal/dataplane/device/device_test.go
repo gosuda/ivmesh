@@ -6,8 +6,13 @@ import (
 	"errors"
 	"io"
 	"net/netip"
+	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.zx2c4.com/wireguard/tun"
 
 	"gosuda.org/ivmesh/internal/dataplane/l3"
 )
@@ -226,4 +231,126 @@ func TestNetstackDeviceRejectsZonedIPv6BeforeFilter(t *testing.T) {
 	if filterCalled {
 		t.Fatal("PreConnectFilter should not be invoked for zoned IPv6 addresses")
 	}
+}
+
+type raceCheckTUNDevice struct {
+	name      string
+	mtu       int
+	batchSize int
+	events    chan tun.Event
+	// unsyncWrites is deliberately non-atomic so -race catches unsynchronized Write calls.
+	unsyncWrites int
+	totalPackets atomic.Int64
+}
+
+func (d *raceCheckTUNDevice) File() *os.File                         { return nil }
+func (d *raceCheckTUNDevice) Read([][]byte, []int, int) (int, error) { return 0, ErrClosed }
+func (d *raceCheckTUNDevice) Write(bufs [][]byte, _ int) (int, error) {
+	d.unsyncWrites++
+	d.totalPackets.Add(int64(len(bufs)))
+	return len(bufs), nil
+}
+func (d *raceCheckTUNDevice) MTU() (int, error)        { return d.mtu, nil }
+func (d *raceCheckTUNDevice) Name() (string, error)    { return d.name, nil }
+func (d *raceCheckTUNDevice) Events() <-chan tun.Event { return d.events }
+func (d *raceCheckTUNDevice) Close() error             { return nil }
+func (d *raceCheckTUNDevice) BatchSize() int           { return d.batchSize }
+
+func TestPacketDeviceConcurrentWriteBatch(t *testing.T) {
+	makeIPv4Buf := func(seq byte) []byte {
+		b := make([]byte, Headroom+20)
+		b[Headroom] = 0x45
+		b[Headroom+3] = 20
+		b[Headroom+12] = 10
+		b[Headroom+15] = 1
+		b[Headroom+16] = 10
+		b[Headroom+19] = seq
+		return b
+	}
+
+	const writers = 4
+	const iters = 32
+
+	t.Run("KernelTUN", func(t *testing.T) {
+		raw := &raceCheckTUNDevice{
+			name:      "mock-tun0",
+			mtu:       l3.DefaultTUNMTU,
+			batchSize: 64,
+			events:    make(chan tun.Event),
+		}
+		kt, err := WrapTUNDevice(raw)
+		if err != nil {
+			t.Fatalf("WrapTUNDevice: %v", err)
+		}
+		defer kt.Close()
+
+		var wg sync.WaitGroup
+		for w := range writers {
+			wg.Go(func() {
+				for i := range iters {
+					bufs := [][]byte{makeIPv4Buf(byte(w + i))}
+					if n, err := kt.WriteBatch(bufs, Headroom); err != nil || n != 1 {
+						t.Errorf("KernelTUN.WriteBatch = (%d, %v)", n, err)
+					}
+				}
+			})
+		}
+		wg.Wait()
+		if got := raw.totalPackets.Load(); got != writers*iters {
+			t.Fatalf("KernelTUN totalPackets = %d, want %d", got, writers*iters)
+		}
+	})
+
+	t.Run("ChannelPacketDevice", func(t *testing.T) {
+		dev := NewChannelPacketDevice("sim-conc", l3.DefaultTUNMTU, writers*iters*2, 16)
+		defer dev.Close()
+
+		var wg sync.WaitGroup
+		for w := range writers {
+			wg.Go(func() {
+				for i := range iters {
+					bufs := [][]byte{makeIPv4Buf(byte(w + i))}
+					if n, err := dev.WriteBatch(bufs, Headroom); err != nil || n != 1 {
+						t.Errorf("ChannelPacketDevice.WriteBatch = (%d, %v)", n, err)
+					}
+				}
+			})
+		}
+		wg.Wait()
+		received := 0
+		for {
+			if _, ok := dev.TryReceiveInbound(); !ok {
+				break
+			}
+			received++
+		}
+		if received != writers*iters {
+			t.Fatalf("ChannelPacketDevice received = %d, want %d", received, writers*iters)
+		}
+	})
+
+	t.Run("NetstackDevice", func(t *testing.T) {
+		dev, err := NewNetstackDevice(NetstackConfig{
+			Name:      "ns-conc",
+			MTU:       l3.DefaultTUNMTU,
+			LocalIPv4: netip.MustParseAddr("10.240.0.10"),
+		})
+		if err != nil {
+			t.Fatalf("NewNetstackDevice: %v", err)
+		}
+		defer dev.Close()
+
+		var wg sync.WaitGroup
+		for w := range writers {
+			wg.Go(func() {
+				for i := range iters {
+					bufs := [][]byte{makeIPv4Buf(byte(w + i))}
+					if n, err := dev.WriteBatch(bufs, Headroom); err != nil || n != 1 {
+						t.Errorf("NetstackDevice.WriteBatch = (%d, %v)", n, err)
+					}
+				}
+			})
+		}
+		wg.Wait()
+	})
 }

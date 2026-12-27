@@ -48,7 +48,8 @@ type PacketDevice interface {
 	ReadBatch(bufs [][]byte, sizes []int, offset int) (n int, err error)
 
 	// WriteBatch injects len(bufs) raw IPv4/IPv6 packets where each bufs[i]
-	// contains the packet bytes at bufs[i][offset:].
+	// contains the packet bytes at bufs[i][offset:]. Implementations must be
+	// safe for concurrent use by multiple goroutines.
 	WriteBatch(bufs [][]byte, offset int) (n int, err error)
 
 	// MTU returns the configured L3 MTU of the device.
@@ -62,6 +63,15 @@ type PacketDevice interface {
 
 	// Close shuts down the device and unblocks any pending ReadBatch calls.
 	Close() error
+}
+
+// GROCapableDevice is optionally implemented by PacketDevice backends that
+// coalesce receive-side TCP segments in-place inside WriteBatch (such as Linux
+// wireguard/tun with IFF_VNET_HDR). GROBufferSize returns the minimum
+// per-packet buffer size (including Headroom and Tailroom) needed to hold a
+// coalesced super-packet, or 0 when GRO coalescing is inactive.
+type GROCapableDevice interface {
+	GROBufferSize() int
 }
 
 // AllocPacketBuf allocates a single packet buffer with Headroom + mtu + Tailroom capacity.

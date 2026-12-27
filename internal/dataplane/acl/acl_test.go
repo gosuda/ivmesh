@@ -356,3 +356,98 @@ func TestIPv4MappedIPv6PrefixNormalizationAndRejection(t *testing.T) {
 		t.Fatal("expected compile error for ambiguous IPv4-mapped IPv6 prefix with bits < 96")
 	}
 }
+
+func TestConnTrackForwardFastPathEpochInvalidationAndICMPGates(t *testing.T) {
+	allowPol, err := Compile(PolicySpec{
+		DefaultAction: ActionDeny,
+		Rules: []RuleSpec{{
+			ID:     "allow-tcp-443",
+			Src:    []string{"tag:client"},
+			Dst:    []string{"tag:server"},
+			Proto:  "tcp",
+			Ports:  []string{"443"},
+			Action: ActionAllow,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	denyPol := DefaultDenyPolicy()
+	ct := NewConnTrack(64)
+
+	clientIP := netip.MustParseAddr("10.240.0.10")
+	serverIP := netip.MustParseAddr("10.240.0.20")
+	clientP := Principal{IP: clientIP, Tags: []string{"tag:client"}}
+	serverP := Principal{IP: serverIP, Tags: []string{"tag:server"}}
+	owner := OwnerBinding{PeerNodeID: [16]byte{0x11}}
+	pkt, info := makeTCPPacket(clientIP, serverIP, 55001, 443, l3.TCPFlagSYN)
+
+	// First packet misses forward cache, evaluates ACL, and records epoch (1, 1, 1).
+	dec1 := CheckOutboundPreFilter(allowPol, ct, PacketCheck{
+		Owner: owner, Src: clientP, Dst: serverP, Pkt: pkt, Info: info,
+		PolicyEpoch: 1, LocalCtxGen: 1, CertOrRouteGen: 1,
+	})
+	if !dec1.Allowed || dec1.FromConnTrack {
+		t.Fatalf("first packet should evaluate ACL: %+v", dec1)
+	}
+
+	// Second packet with matching epochs hits forward fast path without policy.Evaluate.
+	pkt2, info2 := makeTCPPacket(clientIP, serverIP, 55001, 443, l3.TCPFlagACK)
+	dec2 := CheckOutboundPreFilter(denyPol, ct, PacketCheck{
+		Owner: owner, Src: clientP, Dst: serverP, Pkt: pkt2, Info: info2,
+		PolicyEpoch: 1, LocalCtxGen: 1, CertOrRouteGen: 1,
+	})
+	if !dec2.Allowed || !dec2.FromConnTrack || dec2.MatchedRuleID != "conntrack-outbound-forward" {
+		t.Fatalf("expected forward fast-path hit, got %+v", dec2)
+	}
+
+	// Bumping PolicyEpoch forces re-evaluation and removes stale entry on deny so MatchReturn is also gone.
+	dec3 := CheckOutboundPreFilter(denyPol, ct, PacketCheck{
+		Owner: owner, Src: clientP, Dst: serverP, Pkt: pkt2, Info: info2,
+		PolicyEpoch: 2, LocalCtxGen: 1, CertOrRouteGen: 1,
+	})
+	if dec3.Allowed {
+		t.Fatalf("expected policy epoch bump to deny: %+v", dec3)
+	}
+	retPkt, retInfo := makeTCPPacket(serverIP, clientIP, 443, 55001, l3.TCPFlagACK)
+	if ct.MatchReturn(DirOutbound, owner, retPkt, retInfo) {
+		t.Fatal("stale ConnTrack entry survived policy deny; MatchReturn should be false")
+	}
+
+	// Echo ID=0 is trackable, while non-Echo ICMP with ICMPID=0 must not match Echo ID=0 in MatchReturn or MatchForward.
+	echoInfo := l3.PacketInfo{
+		IPVersion: 4, SrcIP: clientIP, DstIP: serverIP,
+		Proto: l3.ProtoICMP, ICMPType: 8, ICMPID: 0,
+	}
+	ct.RecordOrRefresh(DirOutbound, owner, echoInfo, EpochStamp{Policy: 3, LocalCtx: 1, CertOrRoute: 1})
+	echoReply := l3.PacketInfo{
+		IPVersion: 4, SrcIP: serverIP, DstIP: clientIP,
+		Proto: l3.ProtoICMP, ICMPType: 0, ICMPID: 0,
+	}
+	if !ct.MatchReturn(DirOutbound, owner, nil, echoReply) {
+		t.Fatal("valid ICMP Echo Reply with ID=0 should match")
+	}
+	nonEchoReturn := l3.PacketInfo{
+		IPVersion: 4, SrcIP: serverIP, DstIP: clientIP,
+		Proto: l3.ProtoICMP, ICMPType: 13, ICMPID: 0, // Timestamp request (non-Echo)
+	}
+	if ct.MatchReturn(DirOutbound, owner, nil, nonEchoReturn) {
+		t.Fatal("non-Echo ICMP with ICMPID=0 matched active Echo ID=0 flow in MatchReturn")
+	}
+	nonEchoFwd := l3.PacketInfo{
+		IPVersion: 4, SrcIP: clientIP, DstIP: serverIP,
+		Proto: l3.ProtoICMP, ICMPType: 13, ICMPID: 0,
+	}
+	if mr, mf, _ := ct.MatchReturnOrForward(DirInbound, owner, nil, nonEchoFwd, EpochStamp{Policy: 3, LocalCtx: 1, CertOrRoute: 1}); mr || mf {
+		t.Fatal("non-Echo ICMP matched in MatchReturnOrForward")
+	}
+
+	// Non-initial fragments must never be recorded or matched on forward fast path.
+	fragInfo := info2
+	fragInfo.IsFragment = true
+	fragInfo.FragOffset = 185
+	ct.RecordOrRefresh(DirOutbound, owner, fragInfo, EpochStamp{Policy: 4, LocalCtx: 1, CertOrRoute: 1})
+	if mr, mf, _ := ct.MatchReturnOrForward(DirInbound, owner, nil, fragInfo, EpochStamp{Policy: 4, LocalCtx: 1, CertOrRoute: 1}); mr || mf {
+		t.Fatal("non-initial fragment should never match ConnTrack")
+	}
+}

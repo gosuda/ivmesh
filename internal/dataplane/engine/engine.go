@@ -2,17 +2,18 @@ package engine
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/cpu"
 	"gosuda.org/ivnp"
 
 	"gosuda.org/ivmesh/internal/crypto/cert"
@@ -114,9 +115,30 @@ const (
 	// shardCtrlQueueCap bounds queued PingProbe datagrams per outbound shard.
 	shardCtrlQueueCap = 64
 
-	// outboundBatchSize caps packets dequeued per peer per shard turn.
-	outboundBatchSize = 8
+	// outboundBatchSizeDesktop and outboundBatchSizeMobile cap packets dequeued
+	// per peer per shard turn.
+	outboundBatchSizeDesktop = 16
+	outboundBatchSizeMobile  = 8
+
+	// inboundBatchSizeDesktop and inboundBatchSizeMobile cap packets read per
+	// ReadBatchAddr call on the inbound :1 PacketConn.
+	inboundBatchSizeDesktop = 64
+	inboundBatchSizeMobile  = 16
 )
+
+func outboundBatchSizeFor(profile ResourceProfile) int {
+	if profile == ProfileMobile {
+		return outboundBatchSizeMobile
+	}
+	return outboundBatchSizeDesktop
+}
+
+func inboundBatchSizeFor(profile ResourceProfile) int {
+	if profile == ProfileMobile {
+		return inboundBatchSizeMobile
+	}
+	return inboundBatchSizeDesktop
+}
 
 type peerEntry struct {
 	nodeID        [16]byte
@@ -150,12 +172,45 @@ type peerEntry struct {
 	rekeyCancel       context.CancelFunc
 	routePrepping     bool
 	revoked           bool
-	lastActivity      time.Time
 
-	txPackets atomic.Uint64
-	rxPackets atomic.Uint64
-	txBytes   atomic.Uint64
-	rxBytes   atomic.Uint64
+	activePtr       atomic.Pointer[handshake.SessionState]
+	pendingRekeyPtr atomic.Pointer[handshake.SessionState]
+	revokedFlag     atomic.Bool
+
+	_                cpu.CacheLinePad
+	txPackets        atomic.Uint64
+	txBytes          atomic.Uint64
+	_                cpu.CacheLinePad
+	rxPackets        atomic.Uint64
+	rxBytes          atomic.Uint64
+	lastActivityNano atomic.Int64
+	_                cpu.CacheLinePad
+}
+
+func setPeerActiveLocked(p *peerEntry, next *handshake.SessionState) {
+	p.active = next
+	p.activePtr.Store(next)
+}
+
+func clearPeerActiveLocked(p *peerEntry) *handshake.SessionState {
+	old := p.active
+	p.active = nil
+	p.activePtr.Store(nil)
+	return old
+}
+
+func setPeerPendingRekeyLocked(p *peerEntry, provisional, base *handshake.SessionState) {
+	p.pendingRekey = provisional
+	p.pendingRekeyBase = base
+	p.pendingRekeyPtr.Store(provisional)
+}
+
+func setPeerLastActivity(p *peerEntry, now time.Time) {
+	if now.IsZero() {
+		p.lastActivityNano.Store(0)
+		return
+	}
+	p.lastActivityNano.Store(now.UnixNano())
 }
 
 type rxBinding struct {
@@ -198,23 +253,36 @@ type outboundShard struct {
 }
 
 type subnetRouteEntry struct {
-	prefix netip.Prefix
-	peer   *peerEntry
-	noSNAT bool
+	prefix    netip.Prefix
+	prefixStr string
+	peer      *peerEntry
+	noSNAT    bool
 }
 
 type interopRouteEntry struct {
-	name   string
-	prefix netip.Prefix
-	peer   *peerEntry
+	name         string
+	zoneSelector string
+	prefix       netip.Prefix
+	peer         *peerEntry
 }
 
 type routeTable struct {
+	epoch    uint64
 	byIP     map[netip.Addr]*peerEntry
 	subnets  []subnetRouteEntry
 	interops []interopRouteEntry
 	exitV4   *peerEntry
 	exitV6   *peerEntry
+}
+
+type policySnapshot struct {
+	policy *acl.CompiledPolicy
+	epoch  uint64
+}
+
+type localCtxSnapshot struct {
+	ctx cryptokey.LocalContext
+	gen uint64
 }
 
 type pingWaiter struct {
@@ -237,8 +305,12 @@ type Engine struct {
 	cryptoRtr *cryptokey.Router
 	connTrack *acl.ConnTrack
 
-	policyPtr   atomic.Pointer[acl.CompiledPolicy]
-	localCtxPtr atomic.Pointer[cryptokey.LocalContext]
+	policyMu    sync.Mutex
+	policyEpoch uint64
+	policyPtr   atomic.Pointer[policySnapshot]
+	localCtxGen uint64
+	localCtxPtr atomic.Pointer[localCtxSnapshot]
+	routesEpoch uint64
 	routesPtr   atomic.Pointer[routeTable]
 	crlPtr      atomic.Pointer[cert.CRL]
 
@@ -249,9 +321,10 @@ type Engine struct {
 	revokedIDs map[[16]byte]struct{}
 	revokedRtr map[ivnp.Hash]struct{}
 
-	rxMu       sync.RWMutex
-	rxSessions map[uint32]rxBinding
-	pendingRx  map[uint32]*pendingRxBuffer
+	rxMu           sync.RWMutex
+	rxSessions     map[uint32]rxBinding
+	rxSessionsSnap atomic.Pointer[map[uint32]rxBinding]
+	pendingRx      map[uint32]*pendingRxBuffer
 
 	pingMu       sync.Mutex
 	pendingPings map[uint64]pingWaiter
@@ -357,8 +430,7 @@ func buildEngineLocalContext(cfg EngineConfig) cryptokey.LocalContext {
 	if len(localCtx.LocalTags) == 0 && len(localCert.Tags) > 0 {
 		localCtx.LocalTags = append([]string(nil), localCert.Tags...)
 	}
-	localCtx.LocalNodeIDHex = hex.EncodeToString(localCtx.LocalNodeID[:])
-	return localCtx
+	return cryptokey.PrepareLocalContext(localCtx)
 }
 
 func newBaseEngine(ctx context.Context, cfg EngineConfig, logger *slog.Logger, tunMTU int, localCtx cryptokey.LocalContext) *Engine {
@@ -393,13 +465,18 @@ func newBaseEngine(ctx context.Context, cfg EngineConfig, logger *slog.Logger, t
 			e.pinned[h] = struct{}{}
 		}
 	}
-	if cfg.Policy != nil {
-		e.policyPtr.Store(cfg.Policy)
-	} else {
-		e.policyPtr.Store(acl.DefaultDenyPolicy())
+	e.policyEpoch = 1
+	pol := cfg.Policy
+	if pol == nil {
+		pol = acl.DefaultDenyPolicy()
 	}
-	e.localCtxPtr.Store(&localCtx)
-	e.routesPtr.Store(&routeTable{byIP: make(map[netip.Addr]*peerEntry)})
+	e.policyPtr.Store(&policySnapshot{policy: pol, epoch: e.policyEpoch})
+	e.localCtxGen = 1
+	e.localCtxPtr.Store(&localCtxSnapshot{ctx: localCtx, gen: e.localCtxGen})
+	e.routesEpoch = 1
+	e.routesPtr.Store(&routeTable{epoch: e.routesEpoch, byIP: make(map[netip.Addr]*peerEntry)})
+	emptyRx := make(map[uint32]rxBinding)
+	e.rxSessionsSnap.Store(&emptyRx)
 	if cfg.Handshake.CRL != nil {
 		e.crlPtr.Store(cfg.Handshake.CRL)
 	}
@@ -508,19 +585,22 @@ func (e *Engine) SetPolicy(p *acl.CompiledPolicy) {
 	if p == nil {
 		p = acl.DefaultDenyPolicy()
 	}
-	e.policyPtr.Store(p)
+	e.policyMu.Lock()
+	e.policyEpoch++
+	e.policyPtr.Store(&policySnapshot{policy: p, epoch: e.policyEpoch})
+	e.policyMu.Unlock()
 }
 
 // UpdateLocalContext atomically replaces the local cryptokey routing context
 // (e.g., when changing ActiveExitNodeID or locally approved routes) and rebuilds
 // the lock-free route table.
 func (e *Engine) UpdateLocalContext(lc cryptokey.LocalContext) {
-	cp := lc
-	cp.LocalNodeIDHex = hex.EncodeToString(cp.LocalNodeID[:])
-	e.localCtxPtr.Store(&cp)
-	e.peersMu.RLock()
+	prepared := cryptokey.PrepareLocalContext(lc)
+	e.peersMu.Lock()
+	e.localCtxGen++
+	e.localCtxPtr.Store(&localCtxSnapshot{ctx: prepared, gen: e.localCtxGen})
 	e.rebuildRouteTableLocked()
-	e.peersMu.RUnlock()
+	e.peersMu.Unlock()
 }
 
 // Stats returns a snapshot of aggregate engine counters.
@@ -660,19 +740,26 @@ func (e *Engine) wipeAllPeerSessions() {
 
 func wipePeerEntry(p *peerEntry) {
 	p.mu.Lock()
+	var toClose []net.Conn
 	if p.ctrlStream != nil {
-		_ = p.ctrlStream.Close()
+		toClose = append(toClose, p.ctrlStream)
 		p.ctrlStream = nil
 	}
-	for _, cs := range p.ctrlStreams {
-		if cs != nil {
-			_ = cs.Close()
-		}
-	}
+	toClose = append(toClose, p.ctrlStreams...)
 	p.ctrlStreams = nil
 	stopPeerTimersLocked(p)
-	clearPeerSessionsLocked(p)
+	toClear := detachPeerSessionsLocked(p)
 	p.mu.Unlock()
+	for _, c := range toClose {
+		if c != nil {
+			_ = c.Close()
+		}
+	}
+	for _, s := range toClear {
+		if s != nil {
+			s.Clear()
+		}
+	}
 	p.egress.Drain()
 	p.staging.FlushAll()
 }
@@ -688,32 +775,53 @@ func stopPeerTimersLocked(p *peerEntry) {
 	}
 }
 
-func clearPeerSessionsLocked(p *peerEntry) {
-	if p.active != nil {
-		p.active.Clear()
-		p.active = nil
+func detachPeerSessionsLocked(p *peerEntry) [3]*handshake.SessionState {
+	var out [3]*handshake.SessionState
+	out[0] = clearPeerActiveLocked(p)
+	out[1] = p.prev
+	p.prev = nil
+	out[2] = p.pendingRekey
+	clearPendingRekeyLocked(p)
+	return out
+}
+
+func (e *Engine) publishRxSessionsLocked() {
+	snap := make(map[uint32]rxBinding, len(e.rxSessions))
+	maps.Copy(snap, e.rxSessions)
+	e.rxSessionsSnap.Store(&snap)
+}
+
+func (e *Engine) deletePendingRxLocked(idx uint32) {
+	if pbuf, ok := e.pendingRx[idx]; ok {
+		clearRawFrames(pbuf.frames)
+		delete(e.pendingRx, idx)
 	}
-	if p.prev != nil {
-		p.prev.Clear()
-		p.prev = nil
+}
+
+func clearRawFrames(frames [][]byte) {
+	for i := range frames {
+		clear(frames[i])
+		frames[i] = nil
 	}
-	if p.pendingRekey != nil {
-		p.pendingRekey.Clear()
-		p.pendingRekey = nil
-	}
-	p.pendingRekeyBase = nil
 }
 
 func (e *Engine) wipeAllRxSessions() {
 	e.rxMu.Lock()
+	toClear := make([]*handshake.SessionState, 0, len(e.rxSessions))
 	for _, b := range e.rxSessions {
 		if b.state != nil {
-			b.state.Clear()
+			toClear = append(toClear, b.state)
 		}
 	}
 	clear(e.rxSessions)
-	clear(e.pendingRx)
+	for idx := range e.pendingRx {
+		e.deletePendingRxLocked(idx)
+	}
+	e.publishRxSessionsLocked()
 	e.rxMu.Unlock()
+	for _, s := range toClear {
+		s.Clear()
+	}
 }
 
 func (e *Engine) nowTime() time.Time {

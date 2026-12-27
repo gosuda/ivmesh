@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"io"
 	"log/slog"
@@ -81,12 +82,13 @@ type singleEngineFixture struct {
 }
 
 type singleEngineSpec struct {
-	meshID string
-	netID  uint32
-	nodeID [16]byte
-	ipv4   string
-	ipv6   string
-	ca     *testCA
+	meshID      string
+	netID       uint32
+	nodeID      [16]byte
+	ipv4        string
+	ipv6        string
+	ca          *testCA
+	devOverride device.PacketDevice
 }
 
 func newSingleEngineFixture(t *testing.T, spec singleEngineSpec) *singleEngineFixture {
@@ -140,7 +142,14 @@ func newSingleEngineFixture(t *testing.T, spec singleEngineSpec) *singleEngineFi
 	}
 
 	bind := reserveLoopbackUDP(t)
-	dev := device.NewChannelPacketDevice("sim-unit", l3.DefaultTUNMTU, 64, 16)
+	var chanDev *device.ChannelPacketDevice
+	var dev device.PacketDevice
+	if spec.devOverride != nil {
+		dev = spec.devOverride
+	} else {
+		chanDev = device.NewChannelPacketDevice("sim-unit", l3.DefaultTUNMTU, 64, 16)
+		dev = chanDev
+	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	eng, err := New(t.Context(), EngineConfig{
 		IVNP: IVNPOptions{
@@ -183,7 +192,7 @@ func newSingleEngineFixture(t *testing.T, spec singleEngineSpec) *singleEngineFi
 	}
 	t.Cleanup(func() { _ = eng.Close() })
 	fx.eng = eng
-	fx.dev = dev
+	fx.dev = chanDev
 	return fx
 }
 
@@ -689,7 +698,7 @@ func TestEngineUpsertPeerRollsBackOnImportErrorAndHashMismatch(t *testing.T) {
 	if _, ok := fxA.eng.PeerStats(fxB.nodeID); ok {
 		t.Fatal("failed UpsertPeer leaked peer into peersByID")
 	}
-	if peer, _, _ := fxA.eng.lookupDestination(netip.MustParseAddr("10.240.0.20")); peer != nil {
+	if peer, _, _, _ := fxA.eng.lookupDestination(netip.MustParseAddr("10.240.0.20")); peer != nil {
 		t.Fatal("failed UpsertPeer leaked peer into route table")
 	}
 	for _, sh := range fxA.eng.shards {
@@ -715,7 +724,7 @@ func TestEngineUpsertPeerRollsBackOnImportErrorAndHashMismatch(t *testing.T) {
 	if _, ok := fxA.eng.PeerStats(fxB.nodeID); ok {
 		t.Fatal("hash-mismatch UpsertPeer leaked peer into peersByID")
 	}
-	if peer, _, _ := fxA.eng.lookupDestination(netip.MustParseAddr("10.240.0.20")); peer != nil {
+	if peer, _, _, _ := fxA.eng.lookupDestination(netip.MustParseAddr("10.240.0.20")); peer != nil {
 		t.Fatal("hash-mismatch UpsertPeer leaked peer into route table")
 	}
 }
@@ -1098,4 +1107,455 @@ func TestEngineWatchdogStallAbortResetAndIdlePark(t *testing.T) {
 	}
 
 	waitForWatchdogParked(t, e, "expected watchdog to re-park when idle after write")
+}
+
+func TestEngineHighThroughputConfigGating(t *testing.T) {
+	// Desktop enables HighThroughput ONLY on VQUIC, never on VTLS.
+	deskCfg, err := BuildIVNPRouterConfig(IVNPOptions{
+		MeshID:          "ht-desk",
+		NetID:           107,
+		PartitionSecret: []byte("ht-secret"),
+		Mode:            ModeDirectZeroHop,
+		Profile:         ProfileDesktop,
+		EnableVQUIC:     true,
+		EnableVTLS:      true,
+	})
+	if err != nil {
+		t.Fatalf("BuildIVNPRouterConfig(desktop): %v", err)
+	}
+	if !deskCfg.Networks[0].VQUIC.HighThroughput {
+		t.Fatal("expected ProfileDesktop VQUIC.HighThroughput = true")
+	}
+	if deskCfg.Networks[0].VTLS.HighThroughput {
+		t.Fatal("expected ProfileDesktop VTLS.HighThroughput = false")
+	}
+
+	// Mobile keeps HighThroughput disabled across every NetworkMode.
+	for _, mode := range []NetworkMode{ModeDedicatedDirectFirst, ModeClientOutboundOnly, ModeDirectZeroHop} {
+		mobCfg, err := BuildIVNPRouterConfig(IVNPOptions{
+			MeshID:          "ht-mob",
+			NetID:           107,
+			PartitionSecret: []byte("ht-secret"),
+			Mode:            mode,
+			Profile:         ProfileMobile,
+			EnableVQUIC:     true,
+			EnableVTLS:      true,
+		})
+		if err != nil {
+			t.Fatalf("BuildIVNPRouterConfig(mobile mode=%d): %v", mode, err)
+		}
+		if mobCfg.Networks[0].VQUIC.HighThroughput || mobCfg.Networks[0].VTLS.HighThroughput {
+			t.Fatalf("ProfileMobile mode=%d unexpectedly enabled HighThroughput (vquic=%t vtls=%t)",
+				mode, mobCfg.Networks[0].VQUIC.HighThroughput, mobCfg.Networks[0].VTLS.HighThroughput)
+		}
+	}
+}
+
+type mockGRODevice struct {
+	groSize    int
+	mu         sync.Mutex
+	onWrite    func(bufs [][]byte, offset int) (int, error)
+	writeCalls int
+}
+
+func (m *mockGRODevice) ReadBatch([][]byte, []int, int) (int, error) { return 0, device.ErrClosed }
+func (m *mockGRODevice) WriteBatch(bufs [][]byte, offset int) (int, error) {
+	m.mu.Lock()
+	m.writeCalls++
+	fn := m.onWrite
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(bufs, offset)
+	}
+	return len(bufs), nil
+}
+
+func (m *mockGRODevice) setOnWrite(fn func(bufs [][]byte, offset int) (int, error)) {
+	m.mu.Lock()
+	m.onWrite = fn
+	m.mu.Unlock()
+}
+func (m *mockGRODevice) MTU() int           { return l3.DefaultTUNMTU }
+func (m *mockGRODevice) Name() string       { return "mock-gro0" }
+func (m *mockGRODevice) BatchSize() int     { return 64 }
+func (m *mockGRODevice) Close() error       { return nil }
+func (m *mockGRODevice) GROBufferSize() int { return m.groSize }
+
+func TestInboundGROBufferSizingAndTwoPassZeroing(t *testing.T) {
+	const groSize = device.Headroom + 65536 + device.Tailroom
+	mockDev := &mockGRODevice{groSize: groSize}
+	fxA := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-gro-zero", netID: 120, nodeID: [16]byte{0x51}, ipv4: "10.240.0.10", ipv6: "fd11:2233:4455::10", devOverride: mockDev})
+	fxB := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-gro-zero", netID: 120, nodeID: [16]byte{0x52}, ipv4: "10.240.0.20", ipv6: "fd11:2233:4455::20", ca: fxA.ca})
+
+	if err := fxA.eng.UpsertPeer(t.Context(), PeerConfig{Cert: fxB.cert, Endpoints: fxB.makeSignedEndpoints(t, 1, nil)}); err != nil {
+		t.Fatal(err)
+	}
+	fxA.eng.peersMu.RLock()
+	peerB := fxA.eng.peersByID[fxB.nodeID]
+	fxA.eng.peersMu.RUnlock()
+
+	t0 := fxA.now()
+	txKey := bytes.Repeat([]byte{0x21}, 32)
+	rxKey := bytes.Repeat([]byte{0x22}, 32)
+	txIV := bytes.Repeat([]byte{0x23}, 12)
+	rxIV := bytes.Repeat([]byte{0x24}, 12)
+	rxCipher, err := envelope.NewSessionCipher(envelope.SessionKeys{
+		SuiteID: aead.SuiteAES256GCM, LocalRxIndex: 910, RemoteRxIndex: 911,
+		TxKey: txKey, TxIV: txIV, RxKey: rxKey, RxIV: rxIV, CreatedAt: t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	txCipher, err := envelope.NewSessionCipher(envelope.SessionKeys{
+		SuiteID: aead.SuiteAES256GCM, LocalRxIndex: 911, RemoteRxIndex: 910,
+		TxKey: rxKey, TxIV: rxIV, RxKey: txKey, RxIV: txIV, CreatedAt: t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer txCipher.Close()
+
+	sess := &handshake.SessionState{
+		Cipher: rxCipher, LocalCert: fxA.cert, PeerCert: fxB.cert,
+		SelectedAEAD: aead.SuiteAES256GCM, KEMSuiteID: kem.SuiteP521MLKEM1024,
+	}
+	if !fxA.eng.installSession(peerB, sess, nil, false, nil) {
+		t.Fatal("installSession failed")
+	}
+
+	if got := fxA.eng.inboundBufferSize(); got != groSize {
+		t.Fatalf("desktop GRO inboundBufferSize = %d, want %d", got, groSize)
+	}
+	// Mobile profile must never allocate 64 KiB GRO buffers even on a GROCapableDevice.
+	mobStub := &Engine{dev: mockDev, cfg: EngineConfig{IVNP: IVNPOptions{Profile: ProfileMobile}}}
+	if got := mobStub.inboundBufferSize(); got != device.Headroom+4096+device.Tailroom {
+		t.Fatalf("mobile inboundBufferSize = %d, want %d", got, device.Headroom+4096+device.Tailroom)
+	}
+
+	ipB4 := netip.MustParseAddr("10.240.0.20")
+	ipA4 := netip.MustParseAddr("10.240.0.10")
+	runCase := func(name string, onWrite func(bufs [][]byte, offset int) (int, error)) {
+		t.Helper()
+		mockDev.setOnWrite(onWrite)
+		scratch := newInboundBatchScratch(3, groSize)
+		scratch.addrs[0] = ivnp.Addr{Hash: peerB.destHash}
+		scratch.addrs[1] = ivnp.Addr{Hash: peerB.destHash}
+		scratch.addrs[2] = ivnp.Addr{Hash: peerB.destHash}
+
+		for i := range 2 {
+			pkt := buildTestIPv4UDP(ipB4, ipA4, uint16(50000+i), 9000, bytes.Repeat([]byte{byte(0xa1 + i)}, 1000))
+			sealed, _, err := txCipher.SealFrameAt(nil, envelope.FrameData, pkt, fxA.now())
+			if err != nil {
+				t.Fatalf("%s: SealFrameAt: %v", name, err)
+			}
+			copy(scratch.rxBufs[i][inboundReadStart:], sealed)
+			scratch.sizes[i] = len(sealed)
+		}
+		// Simulate truncated 3rd slot filled with non-zero bytes.
+		for j := inboundReadStart; j < device.Headroom+4096; j++ {
+			scratch.rxBufs[2][j] = 0xee
+		}
+		scratch.sizes[2] = device.Headroom + 4096 - inboundReadStart
+
+		fxA.eng.processInboundBatch(scratch, 3, true)
+		for idx, buf := range scratch.rxBufs {
+			for pos, b := range buf {
+				if b != 0 {
+					t.Fatalf("%s: non-zero residue 0x%02x in rxBufs[%d][%d]", name, b, idx, pos)
+				}
+			}
+		}
+	}
+
+	// Case 1: in-place IPv4 GRO coalescing expanding leader slice past origEnd + writing virtio_net_hdr + swapping slices.
+	runCase("ipv4-gro-coalesce-and-swap", func(bufs [][]byte, offset int) (int, error) {
+		// Write virtio_net_hdr bytes before offset.
+		for i := offset - 10; i < offset; i++ {
+			bufs[0][i] = 0x77
+		}
+		// Coalesce payload into bufs[0] up to 16000 bytes and update IPv4 TotalLength.
+		mergedTotal := 16000
+		full := bufs[0][:offset+mergedTotal]
+		for i := len(bufs[0]); i < len(full); i++ {
+			full[i] = 0xcc
+		}
+		binary.BigEndian.PutUint16(full[offset+2:offset+4], uint16(mergedTotal))
+		bufs[0] = full
+		// Swap slots 0 and 1.
+		bufs[0], bufs[1] = bufs[1], bufs[0]
+		return len(bufs), nil
+	})
+
+	// Case 2: partial write + nil'd slot + error must conservatively clear all touched slots.
+	runCase("partial-write-error-and-nil-slot", func(bufs [][]byte, offset int) (int, error) {
+		extra := bufs[0][:offset+1800]
+		for i := len(bufs[0]); i < len(extra); i++ {
+			extra[i] = 0xdd
+		}
+		bufs[0] = nil
+		return 0, errors.New("simulated EAGAIN")
+	})
+}
+
+func makeEarlyFrameTestSessionPair(
+	t *testing.T,
+	fxA, fxB *singleEngineFixture,
+	localIdx, remoteIdx uint32,
+) (*handshake.SessionState, *envelope.SessionCipher) {
+	t.Helper()
+	t0 := fxA.now()
+	k1 := bytes.Repeat([]byte{0x31}, 32)
+	k2 := bytes.Repeat([]byte{0x32}, 32)
+	iv1 := bytes.Repeat([]byte{0x33}, 12)
+	iv2 := bytes.Repeat([]byte{0x34}, 12)
+	rxC, err := envelope.NewSessionCipher(envelope.SessionKeys{
+		SuiteID: aead.SuiteAES256GCM, LocalRxIndex: localIdx, RemoteRxIndex: remoteIdx,
+		TxKey: k1, TxIV: iv1, RxKey: k2, RxIV: iv2, CreatedAt: t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	txC, err := envelope.NewSessionCipher(envelope.SessionKeys{
+		SuiteID: aead.SuiteAES256GCM, LocalRxIndex: remoteIdx, RemoteRxIndex: localIdx,
+		TxKey: k2, TxIV: iv2, RxKey: k1, RxIV: iv1, CreatedAt: t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &handshake.SessionState{
+		Cipher: rxC, LocalCert: fxA.cert, PeerCert: fxB.cert,
+		SelectedAEAD: aead.SuiteAES256GCM, KEMSuiteID: kem.SuiteP521MLKEM1024,
+	}, txC
+}
+
+func assertDeletePendingRxZeroesFrames(t *testing.T, fxA *singleEngineFixture, peerB *peerEntry) {
+	t.Helper()
+	secretFrame := bytes.Repeat([]byte{0xab}, 64)
+	fxA.eng.rxMu.Lock()
+	fxA.eng.pendingRx[777] = &pendingRxBuffer{fromHash: peerB.destHash, frames: [][]byte{secretFrame}}
+	fxA.eng.deletePendingRxLocked(777)
+	_, stillPending := fxA.eng.pendingRx[777]
+	fxA.eng.rxMu.Unlock()
+	if stillPending {
+		t.Fatal("deletePendingRxLocked did not delete entry")
+	}
+	for i, b := range secretFrame {
+		if b != 0 {
+			t.Fatalf("deletePendingRxLocked did not zero frame byte %d: 0x%02x", i, b)
+		}
+	}
+}
+
+func assertEarlyFramesRevokeBlocksZombie(t *testing.T, fxA, fxB *singleEngineFixture, peerB *peerEntry) {
+	t.Helper()
+	if err := fxA.eng.RevokePeer(fxB.nodeID); err != nil {
+		t.Fatalf("RevokePeer: %v", err)
+	}
+	if !peerB.revokedFlag.Load() || peerB.activePtr.Load() != nil {
+		t.Fatal("RevokePeer did not update atomic peer revocation/active pointers")
+	}
+	if snap := fxA.eng.rxSessionsSnap.Load(); snap != nil {
+		if _, exists := (*snap)[930]; exists {
+			t.Fatal("RevokePeer left session 930 in rxSessionsSnap")
+		}
+	}
+
+	revokedSess, txRev := makeEarlyFrameTestSessionPair(t, fxA, fxB, 940, 941)
+	defer txRev.Close()
+	fxA.eng.rxMu.Lock()
+	fxA.eng.pendingRx[940] = &pendingRxBuffer{fromHash: peerB.destHash, frames: [][]byte{bytes.Repeat([]byte{0x99}, 32)}}
+	fxA.eng.rxMu.Unlock()
+	if fxA.eng.installSession(peerB, revokedSess, nil, false, nil) {
+		t.Fatal("installSession succeeded for revoked peer")
+	}
+	if snap := fxA.eng.rxSessionsSnap.Load(); snap != nil {
+		if _, exists := (*snap)[940]; exists {
+			t.Fatal("zombie session 940 leaked into rxSessionsSnap for revoked peer")
+		}
+	}
+}
+
+func TestInstallSessionEarlyFramesOrderAndConcurrentRevoke(t *testing.T) {
+	fxA := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-early-order", netID: 121, nodeID: [16]byte{0x61}, ipv4: "10.240.0.10", ipv6: "fd11:2233:4455::10"})
+	fxB := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-early-order", netID: 121, nodeID: [16]byte{0x62}, ipv4: "10.240.0.20", ipv6: "fd11:2233:4455::20", ca: fxA.ca})
+
+	if err := fxA.eng.UpsertPeer(t.Context(), PeerConfig{Cert: fxB.cert, Endpoints: fxB.makeSignedEndpoints(t, 1, nil)}); err != nil {
+		t.Fatal(err)
+	}
+	fxA.eng.peersMu.RLock()
+	peerB := fxA.eng.peersByID[fxB.nodeID]
+	fxA.eng.peersMu.RUnlock()
+
+	assertDeletePendingRxZeroesFrames(t, fxA, peerB)
+
+	// Early frames replay in exact FIFO order and rxSessionsSnap exposes the session afterward.
+	sess1, tx1 := makeEarlyFrameTestSessionPair(t, fxA, fxB, 920, 921)
+	defer tx1.Close()
+	ipB4 := netip.MustParseAddr("10.240.0.20")
+	ipA4 := netip.MustParseAddr("10.240.0.10")
+	var early [][]byte
+	for i := range 3 {
+		pkt := buildTestIPv4UDP(ipB4, ipA4, uint16(51000+i), 9000, []byte{byte('A' + i)})
+		wire, _, err := tx1.SealFrameAt(nil, envelope.FrameData, pkt, fxA.now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		early = append(early, wire)
+	}
+	fxA.eng.rxMu.Lock()
+	fxA.eng.pendingRx[920] = &pendingRxBuffer{fromHash: peerB.destHash, frames: early}
+	fxA.eng.rxMu.Unlock()
+
+	if !fxA.eng.installSession(peerB, sess1, nil, false, nil) {
+		t.Fatal("installSession(sess1) failed")
+	}
+	for i := range 3 {
+		got, ok := fxA.dev.TryReceiveInbound()
+		if !ok || got[len(got)-1] != byte('A'+i) {
+			t.Fatalf("early frame %d mismatch: ok=%t", i, ok)
+		}
+	}
+	if snap := fxA.eng.rxSessionsSnap.Load(); snap == nil || (*snap)[920].state != sess1 {
+		t.Fatal("rxSessionsSnap does not contain installed session 920")
+	}
+
+	// Provisional rekey promoted during Step 2 earlyFrames replay publishes provisional=false.
+	provSess, txProv := makeEarlyFrameTestSessionPair(t, fxA, fxB, 930, 931)
+	defer txProv.Close()
+	provPkt := buildTestIPv4UDP(ipB4, ipA4, 52000, 9000, []byte("promote-in-step2"))
+	provWire, _, err := txProv.SealFrameAt(nil, envelope.FrameData, provPkt, fxA.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fxA.eng.rxMu.Lock()
+	fxA.eng.pendingRx[930] = &pendingRxBuffer{fromHash: peerB.destHash, frames: [][]byte{provWire}}
+	fxA.eng.rxMu.Unlock()
+
+	fxA.eng.installProvisionalRekey(peerB, sess1, provSess)
+	if snap := fxA.eng.rxSessionsSnap.Load(); snap == nil {
+		t.Fatal("nil rxSessionsSnap after provisional install")
+	} else if b, ok := (*snap)[930]; !ok || b.state != provSess || b.provisional {
+		t.Fatalf("expected promoted provisional binding with provisional=false, got ok=%t binding=%+v", ok, b)
+	}
+
+	assertEarlyFramesRevokeBlocksZombie(t, fxA, fxB, peerB)
+}
+
+func TestEngineLookupDestinationZeroAlloc(t *testing.T) {
+	if isRaceEnabled() {
+		t.Skip("skip strict zero-alloc assertion under -race")
+	}
+	fxA := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-lookup-0alloc", netID: 122, nodeID: [16]byte{0x71}, ipv4: "10.240.0.10", ipv6: "fd11:2233:4455::10"})
+	fxB := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-lookup-0alloc", netID: 122, nodeID: [16]byte{0x72}, ipv4: "10.240.0.20", ipv6: "fd11:2233:4455::20", ca: fxA.ca})
+
+	if err := fxA.eng.UpsertPeer(t.Context(), PeerConfig{Cert: fxB.cert, Endpoints: fxB.makeSignedEndpoints(t, 1, nil)}); err != nil {
+		t.Fatal(err)
+	}
+	fxA.eng.peersMu.Lock()
+	peerB := fxA.eng.peersByID[fxB.nodeID]
+	subPfx := netip.MustParsePrefix("10.55.0.0/24")
+	zonePfx := netip.MustParsePrefix("10.66.0.0/24")
+	cv := *peerB.certView.Load()
+	cv.ApprovedSubnetRoutes = []cryptokey.SubnetRoute{{Prefix: subPfx, PrefixStr: subPfx.String(), NoSNAT: true}}
+	cv.ApprovedInteropZones = []cryptokey.InteropZoneRoute{{Name: "corp", ZoneSelector: "zone:corp", Prefix: zonePfx}}
+	peerB.certView.Store(&cv)
+	fxA.eng.rebuildRouteTableLocked()
+	fxA.eng.peersMu.Unlock()
+
+	for _, tc := range []struct {
+		name string
+		ip   netip.Addr
+	}{
+		{name: "MeshIP", ip: netip.MustParseAddr("10.240.0.20")},
+		{name: "Subnet", ip: netip.MustParseAddr("10.55.0.42")},
+		{name: "Interop", ip: netip.MustParseAddr("10.66.0.42")},
+	} {
+		allocs := testing.AllocsPerRun(200, func() {
+			p, _, _, _ := fxA.eng.lookupDestination(tc.ip)
+			if p != peerB {
+				t.Fatalf("%s: unexpected peer %v", tc.name, p)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("lookupDestination(%s) allocs/op = %.1f, want 0", tc.name, allocs)
+		}
+	}
+}
+
+type zeroAllocSinkDevice struct {
+	written atomic.Uint64
+}
+
+func (*zeroAllocSinkDevice) ReadBatch([][]byte, []int, int) (int, error) { return 0, io.EOF }
+func (d *zeroAllocSinkDevice) WriteBatch(bufs [][]byte, _ int) (int, error) {
+	d.written.Add(uint64(len(bufs)))
+	return len(bufs), nil
+}
+func (*zeroAllocSinkDevice) MTU() int       { return l3.DefaultTUNMTU }
+func (*zeroAllocSinkDevice) Name() string   { return "sink0" }
+func (*zeroAllocSinkDevice) BatchSize() int { return device.DesktopBatchSize }
+func (*zeroAllocSinkDevice) Close() error   { return nil }
+
+func TestEngineProcessInboundBatchZeroAlloc(t *testing.T) {
+	if isRaceEnabled() {
+		t.Skip("skip strict zero-alloc assertion under -race")
+	}
+	sink := &zeroAllocSinkDevice{}
+	fxA := newSingleEngineFixture(t, singleEngineSpec{
+		meshID: "mesh-rxbatch-0alloc", netID: 123, nodeID: [16]byte{0x73},
+		ipv4: "10.240.0.10", ipv6: "fd11:2233:4455::10", devOverride: sink,
+	})
+	fxB := newSingleEngineFixture(t, singleEngineSpec{
+		meshID: "mesh-rxbatch-0alloc", netID: 123, nodeID: [16]byte{0x74},
+		ipv4: "10.240.0.20", ipv6: "fd11:2233:4455::20", ca: fxA.ca,
+	})
+	if err := fxA.eng.UpsertPeer(t.Context(), PeerConfig{Cert: fxB.cert, Endpoints: fxB.makeSignedEndpoints(t, 1, nil)}); err != nil {
+		t.Fatal(err)
+	}
+	fxA.eng.peersMu.RLock()
+	peerB := fxA.eng.peersByID[fxB.nodeID]
+	fxA.eng.peersMu.RUnlock()
+
+	rxSess, txCipher := makeEarlyFrameTestSessionPair(t, fxA, fxB, 950, 951)
+	defer txCipher.Close()
+	if !fxA.eng.installSession(peerB, rxSess, nil, false, nil) {
+		t.Fatal("installSession failed")
+	}
+
+	const batchN = 16
+	const totalBatches = 110 // 1 warmup + 100 measured runs = 1616 packets (< ReplayWindowSize=8192)
+	plainPkt := buildTestIPv4UDP(netip.MustParseAddr("10.240.0.20"), netip.MustParseAddr("10.240.0.10"), 41000, 9000, bytes.Repeat([]byte{0x3c}, 256))
+	sealed := make([][]byte, totalBatches*batchN)
+	for i := range sealed {
+		w, _, err := txCipher.SealFrameAt(nil, envelope.FrameData, plainPkt, fxA.now())
+		if err != nil {
+			t.Fatalf("seal %d: %v", i, err)
+		}
+		sealed[i] = w
+	}
+
+	scratch := newInboundBatchScratch(batchN, fxA.eng.inboundBufferSize())
+	for i := range batchN {
+		scratch.addrs[i] = ivnp.Addr{Hash: peerB.destHash, Port: IVNPDataPort}
+	}
+	cursor := 0
+	runBatch := func() {
+		for i := range batchN {
+			w := sealed[cursor]
+			cursor++
+			copy(scratch.rxBufs[i][inboundReadStart:], w)
+			scratch.sizes[i] = len(w)
+		}
+		fxA.eng.processInboundBatch(scratch, batchN, false)
+	}
+
+	// Warmup outside measurement so ConnTrack forward entry is populated.
+	runBatch()
+	if sink.written.Load() != batchN {
+		t.Fatalf("warmup written = %d, want %d", sink.written.Load(), batchN)
+	}
+	allocs := testing.AllocsPerRun(100, runBatch)
+	if allocs != 0 {
+		t.Fatalf("processInboundBatch(16 pkts) allocs/op = %.1f, want 0", allocs)
+	}
 }

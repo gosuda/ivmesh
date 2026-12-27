@@ -222,7 +222,7 @@ func TestSoftRekeyJitterDistribution(t *testing.T) {
 	}
 }
 
-func TestReplayWindow2048(t *testing.T) {
+func TestReplayWindow8192(t *testing.T) {
 	var w ReplayWindow
 	if !w.Accept(0) {
 		t.Fatal("seq 0 should be accepted")
@@ -230,66 +230,59 @@ func TestReplayWindow2048(t *testing.T) {
 	if w.Accept(0) {
 		t.Fatal("duplicate seq 0 should fail")
 	}
-	if !w.Accept(2047) {
-		t.Fatal("seq 2047 should be accepted")
+	if !w.Accept(ReplayWindowSize - 1) {
+		t.Fatal("seq 8191 should be accepted")
 	}
-	// Seq 0 is now diff=2047 < 2048, duplicate must still be rejected.
+	// Seq 0 is now diff=8191 < 8192, duplicate must still be rejected.
 	if w.Check(0) || w.Accept(0) {
-		t.Fatal("seq 0 replay should fail at highest=2047")
+		t.Fatal("seq 0 replay should fail at highest=8191")
 	}
-	// Seq 1 is diff=2046 < 2048, unseen must succeed.
+	// Seq 1 is diff=8190 < 8192, unseen must succeed.
 	if !w.Accept(1) {
-		t.Fatal("seq 1 should be accepted within 2048 window")
+		t.Fatal("seq 1 should be accepted within 8192 window")
 	}
-	// Advance to 2048: seq 0 falls out of window (diff=2048 >= 2048).
-	if !w.Accept(2048) {
-		t.Fatal("seq 2048 should be accepted")
+	// Advance to 8192: seq 0 falls out of window (diff=8192 >= 8192).
+	if !w.Accept(ReplayWindowSize) {
+		t.Fatal("seq 8192 should be accepted")
 	}
 	if w.Check(0) || w.Accept(0) {
-		t.Fatal("seq 0 should be rejected outside 2048 window")
+		t.Fatal("seq 0 should be rejected outside 8192 window")
 	}
-	if !w.Accept(2046) {
-		t.Fatal("seq 2046 should be accepted")
+	if !w.Accept(ReplayWindowSize - 2) {
+		t.Fatal("seq 8190 should be accepted")
 	}
 	// Large jump > ReplayWindowSize resets the window.
-	if !w.Accept(10000) {
+	if !w.Accept(30000) {
 		t.Fatal("large jump should be accepted")
 	}
-	if w.Accept(7952) {
-		t.Fatal("diff=2048 must be rejected")
+	if w.Accept(30000 - ReplayWindowSize) {
+		t.Fatal("diff=8192 must be rejected")
 	}
-	if !w.Accept(7953) {
-		t.Fatal("diff=2047 must be accepted")
+	if !w.Accept(30000 - ReplayWindowSize + 1) {
+		t.Fatal("diff=8191 must be accepted")
 	}
 }
 
-func TestReplayWindowNoWordAliasing(t *testing.T) {
-	// Minimal 3-call reproducer: a 2048-bit window spans 33 distinct 64-bit words
-	// whenever (highest & 63) != 63, so word 32 must never alias word 0.
-	var w ReplayWindow
-	if !w.Accept(63) {
-		t.Fatal("Accept(63) should succeed")
+func assertReplaySequentialNoAliasing(t *testing.T) {
+	t.Helper()
+	var wFill ReplayWindow
+	for seq := range uint64(ReplayWindowSize) {
+		if !wFill.Accept(seq) {
+			t.Fatalf("Accept(%d) failed", seq)
+		}
 	}
-	if !w.Accept(2048) {
-		t.Fatal("Accept(2048) should succeed")
+	if !wFill.Accept(ReplayWindowSize) {
+		t.Fatal("Accept(8192) failed")
 	}
-	if w.Check(63) || w.Accept(63) {
-		t.Fatal("duplicate seq 63 must be rejected at highest=2048 (diff=1985 < 2048)")
+	for seq := uint64(1); seq < 64; seq++ {
+		if wFill.Check(seq) || wFill.Accept(seq) {
+			t.Fatalf("word-aliasing escape at seq=%d after highest=8192", seq)
+		}
 	}
+}
 
-	// Fuzzer boundary case: highest=3295, seq=1248 (diff=2047).
-	var w2 ReplayWindow
-	if !w2.Accept(1248) {
-		t.Fatal("Accept(1248) should succeed")
-	}
-	if !w2.Accept(3295) {
-		t.Fatal("Accept(3295) should succeed")
-	}
-	if w2.Check(1248) || w2.Accept(1248) {
-		t.Fatal("duplicate seq 1248 must be rejected at highest=3295 (diff=2047 < 2048)")
-	}
-
-	// Exhaustive sweep across every word-alignment offset for diff = 2047.
+func assertReplayAllAlignmentsNoAliasing(t *testing.T) {
+	t.Helper()
 	for base := range uint64(128) {
 		var w3 ReplayWindow
 		if !w3.Accept(base) {
@@ -303,4 +296,144 @@ func TestReplayWindowNoWordAliasing(t *testing.T) {
 			t.Fatalf("base=%d replay escaped at hi=%d (diff=%d)", base, hi, hi-base)
 		}
 	}
+}
+
+func TestReplayWindowNoWordAliasing(t *testing.T) {
+	// An 8192-bit window spans 129 distinct 64-bit words whenever (highest & 63) != 63,
+	// so word 128 must never alias word 0.
+	var w ReplayWindow
+	if !w.Accept(63) || !w.Accept(ReplayWindowSize) {
+		t.Fatal("Accept(63) and Accept(8192) should succeed")
+	}
+	if w.Check(63) || w.Accept(63) {
+		t.Fatal("duplicate seq 63 must be rejected at highest=8192")
+	}
+	assertReplaySequentialNoAliasing(t)
+	assertReplayAllAlignmentsNoAliasing(t)
+}
+
+func assertInPlaceErrorAndReplayPaths(t *testing.T, a, b *SessionCipher, base time.Time) {
+	t.Helper()
+	const headroom = 48
+	shortBuf := make([]byte, headroom+8, headroom+8+TagSize-1)
+	copy(shortBuf[headroom:], []byte("12345678"))
+	origSnap := append([]byte(nil), shortBuf...)
+	beforeStats := a.Stats()
+	if _, _, err := a.SealFrameInPlace(shortBuf, headroom, 8, FrameData, base); !errors.Is(err, ErrPacketTooShort) {
+		t.Fatalf("short cap err = %v, want ErrPacketTooShort", err)
+	}
+	if !bytes.Equal(shortBuf, origSnap) || a.Stats().TxPackets != beforeStats.TxPackets {
+		t.Fatal("SealFrameInPlace mutated buffer or txCounter on error")
+	}
+
+	badKeepalive := make([]byte, headroom+8, headroom+8+TagSize)
+	copy(badKeepalive[headroom:], []byte("SECRET!!"))
+	if _, _, err := a.SealFrameInPlace(badKeepalive, headroom, 8, FrameKeepalive, base); !errors.Is(err, ErrInvalidPayload) {
+		t.Fatalf("bad keepalive seal err = %v, want ErrInvalidPayload", err)
+	}
+
+	rawWire, _, err := a.SealFrameAt(nil, FrameData, []byte("SENSITIVE"), base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawCopy := append([]byte(nil), rawWire...)
+	if _, _, _, err := b.OpenFrameInPlace(rawWire, base); err != nil {
+		t.Fatalf("first OpenFrameInPlace: %v", err)
+	}
+	if _, _, _, err := b.OpenFrameInPlace(rawCopy, base); !errors.Is(err, ErrReplayDetected) {
+		t.Fatalf("replay OpenFrameInPlace err = %v, want ErrReplayDetected", err)
+	}
+}
+
+func TestInPlaceSealOpenBoundsAndZeroing(t *testing.T) {
+	base := time.Now()
+	a, b := makePair(t, aead.SuiteAES256GCM, base)
+	defer a.Close()
+	defer b.Close()
+
+	// Valid in-place roundtrip preserving full remaining capacity after HeaderSize.
+	const headroom = 48
+	const tailroom = 128
+	payload := []byte("in-place-aead-payload-0123456789")
+	buf := make([]byte, headroom+len(payload), headroom+len(payload)+tailroom)
+	copy(buf[headroom:], payload)
+
+	wire, ctr, err := a.SealFrameInPlace(buf, headroom, len(payload), FrameData, base)
+	if err != nil || ctr != 0 || len(wire) != len(payload)+Overhead {
+		t.Fatalf("SealFrameInPlace: len=%d ctr=%d err=%v", len(wire), ctr, err)
+	}
+	ft, pt, gotCtr, err := b.OpenFrameInPlace(wire, base)
+	if err != nil || ft != FrameData || gotCtr != 0 || !bytes.Equal(pt, payload) {
+		t.Fatalf("OpenFrameInPlace: ft=%v ctr=%d err=%v", ft, gotCtr, err)
+	}
+	if wantCap := cap(wire) - HeaderSize; cap(pt) != wantCap {
+		t.Fatalf("OpenFrameInPlace cap(pt)=%d, want %d", cap(pt), wantCap)
+	}
+
+	assertInPlaceErrorAndReplayPaths(t, a, b, base)
+
+	// Idempotent concurrent Close().
+	a.Close()
+	a.Close()
+}
+
+func TestVolumeRekeyRoleJitterCV(t *testing.T) {
+	suite, err := aead.Lookup(aead.SuiteAES256GCM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := bytes.Repeat([]byte{0x42}, suite.KeySize())
+	iv := bytes.Repeat([]byte{0x24}, suite.NonceSize())
+	base := time.Now()
+
+	const samples = 512
+	effPkts := make([]float64, samples)
+	effBytes := make([]float64, samples)
+	for i := range samples {
+		p, err := NewSessionCipher(SessionKeys{
+			SuiteID: aead.SuiteAES256GCM, LocalRxIndex: 1, RemoteRxIndex: 2, RekeyRole: RekeyRolePrimary,
+			TxKey: key, TxIV: iv, RxKey: key, RxIV: iv, CreatedAt: base,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := NewSessionCipher(SessionKeys{
+			SuiteID: aead.SuiteAES256GCM, LocalRxIndex: 2, RemoteRxIndex: 1, RekeyRole: RekeyRoleSecondary,
+			TxKey: key, TxIV: iv, RxKey: key, RxIV: iv, CreatedAt: base,
+		})
+		if err != nil {
+			p.Close()
+			t.Fatal(err)
+		}
+		if p.SoftRekeyPackets() > s.SoftRekeyPackets() || p.SoftRekeyBytes() > s.SoftRekeyBytes() {
+			t.Fatalf("primary threshold (%d, %d) exceeded secondary (%d, %d)",
+				p.SoftRekeyPackets(), p.SoftRekeyBytes(), s.SoftRekeyPackets(), s.SoftRekeyBytes())
+		}
+		if s.SoftRekeyPackets() > SoftRekeyPackets || s.SoftRekeyBytes() > SoftRekeyBytes {
+			t.Fatalf("secondary exceeded hard soft-rekey ceiling")
+		}
+		effPkts[i] = float64(min(p.SoftRekeyPackets(), s.SoftRekeyPackets()))
+		effBytes[i] = float64(min(p.SoftRekeyBytes(), s.SoftRekeyBytes()))
+		p.Close()
+		s.Close()
+	}
+
+	checkCV := func(name string, vals []float64) {
+		var sum float64
+		for _, v := range vals {
+			sum += v
+		}
+		mean := sum / float64(len(vals))
+		var sq float64
+		for _, v := range vals {
+			d := v - mean
+			sq += d * d
+		}
+		cv := math.Sqrt(sq/float64(len(vals))) / mean
+		if cv < 0.12 {
+			t.Fatalf("%s CV = %.4f, want >= 0.12", name, cv)
+		}
+	}
+	checkCV("effective-packets", effPkts)
+	checkCV("effective-bytes", effBytes)
 }

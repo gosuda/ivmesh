@@ -7,6 +7,7 @@ import (
 
 	"gosuda.org/ivmesh/internal/crypto/aead"
 	"gosuda.org/ivmesh/internal/crypto/cert"
+	"gosuda.org/ivmesh/internal/crypto/envelope"
 	"gosuda.org/ivmesh/internal/crypto/kem"
 	"gosuda.org/ivmesh/internal/crypto/psk"
 )
@@ -97,65 +98,13 @@ func sendRekeyInit(stream io.ReadWriter, rc *initiatorRekeyContext) error {
 	return marshalMsg(stream, MsgRekeyInit, &req)
 }
 
-func completeInitiatorRekey(stream io.ReadWriter, rc *initiatorRekeyContext, resp *RekeyResp) (*SessionState, error) {
-	if !validSessionID(resp.NewSessionIDR) {
-		return nil, ErrInvalidSessionID
-	}
-	peerCert := rc.prev.PeerCert
-	var updCertRBytes []byte
-	if resp.UpdatedNodeCertR != nil {
-		if err := cert.VerifyNodeCertRenewal(rc.prev.PeerCert, resp.UpdatedNodeCertR, rc.cfg.TrustBundle, rc.cfg.CRL, rc.nowUnix); err != nil {
-			return nil, err
-		}
-		peerCert = resp.UpdatedNodeCertR
-		updCertRBytes = resp.UpdatedNodeCertR.CanonicalBytes()
-	}
-
-	th := computeRekeyTranscriptHash(rekeyTranscriptInput{
-		senderID:     rc.cfg.LocalCert.NodeID,
-		receiverID:   rc.prev.PeerCert.NodeID,
-		prevChainKey: rc.prev.NextChainKey,
-		prevLocalRx:  rc.prev.Cipher.LocalRxIndex(),
-		prevRemoteRx: rc.prev.Cipher.RemoteRxIndex(),
-		rekeyEpoch:   rc.nextEpoch,
-		newSessIDI:   rc.newLocalSessionID,
-		newSessIDR:   resp.NewSessionIDR,
-		ePKC:         rc.kp.PubClassical,
-		ePKPQ:        rc.kp.PubPQ,
-		ctC:          resp.CTClassical,
-		ctPQ:         resp.CTPQ,
-		pskMeta:      rc.metaBytes,
-		updatedCertI: rc.updCertIBytes,
-		updatedCertR: updCertRBytes,
-	})
-
-	dm, err := decapsulateAndDerive(decapDeriveInput{
-		kemSuite:  rc.kemSuite,
-		aeadSuite: rc.aeadSuite,
-		kp:        rc.kp,
-		ctC:       resp.CTClassical,
-		ctPQ:      resp.CTPQ,
-		chainPrev: rc.prev.NextChainKey,
-		pskBytes:  rc.pskBytes,
-		th:        th,
-	})
-	if err != nil {
-		return nil, err
-	}
-	defer dm.Clear()
-
-	if subtle.ConstantTimeCompare(dm.confirmR[:], resp.ConfirmR[:]) != 1 {
-		return nil, ErrInvalidConfirmation
-	}
-	sc, err := newDirectionalCipher(rc.aeadSuite.ID(), rc.newLocalSessionID, resp.NewSessionIDR, dm, true, rc.cfg.nowTime())
-	if err != nil {
-		return nil, err
-	}
-	if err := marshalMsg(stream, MsgRekeyCommit, &RekeyCommit{ConfirmI: dm.confirmI}); err != nil {
-		sc.Close()
-		return nil, err
-	}
-
+func buildRekeySessionState(
+	rc *initiatorRekeyContext,
+	resp *RekeyResp,
+	peerCert *cert.NodeCert,
+	sc *envelope.SessionCipher,
+	dm *derivedMaterial,
+) *SessionState {
 	localCert := rc.prev.LocalCert
 	if rc.updatedLocalCert != nil {
 		localCert = rc.updatedLocalCert
@@ -173,7 +122,57 @@ func completeInitiatorRekey(stream io.ReadWriter, rc *initiatorRekeyContext, res
 		NextChainKey:    dm.nextChainKey,
 		RemoteCRLEpoch:  remoteEpoch,
 		RemoteCRLDigest: remoteDigest,
-	}, nil
+	}
+}
+
+func completeInitiatorRekey(stream io.ReadWriter, rc *initiatorRekeyContext, resp *RekeyResp) (*SessionState, error) {
+	if !validSessionID(resp.NewSessionIDR) {
+		return nil, ErrInvalidSessionID
+	}
+	peerCert := rc.prev.PeerCert
+	var updCertRBytes []byte
+	if resp.UpdatedNodeCertR != nil {
+		if err := cert.VerifyNodeCertRenewal(rc.prev.PeerCert, resp.UpdatedNodeCertR, rc.cfg.TrustBundle, rc.cfg.CRL, rc.nowUnix); err != nil {
+			return nil, err
+		}
+		peerCert = resp.UpdatedNodeCertR
+		updCertRBytes = resp.UpdatedNodeCertR.CanonicalBytes()
+	}
+
+	th := computeRekeyTranscriptHash(rekeyTranscriptInput{
+		senderID: rc.cfg.LocalCert.NodeID, receiverID: rc.prev.PeerCert.NodeID,
+		prevChainKey: rc.prev.NextChainKey, prevLocalRx: rc.prev.Cipher.LocalRxIndex(),
+		prevRemoteRx: rc.prev.Cipher.RemoteRxIndex(), rekeyEpoch: rc.nextEpoch,
+		newSessIDI: rc.newLocalSessionID, newSessIDR: resp.NewSessionIDR,
+		ePKC: rc.kp.PubClassical, ePKPQ: rc.kp.PubPQ, ctC: resp.CTClassical, ctPQ: resp.CTPQ,
+		pskMeta: rc.metaBytes, updatedCertI: rc.updCertIBytes, updatedCertR: updCertRBytes,
+	})
+	dm, err := decapsulateAndDerive(decapDeriveInput{
+		kemSuite: rc.kemSuite, aeadSuite: rc.aeadSuite, kp: rc.kp,
+		ctC: resp.CTClassical, ctPQ: resp.CTPQ,
+		chainPrev: rc.prev.NextChainKey, pskBytes: rc.pskBytes, th: th,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer dm.Clear()
+
+	if subtle.ConstantTimeCompare(dm.confirmR[:], resp.ConfirmR[:]) != 1 {
+		return nil, ErrInvalidConfirmation
+	}
+	sc, err := newDirectionalCipher(directionalCipherSpec{
+		suiteID: rc.aeadSuite.ID(), localID: rc.newLocalSessionID, remoteID: resp.NewSessionIDR,
+		dm: dm, isInitiator: true,
+		role: rekeyRoleFor(rc.cfg.LocalCert.NodeID, peerCert.NodeID), createdAt: rc.cfg.nowTime(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := marshalMsg(stream, MsgRekeyCommit, &RekeyCommit{ConfirmI: dm.confirmI}); err != nil {
+		sc.Close()
+		return nil, err
+	}
+	return buildRekeySessionState(rc, resp, peerCert, sc, dm), nil
 }
 
 // InitiateRekey runs the initiator side of authenticated soft rekeying over stream.
@@ -349,33 +348,27 @@ func deriveResponderRekeyState(p responderRekeyParams) (*SessionState, *kem.Enca
 	}
 	defer dm.Clear()
 
-	sc, err := newDirectionalCipher(aeadSuite.ID(), p.newLocalSessionID, p.req.NewSessionIDI, dm, false, p.cfg.nowTime())
+	sc, err := newDirectionalCipher(directionalCipherSpec{
+		suiteID: aeadSuite.ID(), localID: p.newLocalSessionID, remoteID: p.req.NewSessionIDI,
+		dm: dm, isInitiator: false, role: rekeyRoleFor(p.cfg.LocalCert.NodeID, p.peerCert.NodeID), createdAt: p.cfg.nowTime(),
+	})
 	if err != nil {
 		encap.Clear()
 		return nil, nil, zeroC, zeroC, err
 	}
-
 	localCert := p.prev.LocalCert
 	if p.updatedLocalCert != nil {
 		localCert = p.updatedLocalCert
 	}
 	remoteEpoch, remoteDigest := mergeRemoteCRL(p.prev, p.req.CRLEpoch, p.req.CRLDigest)
 	nextState := &SessionState{
-		Cipher:          sc,
-		PeerCert:        p.peerCert,
-		LocalCert:       localCert,
-		SelectedAEAD:    aeadSuite.ID(),
-		KEMSuiteID:      kemSuite.ID(),
-		PSKApplied:      p.pskRes.pskApplied == psk.ModeRequired,
-		RekeyEpoch:      p.req.RekeyEpoch,
-		RekeyAuthKey:    dm.rekeyAuthKey,
-		NextChainKey:    dm.nextChainKey,
-		RemoteCRLEpoch:  remoteEpoch,
-		RemoteCRLDigest: remoteDigest,
+		Cipher: sc, PeerCert: p.peerCert, LocalCert: localCert, SelectedAEAD: aeadSuite.ID(),
+		KEMSuiteID: kemSuite.ID(), PSKApplied: p.pskRes.pskApplied == psk.ModeRequired,
+		RekeyEpoch: p.req.RekeyEpoch, RekeyAuthKey: dm.rekeyAuthKey, NextChainKey: dm.nextChainKey,
+		RemoteCRLEpoch: remoteEpoch, RemoteCRLDigest: remoteDigest,
 	}
 	if p.pskRes.tentToken != 0 && p.pskRes.slot != nil {
-		tok := p.pskRes.tentToken
-		s := p.pskRes.slot
+		tok, s := p.pskRes.tentToken, p.pskRes.slot
 		nextState.commitPSK = func() { s.CommitTentativeToken(tok) }
 		nextState.abortPSK = func() { s.AbortTentativeToken(tok) }
 	}

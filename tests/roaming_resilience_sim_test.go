@@ -793,7 +793,7 @@ func verifyOutageBoundsAndDrops(t *testing.T, nodeA, nodeC, nodeD *simPeerNode, 
 		t.Fatalf("handshake rate limiter failed to cap dials to offline Peer D: delta=%d", hsFailDelta)
 	}
 	stC, okC := nodeA.eng.PeerStats(nodeC.id)
-	if !okC || stC.QueueLen > 256 {
+	if !okC || stC.QueueLen > engine.CoDelCapacity(engine.ProfileDesktop) {
 		t.Fatalf("Peer C CoDel queue exceeded bound: %+v", stC)
 	}
 	dropDeadline := time.Now().Add(2 * time.Second)
@@ -934,11 +934,12 @@ func TestSimTransientP2PFailureAndRecovery(t *testing.T) {
 	proxyC.SetBlackhole(false)
 	verifyTransientPeerRecoveries(t, ctx, nodeA, nodeC, nodeD, dOpts)
 
-	codelQ := engine.NewCoDelQueue(engine.CoDelCapacity(engine.ProfileDesktop))
-	for i := range 320 {
+	desktopCap := engine.CoDelCapacity(engine.ProfileDesktop)
+	codelQ := engine.NewCoDelQueue(desktopCap)
+	for i := range desktopCap + 64 {
 		codelQ.Enqueue([]byte{byte(i)})
 	}
-	if codelQ.Len() != 256 || codelQ.OverflowDrops() != 64 {
+	if codelQ.Len() != desktopCap || codelQ.OverflowDrops() != 64 {
 		t.Fatalf("CoDelQueue cap/overflow mismatch: len=%d overflow=%d", codelQ.Len(), codelQ.OverflowDrops())
 	}
 
@@ -2068,34 +2069,39 @@ func newSimBurstCipherPair(t *testing.T) (*envelope.SessionCipher, *envelope.Ses
 	return sender, receiver
 }
 
-func verifyReplayWindow2048Boundary(t *testing.T, sender, receiver *envelope.SessionCipher, startCtr int) {
+func verifyReplayWindowBoundary(t *testing.T, sender, receiver *envelope.SessionCipher, startCtr int) {
 	t.Helper()
+	const (
+		tooOldCtr = 200
+		edgeCtr   = tooOldCtr + 1
+	)
+	jumpCtr := tooOldCtr + envelope.ReplayWindowSize
 	var pktTooOld, pktAtEdge, pktJump []byte
-	for c := startCtr; c <= 2248; c++ {
+	for c := startCtr; c <= jumpCtr; c++ {
 		wire, ctr, err := sender.SealFrame(nil, envelope.FrameData, fmt.Appendf(nil, "advance-%d", c))
 		if err != nil {
 			t.Fatal(err)
 		}
 		switch ctr {
-		case 200:
+		case tooOldCtr:
 			pktTooOld = wire
-		case 201:
+		case edgeCtr:
 			pktAtEdge = wire
-		case 2248:
+		case uint64(jumpCtr):
 			pktJump = wire
 		}
 	}
 	if _, _, _, err := receiver.OpenFrame(nil, pktJump); err != nil {
-		t.Fatalf("window advance ctr=2248 failed: %v", err)
+		t.Fatalf("window advance ctr=%d failed: %v", jumpCtr, err)
 	}
 	if _, _, _, err := receiver.OpenFrame(nil, pktTooOld); !errors.Is(err, envelope.ErrReplayDetected) {
-		t.Fatalf("ctr=200 (2048 behind 2248) must be rejected as ErrReplayDetected, got %v", err)
+		t.Fatalf("ctr=%d (%d behind %d) must be rejected as ErrReplayDetected, got %v", tooOldCtr, envelope.ReplayWindowSize, jumpCtr, err)
 	}
-	if _, _, ctr, err := receiver.OpenFrame(nil, pktAtEdge); err != nil || ctr != 201 {
-		t.Fatalf("ctr=201 (window edge) must be accepted, got ctr=%d err=%v", ctr, err)
+	if _, _, ctr, err := receiver.OpenFrame(nil, pktAtEdge); err != nil || ctr != edgeCtr {
+		t.Fatalf("ctr=%d (window edge) must be accepted, got ctr=%d err=%v", edgeCtr, ctr, err)
 	}
 	if _, _, _, err := receiver.OpenFrame(nil, pktAtEdge); !errors.Is(err, envelope.ErrReplayDetected) {
-		t.Fatalf("replayed window-edge ctr=201 must be rejected, got %v", err)
+		t.Fatalf("replayed window-edge ctr=%d must be rejected, got %v", edgeCtr, err)
 	}
 }
 
@@ -2140,8 +2146,8 @@ func runBurst128AntiReplaySubtest(t *testing.T) {
 		}
 	}
 
-	verifyReplayWindow2048Boundary(t, sender, receiver, burstN)
-	t.Logf("Burst128 subtest PASS: 128/128 shuffled packets delivered, 128/128 duplicates rejected, >2048-old rejected, edge accepted")
+	verifyReplayWindowBoundary(t, sender, receiver, burstN)
+	t.Logf("Burst128 subtest PASS: 128/128 shuffled packets delivered, 128/128 duplicates rejected, >%d-old rejected, edge accepted", envelope.ReplayWindowSize)
 }
 
 func TestSimGlareDroppedRekeyCommitAndBurstReorder(t *testing.T) {
@@ -2229,6 +2235,6 @@ func TestSimGlareDroppedRekeyCommitAndBurstReorder(t *testing.T) {
 	// --- Subtest 2: Mid-Rekey Dropped RekeyCommit Frame ---
 	t.Run("DroppedRekeyCommitPromotesOnFirstNewSessionPacket", runDroppedRekeyCommitSubtest)
 
-	// --- Subtest 3: 128-Packet Burst Reordering & RFC 6479 2048-Packet Anti-Replay ---
+	// --- Subtest 3: 128-Packet Burst Reordering & RFC 6479 Anti-Replay Window ---
 	t.Run("Burst128OutOfOrderAndAntiReplay", runBurst128AntiReplaySubtest)
 }

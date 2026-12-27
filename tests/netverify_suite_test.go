@@ -684,7 +684,7 @@ func TestNetVerifyDynamicMSSAndReplayWindow(t *testing.T) {
 		verifyMSSClampProfile(t, tc.name, tc.budget, tc.wantMSS4, tc.wantMSS6)
 	}
 
-	// RFC 6479 2048-packet anti-replay window.
+	// RFC 6479 sliding anti-replay window.
 	var win envelope.ReplayWindow
 	if !win.Accept(0) {
 		t.Fatal("seq 0 rejected")
@@ -692,14 +692,15 @@ func TestNetVerifyDynamicMSSAndReplayWindow(t *testing.T) {
 	if win.Accept(0) {
 		t.Fatal("duplicate seq 0 accepted")
 	}
-	if !win.Accept(3000) {
-		t.Fatal("seq 3000 rejected")
+	high := uint64(envelope.ReplayWindowSize) + 1000
+	if !win.Accept(high) {
+		t.Fatalf("seq %d rejected", high)
 	}
-	if win.Accept(3000 - envelope.ReplayWindowSize) {
-		t.Fatal("seq outside 2048-packet window accepted")
+	if win.Accept(high - envelope.ReplayWindowSize) {
+		t.Fatal("seq outside replay window accepted")
 	}
-	if !win.Accept(3000 - envelope.ReplayWindowSize + 1) {
-		t.Fatal("seq inside 2048-packet window edge rejected")
+	if !win.Accept(high - envelope.ReplayWindowSize + 1) {
+		t.Fatal("seq inside replay window edge rejected")
 	}
 }
 

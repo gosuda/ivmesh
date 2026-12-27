@@ -205,7 +205,7 @@ func (e *Engine) restorePeerSnapshotLocked(snap peerUpsertSnapshot, nodeID [16]b
 		return
 	}
 	snap.peer.cert.Store(snap.prevCert)
-	snap.peer.certView.Store(snap.prevCertView)
+	snap.peer.certView.Store(snap.prevCertView.CloneWithNewCertGen())
 	snap.peer.routePriority.Store(snap.prevRoutePriority)
 	snap.peer.routerHash = snap.prevRouterHash
 	snap.peer.destB32 = snap.prevDestB32
@@ -324,13 +324,12 @@ func (e *Engine) ApplyCRL(newCRL *cert.CRL) error {
 func (e *Engine) evictPeerState(p *peerEntry) {
 	p.mu.Lock()
 	p.revoked = true
-	active := p.active
+	p.revokedFlag.Store(true)
+	active := clearPeerActiveLocked(p)
 	prev := p.prev
-	pending := p.pendingRekey
-	p.active = nil
 	p.prev = nil
-	p.pendingRekey = nil
-	p.pendingRekeyBase = nil
+	pending := p.pendingRekey
+	clearPendingRekeyLocked(p)
 	stopPeerTimersLocked(p)
 	rekeyCancel := p.rekeyCancel
 	p.rekeyCancel = nil
@@ -640,14 +639,17 @@ func (e *Engine) peerEffectiveBudget(p *peerEntry) int {
 	return l3.EffectiveL3Budget(l3.UnshapedRecommended, false, e.budgetCfg)
 }
 
+// rebuildRouteTableLocked requires exclusive e.peersMu.Lock().
 func (e *Engine) rebuildRouteTableLocked() {
+	e.routesEpoch++
 	rt := &routeTable{
-		byIP: make(map[netip.Addr]*peerEntry, len(e.peersByID)*2),
+		epoch: e.routesEpoch,
+		byIP:  make(map[netip.Addr]*peerEntry, len(e.peersByID)*2),
 	}
-	lc := e.localCtxPtr.Load()
+	lcSnap := e.localCtxPtr.Load()
 	var activeExit [16]byte
-	if lc != nil {
-		activeExit = lc.ActiveExitNodeID
+	if lcSnap != nil {
+		activeExit = lcSnap.ctx.ActiveExitNodeID
 	}
 	for _, p := range e.peersByID {
 		appendPeerRoutes(rt, p, activeExit)
@@ -667,24 +669,7 @@ func appendPeerRoutes(rt *routeTable, p *peerEntry, activeExit [16]byte) {
 	if cv.MeshIPv6.IsValid() {
 		rt.byIP[cv.MeshIPv6.Unmap()] = p
 	}
-	for _, sub := range cv.ApprovedSubnetRoutes {
-		if sub.Prefix.IsValid() && sub.Prefix.Bits() > 0 {
-			rt.subnets = append(rt.subnets, subnetRouteEntry{
-				prefix: sub.Prefix.Masked(),
-				peer:   p,
-				noSNAT: sub.NoSNAT,
-			})
-		}
-	}
-	for _, z := range cv.ApprovedInteropZones {
-		if z.Prefix.IsValid() && z.Prefix.Bits() > 0 {
-			rt.interops = append(rt.interops, interopRouteEntry{
-				name:   z.Name,
-				prefix: z.Prefix.Masked(),
-				peer:   p,
-			})
-		}
-	}
+	appendPeerSubnetAndInteropRoutes(rt, p, cv)
 	if activeExit != ([16]byte{}) && p.nodeID == activeExit {
 		if cv.IsExitNodeV4 {
 			rt.exitV4 = p
@@ -692,6 +677,40 @@ func appendPeerRoutes(rt *routeTable, p *peerEntry, activeExit [16]byte) {
 		if cv.IsExitNodeV6 {
 			rt.exitV6 = p
 		}
+	}
+}
+
+func appendPeerSubnetAndInteropRoutes(rt *routeTable, p *peerEntry, cv *cryptokey.PeerCertView) {
+	for _, sub := range cv.ApprovedSubnetRoutes {
+		if !sub.Prefix.IsValid() || sub.Prefix.Bits() <= 0 {
+			continue
+		}
+		masked := sub.Prefix.Masked()
+		pfxStr := sub.PrefixStr
+		if pfxStr == "" {
+			pfxStr = masked.String()
+		}
+		rt.subnets = append(rt.subnets, subnetRouteEntry{
+			prefix:    masked,
+			prefixStr: pfxStr,
+			peer:      p,
+			noSNAT:    sub.NoSNAT,
+		})
+	}
+	for _, z := range cv.ApprovedInteropZones {
+		if !z.Prefix.IsValid() || z.Prefix.Bits() <= 0 {
+			continue
+		}
+		zSel := z.ZoneSelector
+		if zSel == "" {
+			zSel = "zone:" + z.Name
+		}
+		rt.interops = append(rt.interops, interopRouteEntry{
+			name:         z.Name,
+			zoneSelector: zSel,
+			prefix:       z.Prefix.Masked(),
+			peer:         p,
+		})
 	}
 }
 
@@ -710,48 +729,51 @@ func sortRouteTable(rt *routeTable) {
 	})
 }
 
-func (e *Engine) lookupDestination(dstIP netip.Addr) (peer *peerEntry, dstPrincipal acl.Principal, ctOwner acl.OwnerBinding) {
+func peerCertGen(p *peerEntry) uint64 {
+	if cv := p.certView.Load(); cv != nil {
+		return cv.CertGen
+	}
+	return 0
+}
+
+func (e *Engine) lookupDestination(dstIP netip.Addr) (peer *peerEntry, dstPrincipal acl.Principal, ctOwner acl.OwnerBinding, certOrRouteGen uint64) {
 	rt := e.routesPtr.Load()
 	if rt == nil {
-		return nil, acl.Principal{}, acl.OwnerBinding{}
+		return nil, acl.Principal{}, acl.OwnerBinding{}, 0
 	}
 	u := dstIP.Unmap()
 	if p, ok := rt.byIP[u]; ok {
 		var tags []string
+		var gen uint64
 		if cv := p.certView.Load(); cv != nil {
 			tags = cv.Tags
+			gen = cv.CertGen
 		}
-		return p, acl.Principal{
-			NodeID: p.nodeIDStr,
-			IP:     u,
-			Tags:   tags,
-		}, acl.OwnerBinding{PeerNodeID: p.nodeID}
+		return p, acl.Principal{NodeID: p.nodeIDStr, IP: u, Tags: tags}, acl.OwnerBinding{PeerNodeID: p.nodeID}, gen
 	}
+	return lookupNonMeshDestination(rt, u)
+}
+
+func lookupNonMeshDestination(rt *routeTable, u netip.Addr) (*peerEntry, acl.Principal, acl.OwnerBinding, uint64) {
 	for _, z := range rt.interops {
 		if z.prefix.Contains(u) {
-			return z.peer, acl.Principal{
-				IP:   u,
-				Zone: "zone:" + z.name,
-			}, acl.OwnerBinding{PeerNodeID: z.peer.nodeID}
+			return z.peer, acl.Principal{IP: u, Zone: z.zoneSelector}, acl.OwnerBinding{PeerNodeID: z.peer.nodeID}, peerCertGen(z.peer)
 		}
 	}
 	for _, sub := range rt.subnets {
-		if sub.prefix.Contains(u) {
-			owner := acl.OwnerBinding{PeerNodeID: sub.peer.nodeID}
-			if sub.noSNAT {
-				owner = acl.OwnerBinding{RouteSelector: sub.prefix.String()}
-			}
-			return sub.peer, acl.Principal{
-				IP:             u,
-				SubnetSelector: sub.prefix.String(),
-			}, owner
+		if !sub.prefix.Contains(u) {
+			continue
 		}
+		if sub.noSNAT {
+			return sub.peer, acl.Principal{IP: u, SubnetSelector: sub.prefixStr}, acl.OwnerBinding{RouteSelector: sub.prefixStr}, rt.epoch
+		}
+		return sub.peer, acl.Principal{IP: u, SubnetSelector: sub.prefixStr}, acl.OwnerBinding{PeerNodeID: sub.peer.nodeID}, peerCertGen(sub.peer)
 	}
 	if u.Is4() && rt.exitV4 != nil {
-		return rt.exitV4, acl.Principal{IP: u}, acl.OwnerBinding{PeerNodeID: rt.exitV4.nodeID}
+		return rt.exitV4, acl.Principal{IP: u}, acl.OwnerBinding{PeerNodeID: rt.exitV4.nodeID}, peerCertGen(rt.exitV4)
 	}
 	if u.Is6() && rt.exitV6 != nil {
-		return rt.exitV6, acl.Principal{IP: u}, acl.OwnerBinding{PeerNodeID: rt.exitV6.nodeID}
+		return rt.exitV6, acl.Principal{IP: u}, acl.OwnerBinding{PeerNodeID: rt.exitV6.nodeID}, peerCertGen(rt.exitV6)
 	}
-	return nil, acl.Principal{}, acl.OwnerBinding{}
+	return nil, acl.Principal{}, acl.OwnerBinding{}, 0
 }

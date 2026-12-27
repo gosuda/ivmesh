@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/bits"
 	"net"
 	"net/netip"
 	"time"
@@ -44,18 +45,25 @@ func (e *Engine) tunReadLoop() {
 			}
 			continue
 		}
+		now := e.nowTime()
+		var touchedMask uint64
 		for i := range n {
 			sz := sizes[i]
 			if sz <= 0 || device.Headroom+sz > len(bufs[i]) {
 				continue
 			}
 			pkt := bufs[i][device.Headroom : device.Headroom+sz]
-			e.handleOutboundPacket(pkt, icmpBuf[:0])
+			e.handleOutboundPacket(pkt, icmpBuf[:0], now, &touchedMask)
+		}
+		for touchedMask != 0 {
+			idx := bits.TrailingZeros64(touchedMask)
+			touchedMask &= touchedMask - 1
+			e.signalShard(idx)
 		}
 	}
 }
 
-func (e *Engine) handleOutboundPacket(pkt []byte, icmpScratch []byte) {
+func (e *Engine) handleOutboundPacket(pkt []byte, icmpScratch []byte, now time.Time, touchedMask *uint64) {
 	info, err := l3.Parse(pkt)
 	if err != nil {
 		return
@@ -67,25 +75,29 @@ func (e *Engine) handleOutboundPacket(pkt []byte, icmpScratch []byte) {
 		return
 	}
 
-	peer, dstPrincipal, ctOwner := e.lookupDestination(info.DstIP)
+	peer, dstPrincipal, ctOwner, certOrRouteGen := e.lookupDestination(info.DstIP)
 	if peer == nil {
 		return
 	}
 
-	lc := e.localCtxPtr.Load()
+	lcSnap := e.localCtxPtr.Load()
+	polSnap := e.policyPtr.Load()
 	srcPrincipal := acl.Principal{
-		NodeID: lc.LocalNodeIDHex,
+		NodeID: lcSnap.ctx.LocalNodeIDHex,
 		IP:     info.SrcIP.Unmap(),
-		Tags:   lc.LocalTags,
+		Tags:   lcSnap.ctx.LocalTags,
 	}
 
-	// Bidirectional sender pre-filter: permit if active inbound ConnTrack OR egress ACL allows.
-	dec := acl.CheckOutboundPreFilter(e.policyPtr.Load(), e.connTrack, acl.PacketCheck{
-		Owner: ctOwner,
-		Src:   srcPrincipal,
-		Dst:   dstPrincipal,
-		Pkt:   pkt,
-		Info:  info,
+	// Bidirectional sender pre-filter: permit if active ConnTrack return/forward OR egress ACL allows.
+	dec := acl.CheckOutboundPreFilter(polSnap.policy, e.connTrack, acl.PacketCheck{
+		Owner:          ctOwner,
+		Src:            srcPrincipal,
+		Dst:            dstPrincipal,
+		Pkt:            pkt,
+		Info:           info,
+		PolicyEpoch:    polSnap.epoch,
+		LocalCtxGen:    lcSnap.gen,
+		CertOrRouteGen: certOrRouteGen,
 	})
 	if !dec.Allowed {
 		e.aclDrops.Add(1)
@@ -99,17 +111,29 @@ func (e *Engine) handleOutboundPacket(pkt []byte, icmpScratch []byte) {
 		return
 	}
 
-	if e.maybeSynthesizeICMPv4FragNeeded(pkt, info, budget, lc.LocalMeshIPv4, icmpScratch) {
+	if e.maybeSynthesizeICMPv4FragNeeded(pkt, info, budget, lcSnap.ctx.LocalMeshIPv4, icmpScratch) {
 		return
 	}
+	e.enqueueOrStageOutboundPacket(peer, pkt, now, touchedMask)
+}
 
-	hasActive, revoked := e.checkPeerActiveSession(peer, e.nowTime())
-	if revoked {
+func (e *Engine) enqueueOrStageOutboundPacket(peer *peerEntry, pkt []byte, now time.Time, touchedMask *uint64) {
+	if peer.revokedFlag.Load() {
 		return
 	}
-	if hasActive {
-		if peer.egress.EnqueueCopy(pkt) {
-			e.signalShard(peer.shardIdx)
+	if active := peer.activePtr.Load(); active != nil && active.Cipher != nil {
+		if active.Cipher.IsHardExpired(now) {
+			e.retireExpiredActiveSession(peer, active)
+			peer.staging.Push(bytes.Clone(pkt))
+			e.maybeStartHandshake(peer)
+			return
+		}
+		if peer.egress.EnqueueCopyAt(pkt, now) {
+			if peer.shardIdx < 64 && touchedMask != nil {
+				*touchedMask |= uint64(1) << uint(peer.shardIdx)
+			} else {
+				e.signalShard(peer.shardIdx)
+			}
 		}
 		return
 	}
@@ -134,25 +158,6 @@ func (e *Engine) maybeSynthesizeICMPv4FragNeeded(pkt []byte, info l3.PacketInfo,
 		_, _ = e.dev.WriteBatch([][]byte{frame}, device.Headroom)
 	}
 	return true
-}
-
-func (e *Engine) checkPeerActiveSession(peer *peerEntry, now time.Time) (hasActive, revoked bool) {
-	var expiredActive *handshake.SessionState
-	peer.mu.Lock()
-	revoked = peer.revoked
-	if !revoked && peer.active != nil {
-		if peer.active.Cipher != nil && peer.active.Cipher.IsHardExpired(now) {
-			expiredActive = peer.active
-			peer.active = nil
-		} else {
-			hasActive = true
-		}
-	}
-	peer.mu.Unlock()
-	if expiredActive != nil {
-		e.removeRxSessionAndClear(expiredActive)
-	}
-	return hasActive, revoked
 }
 
 func (e *Engine) signalShard(idx int) {
@@ -327,13 +332,16 @@ func (e *Engine) processShardCtrlDatagram(sh *outboundShard, dg shardDatagram) b
 	return true
 }
 
+type outboundBatchSlot [device.Headroom + codelSlabSize + device.Tailroom]byte
+
 func (e *Engine) outboundWriteLoop(sh *outboundShard) {
-	var sealBuf []byte
-	var batchStorage [outboundBatchSize][codelSlabSize]byte
-	var batchSlices [outboundBatchSize][]byte
+	batchCap := outboundBatchSizeFor(e.cfg.IVNP.Profile)
+	batchStorage := make([]outboundBatchSlot, batchCap)
+	batchSlices := make([][]byte, batchCap)
 	for i := range batchSlices {
-		batchSlices[i] = batchStorage[i][:]
+		batchSlices[i] = batchStorage[i][device.Headroom : device.Headroom+codelSlabSize : device.Headroom+codelSlabSize]
 	}
+	var sealBuf []byte
 
 	for {
 		select {
@@ -342,13 +350,13 @@ func (e *Engine) outboundWriteLoop(sh *outboundShard) {
 			return
 		case <-sh.notify:
 		}
-		if !e.drainShardTurn(sh, &batchStorage, &batchSlices, &sealBuf) {
+		if !e.drainShardTurn(sh, batchStorage, batchSlices, &sealBuf) {
 			return
 		}
 	}
 }
 
-func (e *Engine) drainShardTurn(sh *outboundShard, batchStorage *[outboundBatchSize][codelSlabSize]byte, batchSlices *[outboundBatchSize][]byte, sealBuf *[]byte) bool {
+func (e *Engine) drainShardTurn(sh *outboundShard, batchStorage []outboundBatchSlot, batchSlices [][]byte, sealBuf *[]byte) bool {
 	// Drain control/probe datagrams and round-robin across all peers assigned to this shard.
 	for {
 		if e.ctx.Err() != nil {
@@ -357,14 +365,25 @@ func (e *Engine) drainShardTurn(sh *outboundShard, batchStorage *[outboundBatchS
 		}
 		e.drainShardCtrlQueue(sh)
 
-		chosen, batchN := dequeueNextShardBatch(sh, batchSlices[:])
+		chosen, batchN := dequeueNextShardBatch(sh, batchSlices)
 		if chosen == nil {
 			e.drainShardCtrlQueue(sh)
 			return true
 		}
-		e.sendPeerBatch(sh, chosen, batchSlices[:batchN], sealBuf)
-		resetOversizedBatchSlices(batchStorage, batchSlices, batchN)
+		e.sendAndClearPeerBatch(sh, chosen, batchStorage, batchSlices, batchN, sealBuf)
 	}
+}
+
+func (e *Engine) sendAndClearPeerBatch(
+	sh *outboundShard,
+	chosen *peerEntry,
+	batchStorage []outboundBatchSlot,
+	batchSlices [][]byte,
+	batchN int,
+	sealBuf *[]byte,
+) {
+	defer clearAndResetBatchSlots(batchStorage, batchSlices, batchN, sealBuf)
+	e.sendPeerBatch(sh, chosen, batchStorage, batchSlices[:batchN], sealBuf)
 }
 
 func dequeueNextShardBatch(sh *outboundShard, batchSlices [][]byte) (*peerEntry, int) {
@@ -382,22 +401,32 @@ func dequeueNextShardBatch(sh *outboundShard, batchSlices [][]byte) (*peerEntry,
 	return nil, 0
 }
 
-func resetOversizedBatchSlices(batchStorage *[outboundBatchSize][codelSlabSize]byte, batchSlices *[outboundBatchSize][]byte, batchN int) {
-	// Reset any slot whose capacity diverged (oversized >2048 packet)
-	// so no heap slice is pinned across future iterations.
+func clearAndResetBatchSlots(batchStorage []outboundBatchSlot, batchSlices [][]byte, batchN int, sealBuf *[]byte) {
+	// Wipe both in-place batch slots (including header/ciphertext/tag) and any
+	// oversized (>2048 B) heap fallback slices before resetting slices for reuse.
+	const clearStart = device.Headroom - envelope.HeaderSize
 	for i := range batchN {
-		if cap(batchSlices[i]) != codelSlabSize {
-			batchSlices[i] = batchStorage[i][:]
+		pkt := batchSlices[i]
+		if len(pkt) > 0 && &pkt[0] == &batchStorage[i][device.Headroom] {
+			clearEnd := min(len(batchStorage[i]), device.Headroom+len(pkt)+envelope.TagSize)
+			clear(batchStorage[i][clearStart:clearEnd])
+		} else {
+			clear(pkt)
 		}
+		batchSlices[i] = batchStorage[i][device.Headroom : device.Headroom+codelSlabSize : device.Headroom+codelSlabSize]
+	}
+	if len(*sealBuf) > 0 {
+		clear(*sealBuf)
+		*sealBuf = (*sealBuf)[:0]
 	}
 }
 
-func (e *Engine) sendPeerBatch(sh *outboundShard, chosen *peerEntry, batch [][]byte, sealBuf *[]byte) {
-	chosen.mu.Lock()
-	active := chosen.active
-	revoked := chosen.revoked
-	chosen.mu.Unlock()
-	if revoked || active == nil || active.Cipher == nil {
+func (e *Engine) sendPeerBatch(sh *outboundShard, chosen *peerEntry, batchStorage []outboundBatchSlot, batch [][]byte, sealBuf *[]byte) {
+	if chosen.revokedFlag.Load() {
+		return
+	}
+	active := chosen.activePtr.Load()
+	if active == nil || active.Cipher == nil {
 		return
 	}
 	if !e.ensurePeerRouteForBatch(chosen, batch) {
@@ -410,27 +439,35 @@ func (e *Engine) sendPeerBatch(sh *outboundShard, chosen *peerEntry, batch [][]b
 	}
 
 	tx := peerBatchSender{
-		sh:      sh,
-		chosen:  chosen,
-		active:  active,
-		dst:     ivnp.Addr{Hash: chosen.destHash, Port: IVNPDataPort},
-		now:     now,
-		sealBuf: sealBuf,
+		sh:           sh,
+		chosen:       chosen,
+		active:       active,
+		dst:          ivnp.Addr{Hash: chosen.destHash, Port: IVNPDataPort},
+		now:          now,
+		batchStorage: batchStorage,
+		sealBuf:      sealBuf,
 	}
 	for i := range batch {
-		if !e.sealAndSendBatchPacket(&tx, batch[i:]) {
-			return
+		if !e.sealAndSendBatchPacket(&tx, i, batch[i:]) {
+			break
 		}
+	}
+	if tx.sentPkts > 0 {
+		chosen.txPackets.Add(tx.sentPkts)
+		chosen.txBytes.Add(tx.sentBytes)
 	}
 }
 
 type peerBatchSender struct {
-	sh      *outboundShard
-	chosen  *peerEntry
-	active  *handshake.SessionState
-	dst     ivnp.Addr
-	now     time.Time
-	sealBuf *[]byte
+	sh           *outboundShard
+	chosen       *peerEntry
+	active       *handshake.SessionState
+	dst          ivnp.Addr
+	now          time.Time
+	batchStorage []outboundBatchSlot
+	sealBuf      *[]byte
+	sentPkts     uint64
+	sentBytes    uint64
 }
 
 func (e *Engine) ensurePeerRouteForBatch(chosen *peerEntry, batch [][]byte) bool {
@@ -457,10 +494,21 @@ func restagePackets(peer *peerEntry, pkts [][]byte) {
 	}
 }
 
-func (e *Engine) sealAndSendBatchPacket(tx *peerBatchSender, remaining [][]byte) bool {
+func (e *Engine) sealAndSendBatchPacket(tx *peerBatchSender, slotIdx int, remaining [][]byte) bool {
+	if tx.chosen.revokedFlag.Load() {
+		return false
+	}
 	pkt := remaining[0]
-	var err error
-	*tx.sealBuf, _, err = tx.active.Cipher.SealFrameAt((*tx.sealBuf)[:0], envelope.FrameData, pkt, tx.now)
+	var (
+		sealed []byte
+		err    error
+	)
+	if len(pkt) > 0 && &pkt[0] == &tx.batchStorage[slotIdx][device.Headroom] {
+		sealed, _, err = tx.active.Cipher.SealFrameInPlace(tx.batchStorage[slotIdx][:], device.Headroom, len(pkt), envelope.FrameData, tx.now)
+	} else {
+		*tx.sealBuf, _, err = tx.active.Cipher.SealFrameAt((*tx.sealBuf)[:0], envelope.FrameData, pkt, tx.now)
+		sealed = *tx.sealBuf
+	}
 	if err != nil {
 		if errors.Is(err, envelope.ErrSessionExpired) {
 			e.retireExpiredActiveSession(tx.chosen, tx.active)
@@ -471,9 +519,9 @@ func (e *Engine) sealAndSendBatchPacket(tx *peerBatchSender, remaining [][]byte)
 		return !errors.Is(err, envelope.ErrSessionClosed)
 	}
 
-	if _, err := e.writeShardDatagram(tx.sh, *tx.sealBuf, tx.dst); err == nil {
-		tx.chosen.txPackets.Add(1)
-		tx.chosen.txBytes.Add(uint64(len(pkt)))
+	if _, err := e.writeShardDatagram(tx.sh, sealed, tx.dst); err == nil {
+		tx.sentPkts++
+		tx.sentBytes += uint64(len(pkt))
 		return true
 	} else {
 		e.logger.Debug("outbound datagram write failed", "peer", tx.chosen.nodeIDStr, "err", err)
@@ -585,7 +633,8 @@ func collectIdleSessionsToWipe(p *peerEntry, now time.Time) []*handshake.Session
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	activityIdle := !p.lastActivity.IsZero() && now.Sub(p.lastActivity) >= envelope.IdleWipeTime
+	lastNano := p.lastActivityNano.Load()
+	activityIdle := lastNano != 0 && now.UnixNano()-lastNano >= int64(envelope.IdleWipeTime)
 	if p.active != nil {
 		cipherExpired := p.active.Cipher != nil && (p.active.Cipher.IsIdleExpired(now) || p.active.Cipher.IsHardExpired(now))
 		if !activityIdle && !cipherExpired {
@@ -611,9 +660,8 @@ func collectIdleSessionsToWipe(p *peerEntry, now time.Time) []*handshake.Session
 
 func detachAllPeerSessionsLocked(p *peerEntry) []*handshake.SessionState {
 	var toWipe []*handshake.SessionState
-	if p.active != nil {
-		toWipe = append(toWipe, p.active)
-		p.active = nil
+	if old := clearPeerActiveLocked(p); old != nil {
+		toWipe = append(toWipe, old)
 	}
 	if p.prev != nil {
 		toWipe = append(toWipe, p.prev)
@@ -621,8 +669,7 @@ func detachAllPeerSessionsLocked(p *peerEntry) []*handshake.SessionState {
 	}
 	if p.pendingRekey != nil {
 		toWipe = append(toWipe, p.pendingRekey)
-		p.pendingRekey = nil
-		p.pendingRekeyBase = nil
+		clearPendingRekeyLocked(p)
 	}
 	stopPeerTimersLocked(p)
 	return toWipe
@@ -635,8 +682,7 @@ func (e *Engine) retireExpiredActiveSession(peer *peerEntry, target *handshake.S
 	var wiped *handshake.SessionState
 	peer.mu.Lock()
 	if peer.active == target {
-		wiped = peer.active
-		peer.active = nil
+		wiped = clearPeerActiveLocked(peer)
 	}
 	peer.mu.Unlock()
 	if wiped != nil {
@@ -652,6 +698,7 @@ func (e *Engine) removeRxSessionAndClear(state *handshake.SessionState) {
 	if state.Cipher != nil {
 		if cur, ok := e.rxSessions[state.Cipher.LocalRxIndex()]; ok && cur.state == state {
 			delete(e.rxSessions, state.Cipher.LocalRxIndex())
+			e.publishRxSessionsLocked()
 		}
 	}
 	e.rxMu.Unlock()

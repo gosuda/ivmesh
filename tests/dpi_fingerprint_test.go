@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/sha512"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -691,6 +695,9 @@ type dpiUDPTap struct {
 
 	mu         sync.Mutex
 	lengths    []int
+	dirALens   []int
+	dirBLens   []int
+	initials   [][]byte
 	byteCounts [256]uint64
 	totalBytes uint64
 
@@ -719,14 +726,41 @@ func newDPIUDPTap(t *testing.T, bindA, bindB netip.AddrPort) *dpiUDPTap {
 	tap.wg.Add(2)
 	// tapA is A's advertised address: packets arriving here are B -> A,
 	// forwarded from tapB so A observes B's address as tapB.
-	go tap.pump(tapA, tapB, tap.bindA)
+	go tap.pump(tapA, tapB, tap.bindA, false)
 	// tapB is B's advertised address: packets arriving here are A -> B,
 	// forwarded from tapA so B observes A's address as tapA.
-	go tap.pump(tapB, tapA, tap.bindB)
+	go tap.pump(tapB, tapA, tap.bindB, true)
 	return tap
 }
 
-func (tap *dpiUDPTap) pump(in, out *net.UDPConn, dst *net.UDPAddr) {
+func (tap *dpiUDPTap) recordPacket(pkt []byte, isAtoB bool) {
+	// Capture client QUIC v1 Long Header Initial packets (Fixed Bit=1, type=0x00,
+	// 8 B DCID, 0 B SCID) regardless of which peer dialed first.
+	if len(pkt) >= 15 && pkt[0]&0xc0 == 0xc0 && (pkt[0]&0x30)>>4 == 0x00 && pkt[5] == 8 && pkt[14] == 0 {
+		tap.mu.Lock()
+		if len(tap.initials) < 8 {
+			tap.initials = append(tap.initials, append([]byte(nil), pkt...))
+		}
+		tap.mu.Unlock()
+	}
+	if !tap.recording.Load() {
+		return
+	}
+	tap.mu.Lock()
+	tap.lengths = append(tap.lengths, len(pkt))
+	if isAtoB {
+		tap.dirALens = append(tap.dirALens, len(pkt))
+	} else {
+		tap.dirBLens = append(tap.dirBLens, len(pkt))
+	}
+	tap.totalBytes += uint64(len(pkt))
+	for _, b := range pkt {
+		tap.byteCounts[b]++
+	}
+	tap.mu.Unlock()
+}
+
+func (tap *dpiUDPTap) pump(in, out *net.UDPConn, dst *net.UDPAddr, isAtoB bool) {
 	defer tap.wg.Done()
 	buf := make([]byte, 4096)
 	for {
@@ -735,15 +769,7 @@ func (tap *dpiUDPTap) pump(in, out *net.UDPConn, dst *net.UDPAddr) {
 			return
 		}
 		if n > 0 {
-			if tap.recording.Load() {
-				tap.mu.Lock()
-				tap.lengths = append(tap.lengths, n)
-				tap.totalBytes += uint64(n)
-				for _, b := range buf[:n] {
-					tap.byteCounts[b]++
-				}
-				tap.mu.Unlock()
-			}
+			tap.recordPacket(buf[:n], isAtoB)
 			_, _ = out.WriteToUDP(buf[:n], dst)
 		}
 	}
@@ -812,6 +838,7 @@ type dpiWireNodeSpec struct {
 	netID          uint32
 	partSecret     []byte
 	disablePadding bool
+	vquicFallback  string
 	id             *ivnp.Identity
 	bind           netip.AddrPort
 	advertised     netip.AddrPort
@@ -841,6 +868,7 @@ func startDPIWireEngine(t *testing.T, ctx context.Context, spec dpiWireNodeSpec)
 			VQUICBind:            spec.bind,
 			VQUICAdvertised:      spec.advertised,
 			VQUICSNIs:            []string{"fonts.gstatic.com"},
+			VQUICFallbackAddr:    spec.vquicFallback,
 			Logger:               spec.logger,
 		},
 		Device: spec.dev,
@@ -1141,4 +1169,897 @@ func verifyDPIPort1CRLSyncPadding(t *testing.T) {
 func TestDPISoftRekeyJitterAndPort1PaddingSummary(t *testing.T) {
 	verifyDPISoftRekeyJitter(t)
 	verifyDPIPort1CRLSyncPadding(t)
+}
+
+func assertVQUICClientInitialInvariants(t *testing.T, tap *dpiUDPTap) {
+	t.Helper()
+	tap.mu.Lock()
+	initials := append([][]byte(nil), tap.initials...)
+	tap.mu.Unlock()
+	if len(initials) < 2 {
+		t.Fatalf("expected >= 2 captured client VQUIC Initial packets on the wire, got %d", len(initials))
+	}
+	for idx, initPkt := range initials {
+		if len(initPkt) != 1250 {
+			t.Fatalf("VQUIC Client Initial[%d] len = %d, want 1250", idx, len(initPkt))
+		}
+		if initPkt[0]&0x40 == 0 {
+			t.Fatalf("VQUIC Client Initial[%d] missing RFC 9000 Fixed Bit: 0x%02x", idx, initPkt[0])
+		}
+		if ver := binary.BigEndian.Uint32(initPkt[1:5]); ver != 0x00000001 {
+			t.Fatalf("VQUIC Client Initial[%d] version = 0x%08x, want 0x00000001", idx, ver)
+		}
+		dcidLen := int(initPkt[5])
+		if dcidLen != 8 {
+			t.Fatalf("VQUIC Client Initial[%d] DCIDLen = %d, want 8", idx, dcidLen)
+		}
+		if scidLen := int(initPkt[6+dcidLen]); scidLen != 0 {
+			t.Fatalf("VQUIC Client Initial[%d] SCIDLen = %d, want 0", idx, scidLen)
+		}
+	}
+}
+
+func pumpShapedBulkBurstWave(t *testing.T, ctx context.Context, src, dst *device.ChannelPacketDevice, flows [4][]byte, label string) {
+	t.Helper()
+	const burstN = 32
+	for i := range burstN {
+		if err := src.InjectOutbound(ctx, flows[i%4]); err != nil {
+			t.Fatalf("%s burst[%d] inject: %v", label, i, err)
+		}
+	}
+	for i := range burstN {
+		rCtx, rCancel := context.WithTimeout(ctx, 5*time.Second)
+		_, err := dst.ReceiveInbound(rCtx)
+		rCancel()
+		if err != nil {
+			t.Fatalf("%s burst[%d] receive: %v", label, i, err)
+		}
+	}
+}
+
+func pumpShapedBulkRound(t *testing.T, ctx context.Context, ep dpiWireCaptureEndpoints, round int, flowsAB, flowsBA [4][]byte) {
+	t.Helper()
+	for f := range 4 {
+		if err := ep.devA.InjectOutbound(ctx, flowsAB[f]); err != nil {
+			t.Fatalf("round %d flow %d A->B inject: %v", round, f, err)
+		}
+		if err := ep.devB.InjectOutbound(ctx, flowsBA[f]); err != nil {
+			t.Fatalf("round %d flow %d B->A inject: %v", round, f, err)
+		}
+	}
+	for range 4 {
+		rCtx, rCancel := context.WithTimeout(ctx, 5*time.Second)
+		_, err := ep.devB.ReceiveInbound(rCtx)
+		rCancel()
+		if err != nil {
+			t.Fatalf("round %d devB receive: %v", round, err)
+		}
+		rCtx2, rCancel2 := context.WithTimeout(ctx, 5*time.Second)
+		_, err2 := ep.devA.ReceiveInbound(rCtx2)
+		rCancel2()
+		if err2 != nil {
+			t.Fatalf("round %d devA receive: %v", round, err2)
+		}
+	}
+}
+
+func driveAndVerifyShapedBulk4Flows(t *testing.T, ctx context.Context, ep dpiWireCaptureEndpoints) {
+	t.Helper()
+	const bulkPayloadLen = l3.ShapedVQUICBudget - 28
+	var flowsAB, flowsBA [4][]byte
+	for f := range 4 {
+		flowsAB[f] = buildPerfIPv4UDP(ep.ipA4, ep.ipB4, uint16(43000+f), uint16(9200+f), bytes.Repeat([]byte{byte(0x31 + f)}, bulkPayloadLen))
+		flowsBA[f] = buildPerfIPv4UDP(ep.ipB4, ep.ipA4, uint16(9200+f), uint16(43000+f), bytes.Repeat([]byte{byte(0x71 + f)}, bulkPayloadLen))
+	}
+
+	ep.tap.setRecording(true)
+	for r := range 48 {
+		pumpShapedBulkRound(t, ctx, ep, r, flowsAB, flowsBA)
+	}
+	// Pipelined 32-packet bursts exercise the <= 16 shaped burst cap on live wire.
+	pumpShapedBulkBurstWave(t, ctx, ep.devA, ep.devB, flowsAB, "A->B")
+	pumpShapedBulkBurstWave(t, ctx, ep.devB, ep.devA, flowsBA, "B->A")
+	ep.tap.setRecording(false)
+
+	m := ep.tap.metrics()
+	ep.tap.mu.Lock()
+	dirA := append([]int(nil), ep.tap.dirALens...)
+	dirB := append([]int(nil), ep.tap.dirBLens...)
+	ep.tap.mu.Unlock()
+
+	t.Logf("Shaped VQUIC 4-flow bulk: packets=%d max=%d entropy=%.4f dirA=%d dirB=%d",
+		m.packets, m.max, m.shannonEntropy, len(dirA), len(dirB))
+	if m.max > 1250 {
+		t.Fatalf("Shaped VQUIC bulk maxWireLen = %d > 1250", m.max)
+	}
+	if m.shannonEntropy < 7.8 {
+		t.Fatalf("Shaped VQUIC bulk Shannon entropy = %.4f < 7.8", m.shannonEntropy)
+	}
+	assertExact1250BulkDir(t, "A->B", dirA)
+	assertExact1250BulkDir(t, "B->A", dirB)
+}
+
+func assertExact1250BulkDir(t *testing.T, label string, lens []int) {
+	t.Helper()
+	bulkCount := 0
+	for _, l := range lens {
+		if l >= 1200 {
+			bulkCount++
+			if l != 1250 {
+				t.Fatalf("%s Shaped bulk wire length = %d, want exact 1250", label, l)
+			}
+		}
+	}
+	if bulkCount < 100 {
+		t.Fatalf("%s expected >= 100 bulk wire packets, got %d", label, bulkCount)
+	}
+}
+
+func TestDPIShapedVQUICBulkUniform1250BAndInitialWire(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	const meshID = "dpi-vquic-bulk-1250"
+	const netID uint32 = 124
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ca := newPerfTestCA(t, meshID)
+
+	idA, err := ivnp.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idA.ReleaseSensitive()
+	idB, err := ivnp.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idB.ReleaseSensitive()
+
+	nodeIDA := [16]byte{0x41, 0x42, 0x43, 0x44}
+	nodeIDB := [16]byte{0x51, 0x52, 0x53, 0x54}
+	ipA4 := netip.MustParseAddr("10.242.1.10")
+	ipB4 := netip.MustParseAddr("10.242.1.20")
+	certA, privA := ca.issueNodeCert(t, perfNodeCertSpec{
+		nodeID: nodeIDA, destHash: ivnp.Hash(idA.Hash()),
+		ipv4: ipA4.String(), ipv6: "fd22:3344:5567::10", tags: []string{"tag:node"}, serial: 101,
+	})
+	certB, privB := ca.issueNodeCert(t, perfNodeCertSpec{
+		nodeID: nodeIDB, destHash: ivnp.Hash(idB.Hash()),
+		ipv4: ipB4.String(), ipv6: "fd22:3344:5567::20", tags: []string{"tag:node"}, serial: 102,
+	})
+	policy, err := acl.Compile(acl.PolicySpec{
+		DefaultAction: acl.ActionDeny,
+		Rules: []acl.RuleSpec{{
+			ID: "allow-nodes", Src: []string{"tag:node"}, Dst: []string{"tag:node"}, Proto: "any", Action: acl.ActionAllow,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bindA := reservePerfLoopbackUDP(t)
+	bindB := reservePerfLoopbackUDP(t)
+	tap := newDPIUDPTap(t, bindA, bindB)
+	defer tap.close()
+
+	devA := device.NewChannelPacketDevice("dpi-bulk-a", l3.DefaultTUNMTU, 512, 32)
+	devB := device.NewChannelPacketDevice("dpi-bulk-b", l3.DefaultTUNMTU, 512, 32)
+	defer devA.Close()
+	defer devB.Close()
+
+	base := dpiWireNodeSpec{
+		meshID:         meshID,
+		netID:          netID,
+		partSecret:     []byte("dpi-vquic-bulk-1250-secret"),
+		disablePadding: false,
+		trustBundle:    ca.trustBundle,
+		policy:         policy,
+		mountedCIDRs: []netip.Prefix{
+			netip.MustParsePrefix("10.242.1.0/24"),
+			netip.MustParsePrefix("fd22:3344:5567::/48"),
+		},
+		logger: logger,
+	}
+	specA := base
+	specA.id, specA.bind, specA.advertised, specA.dev, specA.nodeCert, specA.nodePriv = idA, bindA, tap.addrA, devA, certA, privA
+	engA := startDPIWireEngine(t, ctx, specA)
+	defer engA.Close()
+
+	specB := base
+	specB.id, specB.bind, specB.advertised, specB.dev, specB.nodeCert, specB.nodePriv = idB, bindB, tap.addrB, devB, certB, privB
+	engB := startDPIWireEngine(t, ctx, specB)
+	defer engB.Close()
+
+	epA := signPerfEndpoints(t, meshID, nodeIDA, engA, privA)
+	epB := signPerfEndpoints(t, meshID, nodeIDB, engB, privB)
+	if err := engA.UpsertPeer(ctx, engine.PeerConfig{Cert: certB, Endpoints: epB}); err != nil {
+		t.Fatal(err)
+	}
+	if err := engB.UpsertPeer(ctx, engine.PeerConfig{Cert: certA, Endpoints: epA}); err != nil {
+		t.Fatal(err)
+	}
+	if err := engA.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := engB.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := engA.InitiateHandshake(ctx, nodeIDB); err != nil {
+		t.Fatalf("InitiateHandshake: %v", err)
+	}
+
+	assertVQUICClientInitialInvariants(t, tap)
+	driveAndVerifyShapedBulk4Flows(t, ctx, dpiWireCaptureEndpoints{
+		devA: devA, devB: devB, ipA4: ipA4, ipB4: ipB4, tap: tap,
+	})
+}
+
+func isTestGREASE(v uint16) bool {
+	return (v&0x0f0f) == 0x0a0a && (v>>8) == (v&0xff)
+}
+
+func parseTestClientHelloCiphersAndExts(hs []byte) (ciphers []string, exts []byte, err error) {
+	if len(hs) < 4 || hs[0] != 0x01 {
+		return nil, nil, errors.New("not a TLS ClientHello")
+	}
+	bodyLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
+	if 4+bodyLen != len(hs) {
+		return nil, nil, fmt.Errorf("ClientHello length mismatch: body=%d total=%d", bodyLen, len(hs))
+	}
+	pos := 4 + 2 + 32 // handshake hdr + legacy_version + random
+	if pos >= len(hs) {
+		return nil, nil, errors.New("truncated ClientHello session id")
+	}
+	pos += 1 + int(hs[pos])
+	if pos+2 > len(hs) {
+		return nil, nil, errors.New("truncated cipher suites length")
+	}
+	cipherLen := int(binary.BigEndian.Uint16(hs[pos : pos+2]))
+	pos += 2
+	if cipherLen == 0 || cipherLen%2 != 0 || pos+cipherLen > len(hs) {
+		return nil, nil, errors.New("invalid cipher suites")
+	}
+	for i := 0; i < cipherLen; i += 2 {
+		cs := binary.BigEndian.Uint16(hs[pos+i : pos+i+2])
+		if !isTestGREASE(cs) {
+			ciphers = append(ciphers, fmt.Sprintf("%04x", cs))
+		}
+	}
+	pos += cipherLen
+	if pos >= len(hs) {
+		return nil, nil, errors.New("truncated compression methods")
+	}
+	pos += 1 + int(hs[pos])
+	if pos+2 > len(hs) {
+		return nil, nil, errors.New("truncated extensions length")
+	}
+	extTotal := int(binary.BigEndian.Uint16(hs[pos : pos+2]))
+	pos += 2
+	if pos+extTotal > len(hs) {
+		return nil, nil, errors.New("truncated extensions")
+	}
+	return ciphers, hs[pos : pos+extTotal], nil
+}
+
+type testJA4Meta struct {
+	maxVer     string
+	hasSNI     bool
+	firstALPN  string
+	extCount   int
+	sortedExts []string
+	sigAlgs    []string
+}
+
+func parseTestSupportedVersions(data []byte, m *testJA4Meta) {
+	if len(data) < 3 {
+		return
+	}
+	limit := min(1+int(data[0]), len(data))
+	for i := 1; i+1 < limit; i += 2 {
+		if binary.BigEndian.Uint16(data[i:i+2]) == 0x0304 {
+			m.maxVer = "13"
+		}
+	}
+}
+
+func parseTestSigAlgs(data []byte, m *testJA4Meta) {
+	if len(data) < 2 {
+		return
+	}
+	limit := min(2+int(binary.BigEndian.Uint16(data[:2])), len(data))
+	for i := 2; i+1 < limit; i += 2 {
+		sa := binary.BigEndian.Uint16(data[i : i+2])
+		if !isTestGREASE(sa) {
+			m.sigAlgs = append(m.sigAlgs, fmt.Sprintf("%04x", sa))
+		}
+	}
+}
+
+func applyTestJA4Extension(extType uint16, data []byte, m *testJA4Meta) {
+	switch extType {
+	case 0x0000: // SNI
+		if len(data) >= 5 && data[2] == 0x00 && binary.BigEndian.Uint16(data[3:5]) > 0 {
+			m.hasSNI = true
+		}
+	case 0x0010: // ALPN
+		if len(data) >= 3 && m.firstALPN == "" {
+			l := int(data[2])
+			if 3+l <= len(data) {
+				m.firstALPN = string(data[3 : 3+l])
+			}
+		}
+	case 0x002b: // supported_versions
+		parseTestSupportedVersions(data, m)
+	case 0x000d: // signature_algorithms
+		parseTestSigAlgs(data, m)
+	}
+}
+
+func parseTestJA4Extensions(exts []byte) (testJA4Meta, error) {
+	m := testJA4Meta{maxVer: "12"}
+	for pos := 0; pos < len(exts); {
+		if pos+4 > len(exts) {
+			return m, errors.New("truncated extension header")
+		}
+		extType := binary.BigEndian.Uint16(exts[pos : pos+2])
+		extLen := int(binary.BigEndian.Uint16(exts[pos+2 : pos+4]))
+		pos += 4
+		if pos+extLen > len(exts) {
+			return m, errors.New("truncated extension body")
+		}
+		data := exts[pos : pos+extLen]
+		pos += extLen
+		if isTestGREASE(extType) {
+			continue
+		}
+		m.extCount++
+		if extType != 0x0000 && extType != 0x0010 {
+			m.sortedExts = append(m.sortedExts, fmt.Sprintf("%04x", extType))
+		}
+		applyTestJA4Extension(extType, data, &m)
+	}
+	return m, nil
+}
+
+// computeTestClientHelloJA4 computes the FoxIO JA4 fingerprint for a raw TLS
+// ClientHello handshake message (including the 4-byte handshake header).
+func computeTestClientHelloJA4(proto byte, hs []byte) (string, error) {
+	ciphers, exts, err := parseTestClientHelloCiphersAndExts(hs)
+	if err != nil {
+		return "", err
+	}
+	m, err := parseTestJA4Extensions(exts)
+	if err != nil {
+		return "", err
+	}
+
+	slices.Sort(ciphers)
+	slices.Sort(m.sortedExts)
+	sniChar := byte('i')
+	if m.hasSNI {
+		sniChar = 'd'
+	}
+	alpnCode := "00"
+	if len(m.firstALPN) > 0 {
+		alpnCode = string([]byte{m.firstALPN[0], m.firstALPN[len(m.firstALPN)-1]})
+	}
+	ja4a := fmt.Sprintf("%c%s%c%02d%02d%s", proto, m.maxVer, sniChar, min(len(ciphers), 99), min(m.extCount, 99), alpnCode)
+	cipherStr := strings.Join(ciphers, ",")
+	extStr := strings.Join(m.sortedExts, ",")
+	if len(m.sigAlgs) > 0 {
+		extStr += "_" + strings.Join(m.sigAlgs, ",")
+	}
+	ch := sha256.Sum256([]byte(cipherStr))
+	eh := sha256.Sum256([]byte(extStr))
+	return fmt.Sprintf("%s_%s_%s", ja4a, hex.EncodeToString(ch[:])[:12], hex.EncodeToString(eh[:])[:12]), nil
+}
+
+type dpiTCPTap struct {
+	lnA       net.Listener
+	lnB       net.Listener
+	addrA     netip.AddrPort
+	addrB     netip.AddrPort
+	targetA   string
+	targetB   string
+	recording atomic.Bool
+
+	mu          sync.Mutex
+	clientHello []byte
+	appRecLens  []int
+	byteCounts  [256]uint64
+	totalBytes  uint64
+	conns       []net.Conn
+	closed      bool
+
+	wg sync.WaitGroup
+}
+
+func newDPITCPTap(t *testing.T, bindA, bindB netip.AddrPort) *dpiTCPTap {
+	t.Helper()
+	lnA, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp tapA: %v", err)
+	}
+	lnB, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		_ = lnA.Close()
+		t.Fatalf("listen tcp tapB: %v", err)
+	}
+	tap := &dpiTCPTap{
+		lnA:     lnA,
+		lnB:     lnB,
+		addrA:   lnA.Addr().(*net.TCPAddr).AddrPort(),
+		addrB:   lnB.Addr().(*net.TCPAddr).AddrPort(),
+		targetA: bindA.String(),
+		targetB: bindB.String(),
+	}
+	tap.wg.Add(2)
+	go tap.acceptLoop(lnA, tap.targetA)
+	go tap.acceptLoop(lnB, tap.targetB)
+	return tap
+}
+
+func (tap *dpiTCPTap) trackConn(c net.Conn) {
+	tap.mu.Lock()
+	if tap.closed {
+		tap.mu.Unlock()
+		_ = c.Close()
+		return
+	}
+	tap.conns = append(tap.conns, c)
+	tap.mu.Unlock()
+}
+
+func (tap *dpiTCPTap) acceptLoop(ln net.Listener, target string) {
+	defer tap.wg.Done()
+	for {
+		in, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		out, err := net.DialTimeout("tcp4", target, 3*time.Second)
+		if err != nil {
+			_ = in.Close()
+			continue
+		}
+		tap.trackConn(in)
+		tap.trackConn(out)
+		tap.wg.Add(2)
+		go tap.relayTLSRecords(in, out, true)
+		go tap.relayTLSRecords(out, in, false)
+	}
+}
+
+func (tap *dpiTCPTap) recordTLSRecord(hdr [5]byte, body []byte, clientToServer bool) {
+	if clientToServer && hdr[0] == 0x16 && len(body) >= 4 && body[0] == 0x01 {
+		tap.mu.Lock()
+		if len(tap.clientHello) == 0 {
+			tap.clientHello = append([]byte(nil), body...)
+		}
+		tap.mu.Unlock()
+	}
+	if !tap.recording.Load() || hdr[0] != 0x17 {
+		return
+	}
+	tap.mu.Lock()
+	tap.appRecLens = append(tap.appRecLens, 5+len(body))
+	tap.totalBytes += uint64(5 + len(body))
+	for _, b := range hdr[:] {
+		tap.byteCounts[b]++
+	}
+	for _, b := range body {
+		tap.byteCounts[b]++
+	}
+	tap.mu.Unlock()
+}
+
+func (tap *dpiTCPTap) relayTLSRecords(src, dst net.Conn, clientToServer bool) {
+	defer tap.wg.Done()
+	defer dst.Close()
+	defer src.Close()
+
+	var hdr [5]byte
+	for {
+		if _, err := io.ReadFull(src, hdr[:]); err != nil {
+			return
+		}
+		recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+		if recLen > 65535 {
+			return
+		}
+		body := make([]byte, recLen)
+		if _, err := io.ReadFull(src, body); err != nil {
+			return
+		}
+		tap.recordTLSRecord(hdr, body, clientToServer)
+		if _, err := dst.Write(hdr[:]); err != nil {
+			return
+		}
+		if _, err := dst.Write(body); err != nil {
+			return
+		}
+	}
+}
+
+func (tap *dpiTCPTap) close() {
+	tap.recording.Store(false)
+	tap.mu.Lock()
+	tap.closed = true
+	conns := tap.conns
+	tap.conns = nil
+	tap.mu.Unlock()
+	_ = tap.lnA.Close()
+	_ = tap.lnB.Close()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	tap.wg.Wait()
+}
+
+func (tap *dpiTCPTap) metrics() (dpiWireMetrics, []byte) {
+	tap.mu.Lock()
+	lens := append([]int(nil), tap.appRecLens...)
+	counts := tap.byteCounts
+	total := tap.totalBytes
+	ch := append([]byte(nil), tap.clientHello...)
+	tap.mu.Unlock()
+	if len(lens) == 0 || total == 0 {
+		return dpiWireMetrics{}, ch
+	}
+	slices.Sort(lens)
+	uniq := make(map[int]struct{}, len(lens))
+	for _, l := range lens {
+		uniq[l] = struct{}{}
+	}
+	var entropy float64
+	inv := 1.0 / float64(total)
+	for _, c := range counts {
+		if c == 0 {
+			continue
+		}
+		p := float64(c) * inv
+		entropy -= p * math.Log2(p)
+	}
+	return dpiWireMetrics{
+		packets:        len(lens),
+		totalBytes:     int(total),
+		min:            lens[0],
+		p50:            dpiPercentile(lens, 50),
+		max:            lens[len(lens)-1],
+		uniqueLengths:  len(uniq),
+		shannonEntropy: entropy,
+	}, ch
+}
+
+func captureDPILiveVTLSWire(t *testing.T, ctx context.Context, meshID string, netID uint32, disablePadding bool) (dpiWireMetrics, []byte) {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ca := newPerfTestCA(t, meshID)
+
+	idA, err := ivnp.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idA.ReleaseSensitive()
+	idB, err := ivnp.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idB.ReleaseSensitive()
+
+	nodeIDA := [16]byte{0x61, 0x62, 0x63, 0x64}
+	nodeIDB := [16]byte{0x71, 0x72, 0x73, 0x74}
+	ipA4 := netip.MustParseAddr("10.242.2.10")
+	ipB4 := netip.MustParseAddr("10.242.2.20")
+	certA, privA := ca.issueNodeCert(t, perfNodeCertSpec{
+		nodeID: nodeIDA, destHash: ivnp.Hash(idA.Hash()),
+		ipv4: ipA4.String(), ipv6: "fd22:3344:5568::10", tags: []string{"tag:node"}, serial: 201,
+	})
+	certB, privB := ca.issueNodeCert(t, perfNodeCertSpec{
+		nodeID: nodeIDB, destHash: ivnp.Hash(idB.Hash()),
+		ipv4: ipB4.String(), ipv6: "fd22:3344:5568::20", tags: []string{"tag:node"}, serial: 202,
+	})
+	policy, err := acl.Compile(acl.PolicySpec{
+		DefaultAction: acl.ActionDeny,
+		Rules: []acl.RuleSpec{{
+			ID: "allow-nodes", Src: []string{"tag:node"}, Dst: []string{"tag:node"}, Proto: "any", Action: acl.ActionAllow,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bindA := reserveTCP(t)
+	bindB := reserveTCP(t)
+	tap := newDPITCPTap(t, bindA, bindB)
+	defer tap.close()
+
+	devA := device.NewChannelPacketDevice("dpi-vtls-a", l3.DefaultTUNMTU, 128, 16)
+	devB := device.NewChannelPacketDevice("dpi-vtls-b", l3.DefaultTUNMTU, 128, 16)
+	defer devA.Close()
+	defer devB.Close()
+
+	startNode := func(id *ivnp.Identity, bind, adv netip.AddrPort, dev device.PacketDevice, nc *cert.NodeCert, priv []byte) *engine.Engine {
+		eng, eerr := engine.New(ctx, engine.EngineConfig{
+			IVNP: engine.IVNPOptions{
+				MeshID:               meshID,
+				NetID:                netID,
+				PartitionSecret:      []byte("dpi-vtls-wire-partition-secret"),
+				Mode:                 engine.ModeDirectZeroHop,
+				Profile:              engine.ProfileDesktop,
+				IsRelay:              true,
+				Identity:             id,
+				EnableVTLS:           true,
+				DisableVQUIC:         true,
+				DisableRecordPadding: disablePadding,
+				VTLSBind:             bind,
+				VTLSAdvertised:       adv,
+				VTLSSNIs:             []string{"fonts.gstatic.com"},
+				Logger:               logger,
+			},
+			Device: dev,
+			Handshake: handshake.Config{
+				MeshID:         meshID,
+				KEMSuiteID:     kem.SuiteP521MLKEM1024,
+				OfferedAEADs:   []uint16{aead.SuiteAES256GCM, aead.SuiteXChaCha20Poly1305},
+				PreferredAEADs: []uint16{aead.SuiteAES256GCM},
+				LocalCert:      nc,
+				LocalPrivKey:   priv,
+				TrustBundle:    ca.trustBundle,
+			},
+			Policy: policy,
+			LocalContext: cryptokey.LocalContext{
+				MountedMeshCIDRs: []netip.Prefix{
+					netip.MustParsePrefix("10.242.2.0/24"),
+					netip.MustParsePrefix("fd22:3344:5568::/48"),
+				},
+			},
+			Logger: logger,
+		})
+		if eerr != nil {
+			t.Fatalf("engine.New(VTLS): %v", eerr)
+		}
+		return eng
+	}
+
+	engA := startNode(idA, bindA, tap.addrA, devA, certA, privA)
+	defer engA.Close()
+	engB := startNode(idB, bindB, tap.addrB, devB, certB, privB)
+	defer engB.Close()
+
+	epA := signPerfEndpoints(t, meshID, nodeIDA, engA, privA)
+	epB := signPerfEndpoints(t, meshID, nodeIDB, engB, privB)
+	if err := engA.UpsertPeer(ctx, engine.PeerConfig{Cert: certB, Endpoints: epB}); err != nil {
+		t.Fatal(err)
+	}
+	if err := engB.UpsertPeer(ctx, engine.PeerConfig{Cert: certA, Endpoints: epA}); err != nil {
+		t.Fatal(err)
+	}
+	if err := engA.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := engB.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	sendOne := func(src, dst *device.ChannelPacketDevice, pkt []byte, timeout time.Duration, label string) {
+		if err := src.InjectOutbound(ctx, pkt); err != nil {
+			t.Fatalf("%s InjectOutbound: %v", label, err)
+		}
+		rCtx, rCancel := context.WithTimeout(ctx, timeout)
+		got, err := dst.ReceiveInbound(rCtx)
+		rCancel()
+		if err != nil || !bytes.Equal(got, pkt) {
+			t.Fatalf("%s ReceiveInbound: err=%v len=%d", label, err, len(got))
+		}
+	}
+	sendOne(devA, devB, buildPerfIPv4UDP(ipA4, ipB4, 41000, 9300, bytes.Repeat([]byte{0x11}, 64)), 15*time.Second, "vtls warmup A->B")
+	sendOne(devB, devA, buildPerfIPv4UDP(ipB4, ipA4, 9300, 41000, bytes.Repeat([]byte{0x22}, 64)), 10*time.Second, "vtls warmup B->A")
+
+	pktA := buildPerfIPv4UDP(ipA4, ipB4, 42000, 9300, bytes.Repeat([]byte{0x5a}, 320))
+	pktB := buildPerfIPv4UDP(ipB4, ipA4, 9300, 42000, bytes.Repeat([]byte{0xa5}, 320))
+	burstPkt := buildPerfIPv4UDP(ipA4, ipB4, 42001, 9301, bytes.Repeat([]byte{0x7c}, l3.ShapedVQUICBudget-28))
+	tap.recording.Store(true)
+	for i := range 64 {
+		sendOne(devA, devB, pktA, 5*time.Second, fmt.Sprintf("vtls round %d A->B", i))
+		sendOne(devB, devA, pktB, 5*time.Second, fmt.Sprintf("vtls round %d B->A", i))
+	}
+	// Pipelined ~25 KiB burst stresses the single-record <= 16405 B flush ceiling.
+	const vtlsBurstN = 24
+	for i := range vtlsBurstN {
+		if err := devA.InjectOutbound(ctx, burstPkt); err != nil {
+			t.Fatalf("vtls burst[%d] inject: %v", i, err)
+		}
+	}
+	for i := range vtlsBurstN {
+		rCtx, rCancel := context.WithTimeout(ctx, 5*time.Second)
+		got, err := devB.ReceiveInbound(rCtx)
+		rCancel()
+		if err != nil || !bytes.Equal(got, burstPkt) {
+			t.Fatalf("vtls burst[%d] receive: err=%v len=%d", i, err, len(got))
+		}
+	}
+	tap.recording.Store(false)
+	return tap.metrics()
+}
+
+func TestDPIVTLSRecordPaddingAndChrome158JA4(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	const goldenChrome158TCPJA4 = "t13d1517h2_8daaf6152771_cb7bf5808d99"
+
+	off, chOff := captureDPILiveVTLSWire(t, ctx, "dpi-vtls-off", 125, true)
+	on, chOn := captureDPILiveVTLSWire(t, ctx, "dpi-vtls-on", 126, false)
+
+	t.Logf("VTLS wire metrics: off=(recs=%d max=%d uniq=%d entropy=%.4f) on=(recs=%d max=%d uniq=%d entropy=%.4f)",
+		off.packets, off.max, off.uniqueLengths, off.shannonEntropy,
+		on.packets, on.max, on.uniqueLengths, on.shannonEntropy)
+
+	for _, tc := range []struct {
+		name string
+		ch   []byte
+	}{{"pad-off", chOff}, {"pad-on", chOn}} {
+		ja4, err := computeTestClientHelloJA4('t', tc.ch)
+		if err != nil {
+			t.Fatalf("computeTestClientHelloJA4(%s): %v", tc.name, err)
+		}
+		if ja4 != goldenChrome158TCPJA4 {
+			t.Fatalf("VTLS(%s) wire ClientHello JA4 = %q, want Chrome 158 %q", tc.name, ja4, goldenChrome158TCPJA4)
+		}
+	}
+	if on.packets < 64 || off.packets < 64 {
+		t.Fatalf("insufficient VTLS records captured: on=%d off=%d", on.packets, off.packets)
+	}
+	if on.max > 16405 || off.max > 16405 {
+		t.Fatalf("VTLS ApplicationData record exceeded 16405 B ceiling: on=%d off=%d", on.max, off.max)
+	}
+	if on.uniqueLengths <= off.uniqueLengths {
+		t.Fatalf("expected VTLS record padding to increase unique record lengths: on=%d <= off=%d", on.uniqueLengths, off.uniqueLengths)
+	}
+	if on.shannonEntropy < 7.8 || off.shannonEntropy < 7.8 {
+		t.Fatalf("VTLS wire entropy too low: on=%.4f off=%.4f", on.shannonEntropy, off.shannonEntropy)
+	}
+}
+
+func startAmplifyingUDPFallback(t *testing.T) (string, func()) {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen mock UDP fallback: %v", err)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, rerr := conn.ReadFromUDP(buf)
+			if rerr != nil {
+				return
+			}
+			// Reply with 5x amplification (5 datagrams of size n) to test RFC 9000 <= 3x clamping.
+			reply := bytes.Repeat([]byte{0x9a}, max(64, n))
+			for range 5 {
+				_, _ = conn.WriteToUDP(reply, addr)
+			}
+		}
+	})
+	return conn.LocalAddr().String(), func() {
+		_ = conn.Close()
+		wg.Wait()
+	}
+}
+
+type vquicProbeCase struct {
+	name          string
+	payload       []byte
+	expectZero    bool
+	expectNonZero bool
+	maxMultiplier int
+}
+
+func runSingleVQUICProbe(t *testing.T, target *net.UDPAddr, p vquicProbeCase) {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.WriteToUDP(p.payload, target); err != nil {
+		t.Fatalf("send probe %s: %v", p.name, err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+	var respAll []byte
+	buf := make([]byte, 4096)
+	for {
+		n, _, rerr := conn.ReadFromUDP(buf)
+		if n > 0 {
+			respAll = append(respAll, buf[:n]...)
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	if token, leaked := dpiFindLeakBanner(respAll); leaked {
+		t.Fatalf("VQUIC probe %s leaked banner %q", p.name, token)
+	}
+	if p.expectZero && len(respAll) != 0 {
+		t.Fatalf("VQUIC dark probe %s received %d B, want strictly 0 B", p.name, len(respAll))
+	}
+	if p.expectNonZero && len(respAll) == 0 {
+		t.Fatalf("VQUIC fallback probe %s received 0 B from local amplifying fallback origin (vacuous check)", p.name)
+	}
+	if p.maxMultiplier > 0 && len(respAll) > p.maxMultiplier*len(p.payload) {
+		t.Fatalf("VQUIC probe %s exceeded %dx anti-amplification cap: sent=%d recv=%d",
+			p.name, p.maxMultiplier, len(p.payload), len(respAll))
+	}
+	t.Logf("VQUIC active probe %-26s sent=%4dB recv=%4dB (leak=false)", p.name, len(p.payload), len(respAll))
+}
+
+func TestDPIVQUICActiveProbeAndAntiReflection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	fallbackAddr, closeFallback := startAmplifyingUDPFallback(t)
+	defer closeFallback()
+
+	const meshID = "dpi-vquic-probe"
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ca := newPerfTestCA(t, meshID)
+	id, err := ivnp.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer id.ReleaseSensitive()
+	nodeID := [16]byte{0x81, 0x82, 0x83, 0x84}
+	nc, priv := ca.issueNodeCert(t, perfNodeCertSpec{
+		nodeID: nodeID, destHash: ivnp.Hash(id.Hash()),
+		ipv4: "10.242.3.10", ipv6: "fd22:3344:5569::10", tags: []string{"tag:node"}, serial: 301,
+	})
+	bind := reservePerfLoopbackUDP(t)
+	dev := device.NewChannelPacketDevice("dpi-probe-vquic", l3.DefaultTUNMTU, 32, 16)
+	defer dev.Close()
+
+	eng := startDPIWireEngine(t, ctx, dpiWireNodeSpec{
+		meshID:         meshID,
+		netID:          127,
+		partSecret:     []byte("dpi-vquic-probe-secret"),
+		disablePadding: false,
+		vquicFallback:  fallbackAddr,
+		id:             id,
+		bind:           bind,
+		advertised:     bind,
+		dev:            dev,
+		nodeCert:       nc,
+		nodePriv:       priv,
+		trustBundle:    ca.trustBundle,
+		policy:         acl.DefaultDenyPolicy(),
+		mountedCIDRs:   []netip.Prefix{netip.MustParsePrefix("10.242.3.0/24")},
+		logger:         logger,
+	})
+	defer eng.Close()
+
+	unauthInitial := make([]byte, 1250)
+	_, _ = rand.Read(unauthInitial)
+	unauthInitial[0] = 0xc0 // Long Header Initial
+	binary.BigEndian.PutUint32(unauthInitial[1:5], 0x00000001)
+	unauthInitial[5] = 8
+	unauthInitial[14] = 0
+
+	longRand64 := make([]byte, 64)
+	_, _ = rand.Read(longRand64)
+	longRand64[0] |= 0x80 // Deterministic Long Header (non-v1 version)
+
+	forgedShort := make([]byte, 64)
+	_, _ = rand.Read(forgedShort)
+	forgedShort[0] = 0x40 | (forgedShort[0] & 0x3f) // 1-RTT Short Header
+
+	target := net.UDPAddrFromAddrPort(bind)
+	for _, p := range []vquicProbeCase{
+		{name: "forged-1rtt-short-64B", payload: forgedShort, expectZero: true},
+		{name: "unauth-quic-initial-1250B", payload: unauthInitial, expectNonZero: true, maxMultiplier: 3},
+		{name: "long-header-random-64B", payload: longRand64, expectNonZero: true, maxMultiplier: 3},
+	} {
+		runSingleVQUICProbe(t, target, p)
+	}
 }

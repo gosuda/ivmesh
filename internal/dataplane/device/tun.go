@@ -16,9 +16,12 @@ type KernelTUN struct {
 	name      string
 	mtu       int
 	batchSize int
+	writeMu   sync.Mutex
 	closeOnce sync.Once
 	closeErr  error
 }
+
+var _ GROCapableDevice = (*KernelTUN)(nil)
 
 // NewKernelTUN opens a new OS TUN device with the specified name and MTU.
 func NewKernelTUN(name string, mtu int) (*KernelTUN, error) {
@@ -68,6 +71,8 @@ func (t *KernelTUN) WriteBatch(bufs [][]byte, offset int) (int, error) {
 	if offset < 0 {
 		return 0, ErrInvalidOffset
 	}
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
 	return t.dev.Write(bufs, offset)
 }
 

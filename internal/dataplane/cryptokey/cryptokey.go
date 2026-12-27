@@ -15,19 +15,36 @@ import (
 // InteropZoneRoute describes a quorum-certified Interop Zone CIDR on a peer or
 // local node.
 type InteropZoneRoute struct {
-	Name   string
-	Prefix netip.Prefix
+	Name         string
+	ZoneSelector string // optional precomputed "zone:" + Name
+	Prefix       netip.Prefix
+}
+
+func (z InteropZoneRoute) selector() string {
+	if z.ZoneSelector != "" {
+		return z.ZoneSelector
+	}
+	return "zone:" + z.Name
 }
 
 // SubnetRoute describes a quorum-certified non-default Subnet Route CIDR.
 type SubnetRoute struct {
-	Prefix netip.Prefix
-	NoSNAT bool
+	Prefix    netip.Prefix
+	PrefixStr string // optional precomputed Prefix.Masked().String()
+	NoSNAT    bool
+}
+
+func (s SubnetRoute) selector() string {
+	if s.PrefixStr != "" {
+		return s.PrefixStr
+	}
+	return s.Prefix.Masked().String()
 }
 
 // PeerCertView is the verified subset of a peer's quorum-signed SignedNodeCert
 // used by Ingress Cryptokey Routing.
 type PeerCertView struct {
+	CertGen              uint64
 	NodeID               [16]byte
 	NodeIDHex            string
 	MeshIPv4             netip.Addr
@@ -49,12 +66,42 @@ type LocalContext struct {
 	LocalTags                 []string
 	MountedMeshCIDRs          []netip.Prefix
 	LocalApprovedSubnetRoutes []netip.Prefix
+	LocalSubnetSelectors      []string // parallel precomputed Prefix.Masked().String()
 	LocalApprovedInteropZones []InteropZoneRoute
 	LocalIsExitNodeV4         bool
 	LocalIsExitNodeV6         bool
 	ActiveExitNodeID          [16]byte
 	AllApprovedSubnetRoutes   []netip.Prefix
 	AllApprovedInteropZones   []netip.Prefix
+}
+
+// PrepareLocalContext returns a copy of lc with precomputed hex and route
+// selector strings populated so hot-path classification allocates zero memory.
+func PrepareLocalContext(lc LocalContext) LocalContext {
+	cp := lc
+	cp.LocalNodeIDHex = hex.EncodeToString(cp.LocalNodeID[:])
+	if len(lc.LocalApprovedSubnetRoutes) > 0 {
+		cp.LocalApprovedSubnetRoutes = make([]netip.Prefix, len(lc.LocalApprovedSubnetRoutes))
+		cp.LocalSubnetSelectors = make([]string, len(lc.LocalApprovedSubnetRoutes))
+		for i, pfx := range lc.LocalApprovedSubnetRoutes {
+			m := pfx.Masked()
+			cp.LocalApprovedSubnetRoutes[i] = m
+			if m.IsValid() && m.Bits() > 0 {
+				cp.LocalSubnetSelectors[i] = m.String()
+			}
+		}
+	}
+	if len(lc.LocalApprovedInteropZones) > 0 {
+		cp.LocalApprovedInteropZones = make([]InteropZoneRoute, len(lc.LocalApprovedInteropZones))
+		for i, z := range lc.LocalApprovedInteropZones {
+			z.Prefix = z.Prefix.Masked()
+			if z.Name != "" {
+				z.ZoneSelector = "zone:" + z.Name
+			}
+			cp.LocalApprovedInteropZones[i] = z
+		}
+	}
+	return cp
 }
 
 // SourceClass identifies which of the 4 ordered Ingress Cryptokey Routing rules
@@ -231,7 +278,7 @@ func (r *Router) classifySource(ctx ingressContext) (SourceClass, acl.Principal,
 	if zone, ok := matchLongestInteropZone(peer.ApprovedInteropZones, ctx.srcIP); ok {
 		return ClassInteropZone, acl.Principal{
 			IP:   ctx.srcIP,
-			Zone: "zone:" + zone.Name,
+			Zone: zone.selector(),
 		}, peerOwner, false, ""
 	}
 
@@ -253,7 +300,7 @@ func classifySubnetRoute(ctx ingressContext, route SubnetRoute, peerOwner acl.Ow
 	if prefixSliceContains(ctx.local.MountedMeshCIDRs, ctx.srcIP) {
 		return ClassDrop, acl.Principal{}, acl.OwnerBinding{}, false, "subnet-route-overlaps-mesh-cidr"
 	}
-	selector := route.Prefix.Masked().String()
+	selector := route.selector()
 	principal := acl.Principal{
 		IP:             ctx.srcIP,
 		SubnetSelector: selector,
@@ -292,6 +339,19 @@ func classifyExitNodeReturn(ctx ingressContext, peerOwner acl.OwnerBinding) (Sou
 	return ClassDrop, acl.Principal{}, acl.OwnerBinding{}, false, "exit-node-unsolicited-inbound"
 }
 
+func matchLocalSubnetRoute(local *LocalContext, dstIP netip.Addr) (string, bool) {
+	for i, pfx := range local.LocalApprovedSubnetRoutes {
+		if !pfx.IsValid() || pfx.Bits() <= 0 || !pfx.Contains(dstIP) {
+			continue
+		}
+		if i < len(local.LocalSubnetSelectors) && local.LocalSubnetSelectors[i] != "" {
+			return local.LocalSubnetSelectors[i], true
+		}
+		return pfx.Masked().String(), true
+	}
+	return "", false
+}
+
 func validateDest(r *Router, local *LocalContext, dstIP netip.Addr) (DestClass, acl.Principal) {
 	// Match the local node's MeshIPv4 or MeshIPv6.
 	if (local.LocalMeshIPv4.IsValid() && dstIP == local.LocalMeshIPv4.Unmap()) ||
@@ -307,17 +367,15 @@ func validateDest(r *Router, local *LocalContext, dstIP netip.Addr) (DestClass, 
 	if zone, ok := matchLongestInteropZone(local.LocalApprovedInteropZones, dstIP); ok {
 		return DstLocalInteropZone, acl.Principal{
 			IP:   dstIP,
-			Zone: "zone:" + zone.Name,
+			Zone: zone.selector(),
 		}
 	}
 
 	// Match a locally hosted approved non-default Subnet Route.
-	for _, pfx := range local.LocalApprovedSubnetRoutes {
-		if pfx.IsValid() && pfx.Bits() > 0 && pfx.Contains(dstIP) {
-			return DstLocalSubnetRoute, acl.Principal{
-				IP:             dstIP,
-				SubnetSelector: pfx.Masked().String(),
-			}
+	if sel, ok := matchLocalSubnetRoute(local, dstIP); ok {
+		return DstLocalSubnetRoute, acl.Principal{
+			IP:             dstIP,
+			SubnetSelector: sel,
 		}
 	}
 

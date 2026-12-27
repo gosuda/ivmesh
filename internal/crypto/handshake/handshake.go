@@ -297,23 +297,41 @@ func verifyPeerCertAndDest(cfg Config, peerCert *cert.NodeCert) error {
 	return nil
 }
 
-func newDirectionalCipher(suiteID uint16, localID, remoteID uint32, dm *derivedMaterial, isInitiator bool, createdAt time.Time) (*envelope.SessionCipher, error) {
-	keys := envelope.SessionKeys{
-		SuiteID:       suiteID,
-		LocalRxIndex:  localID,
-		RemoteRxIndex: remoteID,
-		CreatedAt:     createdAt,
+func rekeyRoleFor(localID, peerID [cert.NodeIDSize]byte) envelope.RekeyRole {
+	if ShouldKeepDial(localID, peerID) {
+		return envelope.RekeyRolePrimary
 	}
-	if isInitiator {
-		keys.TxKey = dm.txKeyI2R
-		keys.TxIV = dm.txIVI2R
-		keys.RxKey = dm.txKeyR2I
-		keys.RxIV = dm.txIVR2I
+	return envelope.RekeyRoleSecondary
+}
+
+type directionalCipherSpec struct {
+	suiteID     uint16
+	localID     uint32
+	remoteID    uint32
+	dm          *derivedMaterial
+	isInitiator bool
+	role        envelope.RekeyRole
+	createdAt   time.Time
+}
+
+func newDirectionalCipher(spec directionalCipherSpec) (*envelope.SessionCipher, error) {
+	keys := envelope.SessionKeys{
+		SuiteID:       spec.suiteID,
+		LocalRxIndex:  spec.localID,
+		RemoteRxIndex: spec.remoteID,
+		RekeyRole:     spec.role,
+		CreatedAt:     spec.createdAt,
+	}
+	if spec.isInitiator {
+		keys.TxKey = spec.dm.txKeyI2R
+		keys.TxIV = spec.dm.txIVI2R
+		keys.RxKey = spec.dm.txKeyR2I
+		keys.RxIV = spec.dm.txIVR2I
 	} else {
-		keys.TxKey = dm.txKeyR2I
-		keys.TxIV = dm.txIVR2I
-		keys.RxKey = dm.txKeyI2R
-		keys.RxIV = dm.txIVI2R
+		keys.TxKey = spec.dm.txKeyR2I
+		keys.TxIV = spec.dm.txIVR2I
+		keys.RxKey = spec.dm.txKeyI2R
+		keys.RxIV = spec.dm.txIVI2R
 	}
 	return envelope.NewSessionCipher(keys)
 }
@@ -423,26 +441,39 @@ func validateInitiatorResp(hc *initiatorHandshakeContext, resp *HandshakeResp) (
 	return aeadSuite, nil
 }
 
+func buildHandshakeSessionState(
+	hc *initiatorHandshakeContext,
+	resp *HandshakeResp,
+	aeadID uint16,
+	sc *envelope.SessionCipher,
+	dm *derivedMaterial,
+) *SessionState {
+	return &SessionState{
+		Cipher:          sc,
+		PeerCert:        resp.NodeCertR,
+		LocalCert:       hc.cfg.LocalCert,
+		SelectedAEAD:    aeadID,
+		KEMSuiteID:      hc.kemSuite.ID(),
+		PSKApplied:      resp.PSKApplied == psk.ModeRequired,
+		RekeyEpoch:      0,
+		RekeyAuthKey:    dm.rekeyAuthKey,
+		NextChainKey:    dm.nextChainKey,
+		RemoteCRLEpoch:  resp.CRLEpoch,
+		RemoteCRLDigest: resp.CRLDigest,
+	}
+}
+
 func completeInitiatorHandshake(stream io.ReadWriter, hc *initiatorHandshakeContext, resp *HandshakeResp) (*SessionState, error) {
 	aeadSuite, err := validateInitiatorResp(hc, resp)
 	if err != nil {
 		return nil, err
 	}
 	th := computeTranscriptHash(transcriptInput{
-		protoVer:     ProtocolVersion,
-		kemSuite:     hc.kemSuite.ID(),
-		selectedAEAD: aeadSuite.ID(),
-		pskApplied:   resp.PSKApplied,
-		meshID:       hc.cfg.MeshID,
-		certI:        hc.cfg.LocalCert.CanonicalBytes(),
-		certR:        resp.NodeCertR.CanonicalBytes(),
-		ePKC:         hc.kp.PubClassical,
-		ePKPQ:        hc.kp.PubPQ,
-		ctC:          resp.CTClassical,
-		ctPQ:         resp.CTPQ,
-		sessIDI:      hc.localSessionID,
-		sessIDR:      resp.SessionIDR,
-		pskMeta:      hc.metaBytes,
+		protoVer: ProtocolVersion, kemSuite: hc.kemSuite.ID(), selectedAEAD: aeadSuite.ID(),
+		pskApplied: resp.PSKApplied, meshID: hc.cfg.MeshID,
+		certI: hc.cfg.LocalCert.CanonicalBytes(), certR: resp.NodeCertR.CanonicalBytes(),
+		ePKC: hc.kp.PubClassical, ePKPQ: hc.kp.PubPQ, ctC: resp.CTClassical, ctPQ: resp.CTPQ,
+		sessIDI: hc.localSessionID, sessIDR: resp.SessionIDR, pskMeta: hc.metaBytes,
 	})
 	peerSigSuite, err := sign.Lookup(resp.NodeCertR.IdentitySuiteID)
 	if err != nil {
@@ -451,16 +482,10 @@ func completeInitiatorHandshake(stream io.ReadWriter, hc *initiatorHandshakeCont
 	if !peerSigSuite.Verify(resp.NodeCertR.IdentityPubKey, sigInput("ivmesh-cat5-sig-resp-v1", th), resp.Signature) {
 		return nil, ErrInvalidSignature
 	}
-
 	dm, err := decapsulateAndDerive(decapDeriveInput{
-		kemSuite:  hc.kemSuite,
-		aeadSuite: aeadSuite,
-		kp:        hc.kp,
-		ctC:       resp.CTClassical,
-		ctPQ:      resp.CTPQ,
-		chainPrev: chainKey0(hc.cfg.MeshID),
-		pskBytes:  hc.localPSKBytes,
-		th:        th,
+		kemSuite: hc.kemSuite, aeadSuite: aeadSuite, kp: hc.kp,
+		ctC: resp.CTClassical, ctPQ: resp.CTPQ,
+		chainPrev: chainKey0(hc.cfg.MeshID), pskBytes: hc.localPSKBytes, th: th,
 	})
 	if err != nil {
 		return nil, err
@@ -474,7 +499,11 @@ func completeInitiatorHandshake(stream io.ReadWriter, hc *initiatorHandshakeCont
 	if err != nil {
 		return nil, err
 	}
-	sc, err := newDirectionalCipher(aeadSuite.ID(), hc.localSessionID, resp.SessionIDR, dm, true, hc.cfg.nowTime())
+	sc, err := newDirectionalCipher(directionalCipherSpec{
+		suiteID: aeadSuite.ID(), localID: hc.localSessionID, remoteID: resp.SessionIDR,
+		dm: dm, isInitiator: true,
+		role: rekeyRoleFor(hc.cfg.LocalCert.NodeID, resp.NodeCertR.NodeID), createdAt: hc.cfg.nowTime(),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -482,19 +511,7 @@ func completeInitiatorHandshake(stream io.ReadWriter, hc *initiatorHandshakeCont
 		sc.Close()
 		return nil, err
 	}
-	return &SessionState{
-		Cipher:          sc,
-		PeerCert:        resp.NodeCertR,
-		LocalCert:       hc.cfg.LocalCert,
-		SelectedAEAD:    aeadSuite.ID(),
-		KEMSuiteID:      hc.kemSuite.ID(),
-		PSKApplied:      resp.PSKApplied == psk.ModeRequired,
-		RekeyEpoch:      0,
-		RekeyAuthKey:    dm.rekeyAuthKey,
-		NextChainKey:    dm.nextChainKey,
-		RemoteCRLEpoch:  resp.CRLEpoch,
-		RemoteCRLDigest: resp.CRLDigest,
-	}, nil
+	return buildHandshakeSessionState(hc, resp, aeadSuite.ID(), sc, dm), nil
 }
 
 func initiateHandshake(stream io.ReadWriter, cfg Config, knownPeerID *[cert.NodeIDSize]byte, localSessionID uint32) (*SessionState, error) {
@@ -736,7 +753,15 @@ func Respond(stream io.ReadWriter, cfg Config, localSessionID uint32) (*SessionS
 		pskRes.slot.CommitTentativeToken(pskRes.tentToken)
 		committedPSK = true
 	}
-	sc, err := newDirectionalCipher(aeadSuite.ID(), localSessionID, initMsg.SessionIDI, dm, false, cfg.nowTime())
+	sc, err := newDirectionalCipher(directionalCipherSpec{
+		suiteID:     aeadSuite.ID(),
+		localID:     localSessionID,
+		remoteID:    initMsg.SessionIDI,
+		dm:          dm,
+		isInitiator: false,
+		role:        rekeyRoleFor(cfg.LocalCert.NodeID, initMsg.NodeCertI.NodeID),
+		createdAt:   cfg.nowTime(),
+	})
 	if err != nil {
 		return nil, err
 	}

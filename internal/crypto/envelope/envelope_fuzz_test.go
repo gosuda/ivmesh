@@ -248,9 +248,9 @@ func nextFuzzReplaySeq(mode byte, arg, highest uint64) uint64 {
 		if arg&1 == 0 {
 			return 0
 		}
-		if highest >= 2048 {
-			return highest - 2048
+		if highest >= ReplayWindowSize {
+			return highest - ReplayWindowSize
 		}
-		return highest + 2048
+		return highest + ReplayWindowSize
 	}
 }

@@ -104,6 +104,13 @@ func (q *CoDelQueue) Enqueue(pkt []byte) bool {
 // is full, the packet is tail-dropped and OverflowDrops is incremented.
 // Internal pooled slabs never escape CoDelQueue.
 func (q *CoDelQueue) EnqueueCopy(pkt []byte) bool {
+	return q.EnqueueCopyAt(pkt, time.Time{})
+}
+
+// EnqueueCopyAt is identical to EnqueueCopy but reuses the caller-sampled
+// timestamp when non-zero (falling back to q.now() otherwise) to avoid taking
+// time.Now() per packet under q.mu.
+func (q *CoDelQueue) EnqueueCopyAt(pkt []byte, now time.Time) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.count >= q.capacity {
@@ -120,11 +127,14 @@ func (q *CoDelQueue) EnqueueCopy(pkt []byte) bool {
 		data = make([]byte, len(pkt))
 		copy(data, pkt)
 	}
+	if now.IsZero() {
+		now = q.now()
+	}
 	tail := (q.head + q.count) % q.capacity
 	q.ring[tail] = queuedPacket{
 		slab:       slab,
 		data:       data,
-		enqueuedAt: q.now(),
+		enqueuedAt: now,
 	}
 	q.count++
 	return true
