@@ -635,6 +635,87 @@ func dosCollectAllRevocations(
 	return nil
 }
 
+func dosSeedMassRevocationSM(
+	t *testing.T,
+	ctx context.Context,
+	meshID string,
+	trust *simControlTrust,
+	nodeFast simCtrlNode,
+) (*statemachine.StateMachine, ctrlserver.SubmitFunc) {
+	t.Helper()
+	sm, err := statemachine.New(statemachine.Config{
+		Cluster:  replication.DefaultClusterConfig(),
+		SyncMode: true,
+	})
+	if err != nil {
+		t.Fatalf("statemachine.New: %v", err)
+	}
+	var opMu sync.Mutex
+	var opCounter uint64
+	replyBuf := make([]byte, sm.Capacities().ReplyBytes)
+	submitFn := func(_ context.Context, op protocol.Operation, body []byte) ([]byte, error) {
+		opMu.Lock()
+		defer opMu.Unlock()
+		opCounter++
+		n, cerr := sm.Commit(replication.CommitInput{
+			Operation: op,
+			Body:      body,
+			Timestamp: uint64(time.Now().UnixNano()),
+			Op:        protocol.Op(opCounter),
+		}, 0, replyBuf)
+		if cerr != nil {
+			return nil, cerr
+		}
+		out := make([]byte, n)
+		copy(out, replyBuf[:n])
+		return out, nil
+	}
+	s := sign.Default()
+	createBatch, err := (&v1alpha1.ControlCommandBatch{
+		Commands: []*v1alpha1.ControlCommand{
+			{
+				ClientRequestId: ctlNodeID(40001),
+				MeshId:          meshID,
+				Body: &v1alpha1.ControlCommand_CreateMesh{
+					CreateMesh: &v1alpha1.CreateMeshCmd{
+						Profile:     &v1alpha1.MeshProfileSpec{Ipv4Cidr: "10.240.0.0/16"},
+						TrustBundle: trust.tb.CloneVT(),
+						InitialPolicy: &v1alpha1.MeshPolicySpec{
+							DefaultAction: "deny",
+							Rules: []*v1alpha1.PolicyRule{
+								{Id: "allow-all", Src: []string{"*"}, Dst: []string{"*"}, Action: "allow"},
+							},
+						},
+					},
+				},
+			},
+			{
+				ClientRequestId: ctlNodeID(40002),
+				MeshId:          meshID,
+				Body: &v1alpha1.ControlCommand_EnrollNode{
+					EnrollNode: &v1alpha1.EnrollNodeCmd{
+						NodeId:              nodeFast.id,
+						Hostname:            "fast-sub",
+						RequestedTags:       []string{"tag:node"},
+						IdentitySignSuiteId: uint32(s.ID()),
+						IdentityPubKey:      nodeFast.pub,
+						LeaseTtlSeconds:     3600,
+					},
+				},
+			},
+		},
+	}).MarshalVT()
+	if err != nil {
+		sm.Close()
+		t.Fatal(err)
+	}
+	if _, err := submitFn(ctx, statemachine.OpControlBatch, createBatch); err != nil {
+		sm.Close()
+		t.Fatalf("seed control SM: %v", err)
+	}
+	return sm, submitFn
+}
+
 // TestAdversarialSlowSyncStreamAndMassCRLRevocation attaches a stalled SyncStream
 // subscriber alongside a healthy subscriber on ControlServer, submits 520 node
 // revocations in batches, and verifies the healthy subscriber receives all
@@ -650,7 +731,7 @@ func TestAdversarialSlowSyncStreamAndMassCRLRevocation(t *testing.T) {
 	nodeFast := newSimPeerNodeForControl(t, meshID, trust, 1, "fast-sub")
 	nodeSlow := newSimPeerNodeForControl(t, meshID, trust, 2, "slow-sub")
 
-	sm, submitFn := simSeedControlSM(t, meshID, trust, nodeFast.id, nodeFast.pub)
+	sm, submitFn := dosSeedMassRevocationSM(t, ctx, meshID, trust, nodeFast)
 	defer sm.Close()
 
 	const revokeCount = 520
