@@ -166,6 +166,8 @@ func TestRunServePureVeilAndDualMode(t *testing.T) {
 					})
 				}()
 
+				readyTimer := time.NewTimer(10 * time.Second)
+				defer readyTimer.Stop()
 				var b32 string
 				select {
 				case err := <-errCh:
@@ -174,17 +176,19 @@ func TestRunServePureVeilAndDualMode(t *testing.T) {
 					if b32 == "" {
 						t.Fatal("expected non-empty IVNP b32 address")
 					}
-				case <-time.After(10 * time.Second):
+				case <-readyTimer.C:
 					t.Fatal("timed out waiting for IVNP destination readiness")
 				}
 
 				cancel()
+				shutdownTimer := time.NewTimer(10 * time.Second)
+				defer shutdownTimer.Stop()
 				select {
 				case err := <-errCh:
 					if err != nil {
 						t.Fatalf("runServeWithOptions shutdown error: %v", err)
 					}
-				case <-time.After(10 * time.Second):
+				case <-shutdownTimer.C:
 					t.Fatal("runServeWithOptions did not shut down within 10s")
 				}
 				return b32

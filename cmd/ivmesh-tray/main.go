@@ -21,12 +21,12 @@ import (
 
 // TrayApp runs the lightweight CGO-free loopback console launcher for ivmesh-tray.
 type TrayApp struct {
-	ListenAddr string
-	SocketPath string
-	AuthToken  string
+	ListenAddr  string
+	SocketPath  string
+	AuthToken   string
 	OpenBrowser bool
-	Logger     *slog.Logger
-	BrowserFn  func(url string) error
+	Logger      *slog.Logger
+	BrowserFn   func(url string) error
 }
 
 // Start launches the loopback WebUI backed by ivmeshd LocalAPI and
@@ -105,7 +105,7 @@ func openDefaultBrowser(targetURL string) error {
 	return cmd.Start()
 }
 
-func main() {
+func runMain() error {
 	listenAddr := flag.String("listen", "127.0.0.1:0", "loopback listen address for local web UI")
 	socketPath := flag.String("socket", localapi.DefaultSocketPath(), "ivmeshd LocalAPI IPC path")
 	noBrowser := flag.Bool("no-browser", false, "do not launch the default browser automatically")
@@ -121,13 +121,20 @@ func main() {
 	}
 	launchURL, shutdown, err := app.Start(ctx)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ivmesh-tray: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 	fmt.Printf("ivmesh-tray console ready (single-use launch URL issued): %s\n", launchURL)
 
 	<-ctx.Done()
-	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	_ = shutdown(shutCtx)
+	return nil
+}
+
+func main() {
+	if err := runMain(); err != nil {
+		fmt.Fprintf(os.Stderr, "ivmesh-tray: %v\n", err)
+		os.Exit(1)
+	}
 }

@@ -104,8 +104,12 @@ func TestSNTRUP1277FullSingleByteCorruptionSweep(t *testing.T) {
 		t.Fatalf("Encapsulate: %v", err)
 	}
 
-	// Sweep evenly across all regions of the rounded polynomial and confirm hash,
-	// plus every boundary byte. Keeping sample count compact keeps -race CI fast.
+	positions := buildCorruptionSweepPositions()
+	runCorruptionSweepWorkers(t, sk, ct, ssReal, positions)
+	verifyBoundaryBitSweep(t, sk, ct, ssReal)
+}
+
+func buildCorruptionSweepPositions() []int {
 	positions := make([]int, 0, 96)
 	seenPos := make(map[int]bool)
 	addPos := func(p int) {
@@ -117,20 +121,18 @@ func TestSNTRUP1277FullSingleByteCorruptionSweep(t *testing.T) {
 	for i := 0; i < CiphertextSize; i += 29 {
 		addPos(i)
 	}
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		addPos(i)
 		addPos(RoundedBytes - 4 + i)
 		addPos(RoundedBytes + i)
 		addPos(CiphertextSize - 4 + i)
 	}
+	return positions
+}
 
-	workers := runtime.GOMAXPROCS(0)
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > 8 {
-		workers = 8
-	}
+func runCorruptionSweepWorkers(t *testing.T, sk *PrivateKey, ct [CiphertextSize]byte, ssReal [SharedKeySize]byte, positions []int) {
+	t.Helper()
+	workers := min(max(runtime.GOMAXPROCS(0), 1), 8)
 	errCh := make(chan error, workers)
 	jobs := make(chan int, len(positions))
 	for _, p := range positions {
@@ -138,40 +140,45 @@ func TestSNTRUP1277FullSingleByteCorruptionSweep(t *testing.T) {
 	}
 	close(jobs)
 	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			for i := range jobs {
-				bad := ct
-				bad[i] ^= 0x01
-				rej1 := Decapsulate(sk, &bad)
-				if rej1 == ssReal {
-					errCh <- errors.New("byte flip recovered real shared secret")
+				if err := checkCorruptedByte(sk, ct, ssReal, i); err != nil {
+					errCh <- err
 					return
 				}
-				if i%5 == 0 || i >= RoundedBytes-2 {
-					rej2 := Decapsulate(sk, &bad)
-					if rej1 != rej2 {
-						errCh <- errors.New("byte flip implicit rejection not deterministic")
-						return
-					}
-				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	close(errCh)
 	if err := <-errCh; err != nil {
 		t.Fatal(err)
 	}
+}
 
-	// Single-bit sweep (all 8 bits) at key boundary positions: start, mid-rounded,
-	// end-of-rounded, start-of-confirm, end-of-confirm.
+func checkCorruptedByte(sk *PrivateKey, ct [CiphertextSize]byte, ssReal [SharedKeySize]byte, pos int) error {
+	bad := ct
+	bad[pos] ^= 0x01
+	rej1 := Decapsulate(sk, &bad)
+	if rej1 == ssReal {
+		return errors.New("byte flip recovered real shared secret")
+	}
+	if pos%5 == 0 || pos >= RoundedBytes-2 {
+		rej2 := Decapsulate(sk, &bad)
+		if rej1 != rej2 {
+			return errors.New("byte flip implicit rejection not deterministic")
+		}
+	}
+	return nil
+}
+
+func verifyBoundaryBitSweep(t *testing.T, sk *PrivateKey, ct [CiphertextSize]byte, ssReal [SharedKeySize]byte) {
+	t.Helper()
 	boundaries := []int{0, RoundedBytes / 2, RoundedBytes - 1, RoundedBytes, CiphertextSize - 1}
 	seen := make(map[[SharedKeySize]byte]struct{}, len(boundaries)*8)
 	for _, pos := range boundaries {
-		for bit := uint(0); bit < 8; bit++ {
+		for bit := range uint(8) {
 			bad := ct
 			bad[pos] ^= 1 << bit
 			rej := Decapsulate(sk, &bad)
@@ -201,7 +208,12 @@ func TestSNTRUP1277CanonicalAndLengthRejection(t *testing.T) {
 		t.Fatalf("Encapsulate: %v", err)
 	}
 
-	// Byte-slice length validation.
+	verifySNTRUP1277LengthRejection(t, sk, ct)
+	verifySNTRUP1277DegenerateCiphertexts(t, sk, ct, ssReal)
+}
+
+func verifySNTRUP1277LengthRejection(t *testing.T, sk *PrivateKey, ct [CiphertextSize]byte) {
+	t.Helper()
 	for _, n := range []int{0, 1, PublicKeySize - 1, PublicKeySize + 1} {
 		if _, _, err := EncapsulateBytes(rand.Reader, make([]byte, n)); !errors.Is(err, ErrInvalidPublicKey) {
 			t.Fatalf("EncapsulateBytes(len=%d): expected ErrInvalidPublicKey, got %v", n, err)
@@ -217,15 +229,15 @@ func TestSNTRUP1277CanonicalAndLengthRejection(t *testing.T) {
 			t.Fatalf("DecapsulateBytes(ct len=%d): expected ErrInvalidCiphertext, got %v", n, err)
 		}
 	}
+}
 
-	// Non-canonical and degenerate ciphertexts must trigger implicit rejection
-	// deterministically without panicking.
-	var zeroCT, onesCT, highRootCT [CiphertextSize]byte
+func verifySNTRUP1277DegenerateCiphertexts(t *testing.T, sk *PrivateKey, ct [CiphertextSize]byte, ssReal [SharedKeySize]byte) {
+	t.Helper()
+	var zeroCT, onesCT [CiphertextSize]byte
 	for i := range onesCT {
 		onesCT[i] = 0xFF
 	}
-	highRootCT = ct
-	// Mutate the root encoded bytes at the end of the rounded section to overflow canonical bound.
+	highRootCT := ct
 	highRootCT[RoundedBytes-1] = 0xFF
 	highRootCT[RoundedBytes-2] = 0xFF
 
@@ -251,7 +263,6 @@ func TestSNTRUP1277CanonicalAndLengthRejection(t *testing.T) {
 		}
 	}
 
-	// Verify roundedDecode keeps every decoded coefficient within valid multiples of 3 in [-q12, q12].
 	var decoded [P]int16
 	roundedDecode(&decoded, (*[RoundedBytes]byte)(onesCT[:RoundedBytes]))
 	for i, v := range decoded {
@@ -286,57 +297,25 @@ func TestSNTRUP1277DecapsulateTimingConsistency(t *testing.T) {
 	invalidCT[RoundedBytes] ^= 0x5A
 
 	// Warm up caches and branch predictors.
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		_ = Decapsulate(sk, &validCT)
 		_ = Decapsulate(sk, &invalidCT)
 	}
 
 	const samples = 16
 	var validNs, invalidNs [samples]float64
-	for i := 0; i < samples; i++ {
+	for i := range samples {
 		if i&1 == 0 {
-			t0 := time.Now()
-			ss := Decapsulate(sk, &validCT)
-			validNs[i] = float64(time.Since(t0).Nanoseconds())
-			if !bytes.Equal(ss[:], ssValid[:]) {
-				t.Fatal("valid decapsulation mismatch")
-			}
-			t0 = time.Now()
-			rej := Decapsulate(sk, &invalidCT)
-			invalidNs[i] = float64(time.Since(t0).Nanoseconds())
-			if bytes.Equal(rej[:], ssValid[:]) {
-				t.Fatal("invalid decapsulation matched real secret")
-			}
+			validNs[i] = measureDecapsSample(t, sk, &validCT, ssValid, true)
+			invalidNs[i] = measureDecapsSample(t, sk, &invalidCT, ssValid, false)
 		} else {
-			t0 := time.Now()
-			rej := Decapsulate(sk, &invalidCT)
-			invalidNs[i] = float64(time.Since(t0).Nanoseconds())
-			if bytes.Equal(rej[:], ssValid[:]) {
-				t.Fatal("invalid decapsulation matched real secret")
-			}
-			t0 = time.Now()
-			ss := Decapsulate(sk, &validCT)
-			validNs[i] = float64(time.Since(t0).Nanoseconds())
-			if !bytes.Equal(ss[:], ssValid[:]) {
-				t.Fatal("valid decapsulation mismatch")
-			}
+			invalidNs[i] = measureDecapsSample(t, sk, &invalidCT, ssValid, false)
+			validNs[i] = measureDecapsSample(t, sk, &validCT, ssValid, true)
 		}
 	}
 
-	stats := func(xs []float64) (mean, variance float64) {
-		for _, x := range xs {
-			mean += x
-		}
-		mean /= float64(len(xs))
-		for _, x := range xs {
-			d := x - mean
-			variance += d * d
-		}
-		variance /= float64(len(xs) - 1)
-		return mean, variance
-	}
-	mv, vv := stats(validNs[:])
-	mi, vi := stats(invalidNs[:])
+	mv, vv := sampleMeanVariance(validNs[:])
+	mi, vi := sampleMeanVariance(invalidNs[:])
 	se := math.Sqrt(vv/samples + vi/samples)
 	var welchT float64
 	if se > 0 {
@@ -348,4 +327,32 @@ func TestSNTRUP1277DecapsulateTimingConsistency(t *testing.T) {
 	if ratio < 0.5 || ratio > 2.0 {
 		t.Fatalf("catastrophic decapsulation timing gap: ratio=%.3f welch_t=%.2f (valid=%.2fms invalid=%.2fms)", ratio, welchT, mv/1e6, mi/1e6)
 	}
+}
+
+func measureDecapsSample(t *testing.T, sk *PrivateKey, ct *[CiphertextSize]byte, ssValid [SharedKeySize]byte, expectMatch bool) float64 {
+	t.Helper()
+	t0 := time.Now()
+	ss := Decapsulate(sk, ct)
+	elapsed := float64(time.Since(t0).Nanoseconds())
+	matched := bytes.Equal(ss[:], ssValid[:])
+	if expectMatch && !matched {
+		t.Fatal("valid decapsulation mismatch")
+	}
+	if !expectMatch && matched {
+		t.Fatal("invalid decapsulation matched real secret")
+	}
+	return elapsed
+}
+
+func sampleMeanVariance(xs []float64) (mean, variance float64) {
+	for _, x := range xs {
+		mean += x
+	}
+	mean /= float64(len(xs))
+	for _, x := range xs {
+		d := x - mean
+		variance += d * d
+	}
+	variance /= float64(len(xs) - 1)
+	return mean, variance
 }

@@ -447,6 +447,16 @@ func (s *SessionCipher) OpenFrame(dst, packet []byte) (FrameType, []byte, uint64
 	return s.OpenFrameAt(dst, packet, time.Now())
 }
 
+func validateOpenedPayload(ft FrameType, ptLen int) error {
+	if ft == FrameKeepalive && ptLen != 0 {
+		return fmt.Errorf("%w: non-empty keepalive", ErrInvalidPayload)
+	}
+	if ft == FramePingProbe && ptLen != PingProbeSize {
+		return fmt.Errorf("%w: bad ping probe length %d", ErrInvalidPayload, ptLen)
+	}
+	return nil
+}
+
 // OpenFrameAt decrypts packet using now for hard-ceiling enforcement.
 func (s *SessionCipher) OpenFrameAt(dst, packet []byte, now time.Time) (FrameType, []byte, uint64, error) {
 	hdr, err := DecodeHeader(packet)
@@ -456,7 +466,7 @@ func (s *SessionCipher) OpenFrameAt(dst, packet []byte, now time.Time) (FrameTyp
 	if hdr.ReceiverIndex != s.localRxIndex {
 		return 0, nil, 0, ErrInvalidReceiverIndex
 	}
-	if hdr.FrameType == FrameReserved || hdr.FrameType > FrameReserved {
+	if hdr.FrameType >= FrameReserved {
 		return 0, nil, 0, ErrInvalidFrameType
 	}
 
@@ -483,14 +493,9 @@ func (s *SessionCipher) OpenFrameAt(dst, packet []byte, now time.Time) (FrameTyp
 	if err != nil {
 		return 0, nil, 0, ErrAuthFailed
 	}
-
-	if hdr.FrameType == FrameKeepalive && len(pt) != 0 {
-		return 0, nil, 0, fmt.Errorf("%w: non-empty keepalive", ErrInvalidPayload)
+	if err := validateOpenedPayload(hdr.FrameType, len(pt)); err != nil {
+		return 0, nil, 0, err
 	}
-	if hdr.FrameType == FramePingProbe && len(pt) != PingProbeSize {
-		return 0, nil, 0, fmt.Errorf("%w: bad ping probe length %d", ErrInvalidPayload, len(pt))
-	}
-
 	if !s.replay.Accept(hdr.Counter) {
 		return 0, nil, 0, ErrReplayDetected
 	}

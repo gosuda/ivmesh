@@ -261,10 +261,7 @@ func (q *CoDelQueue) doDequeueLocked(now time.Time) (queuedPacket, bool, bool) {
 }
 
 func (q *CoDelQueue) controlLaw(t time.Time) time.Time {
-	c := q.dropCount
-	if c < 1 {
-		c = 1
-	}
+	c := max(q.dropCount, 1)
 	delta := time.Duration(float64(q.interval) / math.Sqrt(float64(c)))
 	return t.Add(delta)
 }

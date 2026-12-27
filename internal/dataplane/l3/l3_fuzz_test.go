@@ -155,13 +155,13 @@ func FuzzParseAndClampTCPMSS(f *testing.F) {
 	dst6 := netip.MustParseAddr("fd11:2233:4455::20")
 
 	// Valid IPv4 TCP SYN seeds (even MSS, odd MSS, no MSS).
-	syn4Even := buildIPv4TCPSYN(src4, dst4, 40000, 443, 1460, true, false, nil)
-	syn4Odd := buildIPv4TCPSYN(src4, dst4, 40001, 443, 1460, true, true, []byte("hi"))
-	syn4NoMSS := buildIPv4TCPSYN(src4, dst4, 40002, 80, 0, false, false, nil)
+	syn4Even := buildIPv4TCPSYN(ipv4TCPSYNSpec{src: src4, dst: dst4, srcPort: 40000, dstPort: 443, mss: 1460, includeMSS: true})
+	syn4Odd := buildIPv4TCPSYN(ipv4TCPSYNSpec{src: src4, dst: dst4, srcPort: 40001, dstPort: 443, mss: 1460, includeMSS: true, oddPad: true, payload: []byte("hi")})
+	syn4NoMSS := buildIPv4TCPSYN(ipv4TCPSYNSpec{src: src4, dst: dst4, srcPort: 40002, dstPort: 80})
 
 	// Valid IPv6 TCP SYN seeds (with MSS, without MSS + TFO payload).
-	syn6MSS := buildIPv6TCPSYN(src6, dst6, 50000, 443, 1440, true, nil, nil)
-	syn6NoMSS := buildIPv6TCPSYN(src6, dst6, 50001, 443, 0, false, []byte{4, 2, 1, 1}, []byte("TFO"))
+	syn6MSS := buildIPv6TCPSYN(ipv6TCPSYNSpec{src: src6, dst: dst6, srcPort: 50000, dstPort: 443, mss: 1440, includeMSS: true})
+	syn6NoMSS := buildIPv6TCPSYN(ipv6TCPSYNSpec{src: src6, dst: dst6, srcPort: 50001, dstPort: 443, extraOpts: []byte{4, 2, 1, 1}, tfoPayload: []byte("TFO")})
 
 	// Valid UDP seeds.
 	udp4 := fuzzBuildIPv4UDP(src4, dst4, 51820, 51820, []byte("payload"))
@@ -217,61 +217,60 @@ func FuzzParseAndClampTCPMSS(f *testing.F) {
 			_, _ = ParseICMPErrorEmbedded(pkt, info)
 			return
 		}
-
-		// Invariant: IPv6 extension header chains exceeding 8 headers must be rejected by Parse.
 		if info.IPVersion == 6 {
 			if extCount := countIPv6ExtHeaders(pkt, info.TotalLen); extCount >= 8 {
 				t.Fatalf("Parse accepted IPv6 packet with %d extension headers (must reject >= 8)", extCount)
 			}
 		}
-
-		// Invariant: ClampTCPMSS never panics and enforces clamped MSS <= target.
-		budget := int(budgetRaw)
-		tunMTU := int(tunMTURaw)
-		clampBuf := append([]byte(nil), pkt...)
-		out, modified, clampErr := ClampTCPMSS(clampBuf, info, budget, tunMTU)
-		if clampErr == nil && modified {
-			newInfo, parseErr := Parse(out)
-			if parseErr != nil {
-				t.Fatalf("ClampTCPMSS produced unparseable packet: %v", parseErr)
-			}
-			targetMSS := TargetTCPMSS(budget, info.IPHeaderLen)
-			if mss, ok := extractFirstTCPMSS(out, newInfo); ok {
-				if mss > targetMSS {
-					t.Fatalf("clamped MSS %d exceeds target %d", mss, targetMSS)
-				}
-			}
-			// Clamping a second time with the same parameters must be idempotent.
-			out2 := append([]byte(nil), out...)
-			if _, mod2, err2 := ClampTCPMSS(out2, newInfo, budget, tunMTU); err2 != nil || mod2 {
-				t.Fatalf("second ClampTCPMSS = (mod=%v, err=%v), want (false, nil)", mod2, err2)
-			}
-		}
-
-		// Invariant: SynthesizeICMPv4FragNeeded never panics and rejects non-initial IPv4 fragments.
-		var icmpBuf [128]byte
-		nextHopMTU := budgetRaw
-		if nextHopMTU < 68 {
-			nextHopMTU = ShapedVQUICBudget
-		}
-		icmpOut, icmpErr := SynthesizeICMPv4FragNeeded(icmpBuf[:0], pkt, info, router4, nextHopMTU)
-		isNonInitialIPv4Frag := info.IPVersion == 4 &&
-			(info.FragOffset != 0 || (len(pkt) >= 8 && (binary.BigEndian.Uint16(pkt[6:8])&0x1fff) != 0))
-		if isNonInitialIPv4Frag && icmpErr == nil {
-			t.Fatalf("SynthesizeICMPv4FragNeeded accepted non-initial IPv4 fragment (offset=%d)", info.FragOffset)
-		}
-		if icmpErr == nil {
-			icmpInfo, pErr := Parse(icmpOut)
-			if pErr != nil {
-				t.Fatalf("SynthesizeICMPv4FragNeeded produced unparseable packet: %v", pErr)
-			}
-			if !icmpInfo.IsICMPError() {
-				t.Fatalf("synthesized ICMPv4 packet not recognized as ICMP error: %+v", icmpInfo)
-			}
-			_, _ = ParseICMPErrorEmbedded(icmpOut, icmpInfo)
-		}
-
-		// Invariant: ParseICMPErrorEmbedded never panics on parsed packets.
+		assertFuzzClampTCPMSS(t, pkt, info, int(budgetRaw), int(tunMTURaw))
+		assertFuzzSynthesizeICMPv4(t, pkt, info, router4, budgetRaw)
 		_, _ = ParseICMPErrorEmbedded(pkt, info)
 	})
+}
+
+func assertFuzzClampTCPMSS(t *testing.T, pkt []byte, info PacketInfo, budget, tunMTU int) {
+	t.Helper()
+	clampBuf := append([]byte(nil), pkt...)
+	out, modified, clampErr := ClampTCPMSS(clampBuf, info, budget, tunMTU)
+	if clampErr != nil || !modified {
+		return
+	}
+	newInfo, parseErr := Parse(out)
+	if parseErr != nil {
+		t.Fatalf("ClampTCPMSS produced unparseable packet: %v", parseErr)
+	}
+	targetMSS := TargetTCPMSS(budget, info.IPHeaderLen)
+	if mss, ok := extractFirstTCPMSS(out, newInfo); ok && mss > targetMSS {
+		t.Fatalf("clamped MSS %d exceeds target %d", mss, targetMSS)
+	}
+	out2 := append([]byte(nil), out...)
+	if _, mod2, err2 := ClampTCPMSS(out2, newInfo, budget, tunMTU); err2 != nil || mod2 {
+		t.Fatalf("second ClampTCPMSS = (mod=%v, err=%v), want (false, nil)", mod2, err2)
+	}
+}
+
+func assertFuzzSynthesizeICMPv4(t *testing.T, pkt []byte, info PacketInfo, router4 netip.Addr, budgetRaw uint16) {
+	t.Helper()
+	var icmpBuf [128]byte
+	nextHopMTU := budgetRaw
+	if nextHopMTU < 68 {
+		nextHopMTU = ShapedVQUICBudget
+	}
+	icmpOut, icmpErr := SynthesizeICMPv4FragNeeded(icmpBuf[:0], pkt, info, router4, nextHopMTU)
+	isNonInitialIPv4Frag := info.IPVersion == 4 &&
+		(info.FragOffset != 0 || (len(pkt) >= 8 && (binary.BigEndian.Uint16(pkt[6:8])&0x1fff) != 0))
+	if isNonInitialIPv4Frag && icmpErr == nil {
+		t.Fatalf("SynthesizeICMPv4FragNeeded accepted non-initial IPv4 fragment (offset=%d)", info.FragOffset)
+	}
+	if icmpErr != nil {
+		return
+	}
+	icmpInfo, pErr := Parse(icmpOut)
+	if pErr != nil {
+		t.Fatalf("SynthesizeICMPv4FragNeeded produced unparseable packet: %v", pErr)
+	}
+	if !icmpInfo.IsICMPError() {
+		t.Fatalf("synthesized ICMPv4 packet not recognized as ICMP error: %+v", icmpInfo)
+	}
+	_, _ = ParseICMPErrorEmbedded(icmpOut, icmpInfo)
 }

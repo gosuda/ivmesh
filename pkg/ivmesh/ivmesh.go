@@ -226,7 +226,7 @@ func (c *Client) Close() error {
 
 	var firstErr error
 	if eng != nil {
-		if err := eng.Close(); err != nil && firstErr == nil {
+		if err := eng.Close(); err != nil {
 			firstErr = err
 		}
 	}
@@ -238,6 +238,22 @@ func (c *Client) Close() error {
 	return firstErr
 }
 
+func extractAddrFromAnswers(answers []mdns.RR) (netip.Addr, bool) {
+	for _, rr := range answers {
+		switch v := rr.(type) {
+		case *mdns.A:
+			if ip, ok := netip.AddrFromSlice(v.A); ok {
+				return ip.Unmap(), true
+			}
+		case *mdns.AAAA:
+			if ip, ok := netip.AddrFromSlice(v.AAAA); ok {
+				return ip, true
+			}
+		}
+	}
+	return netip.Addr{}, false
+}
+
 func resolveName(ctx context.Context, res *dns.Responder, host string) (netip.Addr, error) {
 	if res == nil {
 		return netip.Addr{}, fmt.Errorf("ivmesh: DNS resolver unavailable for %q", host)
@@ -246,17 +262,8 @@ func resolveName(ctx context.Context, res *dns.Responder, host string) (netip.Ad
 		q := new(mdns.Msg)
 		q.SetQuestion(mdns.Fqdn(host), qtype)
 		ans := res.Resolve(ctx, q)
-		for _, rr := range ans.Answer {
-			switch v := rr.(type) {
-			case *mdns.A:
-				if ip, ok := netip.AddrFromSlice(v.A); ok {
-					return ip.Unmap(), nil
-				}
-			case *mdns.AAAA:
-				if ip, ok := netip.AddrFromSlice(v.AAAA); ok {
-					return ip, nil
-				}
-			}
+		if ip, ok := extractAddrFromAnswers(ans.Answer); ok {
+			return ip, nil
 		}
 	}
 	return netip.Addr{}, fmt.Errorf("ivmesh: could not resolve %q", host)

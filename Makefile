@@ -4,7 +4,7 @@ FUZZTIME ?= 2s
 BENCHTIME ?= 50ms
 
 .PHONY: all build build-ivmeshd build-ivmesh build-ivmesh-control build-ivmesh-tray \
-	proto vet test test-sim test-netverify test-e2e fuzz bench check-schemas clean
+	proto vet lint test test-sim test-netverify test-e2e fuzz bench check-schemas clean
 
 all: vet test build
 
@@ -14,6 +14,10 @@ proto:
 
 vet:
 	$(GO) vet ./...
+
+lint:
+	sloplint check --strictness strict --fail-on minor
+	gglint run ./...
 
 check-schemas:
 	@if grep -rnE --include='*.proto' '\bmap[[:space:]]*<' api/; then \

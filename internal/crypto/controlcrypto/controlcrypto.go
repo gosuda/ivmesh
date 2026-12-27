@@ -221,25 +221,58 @@ func (s *Session) isExpiredLocked(now time.Time) bool {
 	return false
 }
 
+func deriveNonce(iv []byte, seq uint64) ([]byte, error) {
+	nonce := make([]byte, len(iv))
+	if err := aead.XORNonce(nonce, iv, seq); err != nil {
+		clear(nonce)
+		return nil, err
+	}
+	return nonce, nil
+}
+
+func sealWithNonce(a cipher.AEAD, iv []byte, seq uint64, plaintext, aad []byte) ([]byte, error) {
+	nonce, err := deriveNonce(iv, seq)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(nonce)
+	return a.Seal(nil, nonce, plaintext, aad), nil
+}
+
+func openWithNonce(a cipher.AEAD, iv []byte, seq uint64, ciphertext, aad []byte) ([]byte, error) {
+	nonce, err := deriveNonce(iv, seq)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(nonce)
+	return a.Open(nil, nonce, ciphertext, aad)
+}
+
+func (s *Session) checkActiveLocked() error {
+	if s.closed {
+		return ErrSessionClosed
+	}
+	if s.isExpiredLocked(time.Now()) {
+		return ErrControlSessionExpired
+	}
+	return nil
+}
+
 // SealC2S encrypts a client-to-server request and registers reqSeq as in-flight
 // for single-use S2CUnary response matching.
 func (s *Session) SealC2S(procedure string, plaintext []byte) (EncryptedFrame, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
-		return EncryptedFrame{}, ErrSessionClosed
-	}
-	if s.isExpiredLocked(time.Now()) {
-		return EncryptedFrame{}, ErrControlSessionExpired
+	if err := s.checkActiveLocked(); err != nil {
+		return EncryptedFrame{}, err
 	}
 	seq := s.c2sSeq
 	s.c2sSeq++
 	aad := buildAAD(s.sessionID, DirectionC2S, seq, 0, procedure)
-	var nonceBuf [24]byte
-	nonce := nonceBuf[:s.suite.NonceSize()]
-	_ = aead.XORNonce(nonce, s.c2sIV, seq)
-	ct := s.c2sAEAD.Seal(nil, nonce, plaintext, aad)
-	clear(nonceBuf[:])
+	ct, err := sealWithNonce(s.c2sAEAD, s.c2sIV, seq, plaintext, aad)
+	if err != nil {
+		return EncryptedFrame{}, err
+	}
 	if !s.isServer {
 		s.inFlight[seq] = procedure
 	}
@@ -250,11 +283,8 @@ func (s *Session) SealC2S(procedure string, plaintext []byte) (EncryptedFrame, e
 func (s *Session) OpenC2S(procedure string, frame EncryptedFrame) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
-		return nil, ErrSessionClosed
-	}
-	if s.isExpiredLocked(time.Now()) {
-		return nil, ErrControlSessionExpired
+	if err := s.checkActiveLocked(); err != nil {
+		return nil, err
 	}
 	if frame.SessionID != s.sessionID {
 		return nil, ErrInvalidSessionID
@@ -263,11 +293,7 @@ func (s *Session) OpenC2S(procedure string, frame EncryptedFrame) ([]byte, error
 		return nil, ErrReplayDetected
 	}
 	aad := buildAAD(s.sessionID, DirectionC2S, frame.Seq, 0, procedure)
-	var nonceBuf [24]byte
-	nonce := nonceBuf[:s.suite.NonceSize()]
-	_ = aead.XORNonce(nonce, s.c2sIV, frame.Seq)
-	pt, err := s.c2sAEAD.Open(nil, nonce, frame.Ciphertext, aad)
-	clear(nonceBuf[:])
+	pt, err := openWithNonce(s.c2sAEAD, s.c2sIV, frame.Seq, frame.Ciphertext, aad)
 	if err != nil {
 		return nil, ErrAuthFailed
 	}
@@ -283,20 +309,16 @@ func (s *Session) OpenC2S(procedure string, frame EncryptedFrame) ([]byte, error
 func (s *Session) SealS2CUnary(procedure string, reqSeq uint64, plaintext []byte) (EncryptedFrame, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
-		return EncryptedFrame{}, ErrSessionClosed
-	}
-	if s.isExpiredLocked(time.Now()) {
-		return EncryptedFrame{}, ErrControlSessionExpired
+	if err := s.checkActiveLocked(); err != nil {
+		return EncryptedFrame{}, err
 	}
 	seq := s.s2cUnarySeq
 	s.s2cUnarySeq++
 	aad := buildAAD(s.sessionID, DirectionS2CUnary, seq, reqSeq, procedure)
-	var nonceBuf [24]byte
-	nonce := nonceBuf[:s.suite.NonceSize()]
-	_ = aead.XORNonce(nonce, s.s2cUnaryIV, seq)
-	ct := s.s2cUnaryAEAD.Seal(nil, nonce, plaintext, aad)
-	clear(nonceBuf[:])
+	ct, err := sealWithNonce(s.s2cUnaryAEAD, s.s2cUnaryIV, seq, plaintext, aad)
+	if err != nil {
+		return EncryptedFrame{}, err
+	}
 	return EncryptedFrame{SessionID: s.sessionID, Seq: seq, Ciphertext: ct}, nil
 }
 
@@ -304,11 +326,8 @@ func (s *Session) SealS2CUnary(procedure string, reqSeq uint64, plaintext []byte
 func (s *Session) OpenS2CUnary(procedure string, reqSeq uint64, frame EncryptedFrame) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
-		return nil, ErrSessionClosed
-	}
-	if s.isExpiredLocked(time.Now()) {
-		return nil, ErrControlSessionExpired
+	if err := s.checkActiveLocked(); err != nil {
+		return nil, err
 	}
 	if frame.SessionID != s.sessionID {
 		return nil, ErrInvalidSessionID
@@ -318,11 +337,7 @@ func (s *Session) OpenS2CUnary(procedure string, reqSeq uint64, frame EncryptedF
 		return nil, ErrInvalidReqSeq
 	}
 	aad := buildAAD(s.sessionID, DirectionS2CUnary, frame.Seq, reqSeq, procedure)
-	var nonceBuf [24]byte
-	nonce := nonceBuf[:s.suite.NonceSize()]
-	_ = aead.XORNonce(nonce, s.s2cUnaryIV, frame.Seq)
-	pt, err := s.s2cUnaryAEAD.Open(nil, nonce, frame.Ciphertext, aad)
-	clear(nonceBuf[:])
+	pt, err := openWithNonce(s.s2cUnaryAEAD, s.s2cUnaryIV, frame.Seq, frame.Ciphertext, aad)
 	if err != nil {
 		return nil, ErrAuthFailed
 	}
@@ -352,11 +367,8 @@ type StreamCipher struct {
 func (s *Session) OpenStreamCipher(procedure string, streamReqSeq uint64) (*StreamCipher, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
-		return nil, ErrSessionClosed
-	}
-	if s.isExpiredLocked(time.Now()) {
-		return nil, ErrControlSessionExpired
+	if err := s.checkActiveLocked(); err != nil {
+		return nil, err
 	}
 	if sc, ok := s.streams[streamReqSeq]; ok {
 		if sc.procedure != procedure {
@@ -425,11 +437,10 @@ func (sc *StreamCipher) Seal(plaintext []byte) (EncryptedFrame, error) {
 	}
 	sc.nextSeq++
 	aad := buildAAD(sc.sessionID, DirectionS2CStream, seq, sc.streamReqSeq, sc.procedure)
-	var nonceBuf [24]byte
-	nonce := nonceBuf[:sc.suite.NonceSize()]
-	_ = aead.XORNonce(nonce, sc.iv, seq)
-	ct := sc.aead.Seal(nil, nonce, plaintext, aad)
-	clear(nonceBuf[:])
+	ct, err := sealWithNonce(sc.aead, sc.iv, seq, plaintext, aad)
+	if err != nil {
+		return EncryptedFrame{}, err
+	}
 	return EncryptedFrame{SessionID: sc.sessionID, Seq: seq, Ciphertext: ct}, nil
 }
 
@@ -453,11 +464,7 @@ func (sc *StreamCipher) Open(frame EncryptedFrame) ([]byte, error) {
 		return nil, ErrStreamSequence
 	}
 	aad := buildAAD(sc.sessionID, DirectionS2CStream, frame.Seq, sc.streamReqSeq, sc.procedure)
-	var nonceBuf [24]byte
-	nonce := nonceBuf[:sc.suite.NonceSize()]
-	_ = aead.XORNonce(nonce, sc.iv, frame.Seq)
-	pt, err := sc.aead.Open(nil, nonce, frame.Ciphertext, aad)
-	clear(nonceBuf[:])
+	pt, err := openWithNonce(sc.aead, sc.iv, frame.Seq, frame.Ciphertext, aad)
 	if err != nil {
 		return nil, ErrAuthFailed
 	}

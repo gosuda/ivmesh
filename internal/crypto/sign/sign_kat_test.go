@@ -30,7 +30,7 @@ func (d *signDetReader) Read(p []byte) (int, error) {
 			h := sha512.New()
 			h.Write(d.seed[:])
 			var c [8]byte
-			for i := 0; i < 8; i++ {
+			for i := range 8 {
 				c[i] = byte(d.ctr >> uint(8*i))
 			}
 			d.ctr++
@@ -48,7 +48,14 @@ func (d *signDetReader) Read(p []byte) (int, error) {
 // key derivation, context binding, Ed448 context binding, hybrid domain separation,
 // and rejection of mutated messages, signatures, and mismatched keys.
 func TestMLDSA87Ed448ContextAndMalleability(t *testing.T) {
-	// 1. FIPS 204 ML-DSA-87 deterministic key + context binding.
+	msg := []byte("ivmesh-fips204-kat-message")
+	verifyMLDSA87ContextBinding(t, msg)
+	verifyEd448ContextBinding(t, msg)
+	verifyHybridSignDomainAndMalleability(t, msg)
+}
+
+func verifyMLDSA87ContextBinding(t *testing.T, msg []byte) {
+	t.Helper()
 	var seed [mldsa87.SeedSize]byte
 	for i := range seed {
 		seed[i] = byte(0xA0 + i)
@@ -66,7 +73,6 @@ func TestMLDSA87Ed448ContextAndMalleability(t *testing.T) {
 	if !bytes.Equal(pk1Bytes, pk2Bytes) {
 		t.Fatal("ML-DSA-87 NewKeyFromSeed is non-deterministic")
 	}
-	msg := []byte("ivmesh-fips204-kat-message")
 	ctxA := []byte("ivmesh-ctx-a")
 	ctxB := []byte("ivmesh-ctx-b")
 
@@ -89,8 +95,10 @@ func TestMLDSA87Ed448ContextAndMalleability(t *testing.T) {
 	if mldsa87.Verify(pk1, msg, nil, sig1[:]) {
 		t.Fatal("ML-DSA-87 Verify accepted stripped context")
 	}
+}
 
-	// 2. Ed448 context binding.
+func verifyEd448ContextBinding(t *testing.T, msg []byte) {
+	t.Helper()
 	edPub, edPriv, err := ed448.GenerateKey(newSignDetReader("ivmesh-ed448-kat"))
 	if err != nil {
 		t.Fatal(err)
@@ -105,8 +113,10 @@ func TestMLDSA87Ed448ContextAndMalleability(t *testing.T) {
 	if ed448.Verify(edPub, msg, edSig, "") {
 		t.Fatal("Ed448 Verify accepted stripped context")
 	}
+}
 
-	// 3. Hybrid ML-DSA-87+Ed448 domain separation and malleability checks.
+func verifyHybridSignDomainAndMalleability(t *testing.T, msg []byte) {
+	t.Helper()
 	d1 := hybridDigest(0x01, msg)
 	d2 := hybridDigest(0x02, msg)
 	if d1 == d2 {
@@ -134,13 +144,16 @@ func TestMLDSA87Ed448ContextAndMalleability(t *testing.T) {
 	if suite.Verify(pubOther, msg, sig) {
 		t.Fatal("hybrid Verify accepted signature under wrong public key")
 	}
-	// Mutated message.
+	verifyHybridSignMutations(t, suite, pub, priv, msg, sig)
+}
+
+func verifyHybridSignMutations(t *testing.T, suite Suite, pub, priv, msg, sig []byte) {
+	t.Helper()
 	badMsg := append([]byte(nil), msg...)
 	badMsg[len(badMsg)-1] ^= 0x01
 	if suite.Verify(pub, badMsg, sig) {
 		t.Fatal("hybrid Verify accepted mutated message")
 	}
-	// Bit flips across ML-DSA-87 head, boundary, and Ed448 tail.
 	for _, pos := range []int{0, 137, mldsa87.SignatureSize - 1, mldsa87.SignatureSize, len(sig) - 1} {
 		badSig := append([]byte(nil), sig...)
 		badSig[pos] ^= 0x01
@@ -148,15 +161,12 @@ func TestMLDSA87Ed448ContextAndMalleability(t *testing.T) {
 			t.Fatalf("hybrid Verify accepted bit-flipped signature at byte %d", pos)
 		}
 	}
-	// Truncated and extended signatures must fail closed.
 	if suite.Verify(pub, msg, sig[:len(sig)-1]) {
 		t.Fatal("hybrid Verify accepted truncated signature")
 	}
 	if suite.Verify(pub, msg, append(append([]byte(nil), sig...), 0x00)) {
 		t.Fatal("hybrid Verify accepted extended signature")
 	}
-	// Component stripping: raw ML-DSA-87 signature on msg (without hybridDigest(0x01))
-	// must NOT verify as the PQ component.
 	var pqPub mldsa87.PublicKey
 	if err := pqPub.UnmarshalBinary(pub[:mldsa87.PublicKeySize]); err != nil {
 		t.Fatal(err)
@@ -164,7 +174,6 @@ func TestMLDSA87Ed448ContextAndMalleability(t *testing.T) {
 	if mldsa87.Verify(&pqPub, msg, nil, sig[:mldsa87.SignatureSize]) {
 		t.Fatal("hybrid PQ component verified against un-prefixed raw message")
 	}
-	// Wrong private key length must return ErrInvalidPrivateKey.
 	if _, err := suite.Sign(rand.Reader, priv[:len(priv)-1], msg); !errors.Is(err, ErrInvalidPrivateKey) {
 		t.Fatalf("expected ErrInvalidPrivateKey, got %v", err)
 	}

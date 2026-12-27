@@ -169,7 +169,7 @@ func newDPIControlFixture(t *testing.T, meshID string) *dpiControlFixture {
 	voting := make([]*v1alpha1.SignedReplicaCert, 3)
 	caPrivs := make([][]byte, 3)
 	caIDs := make([][]byte, 3)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		pub, priv, gerr := sigSuite.GenerateKey(rand.Reader)
 		if gerr != nil {
 			sm.Close()
@@ -285,7 +285,7 @@ func newDPIControlFixture(t *testing.T, meshID string) *dpiControlFixture {
 	}
 	digest := sha512.Sum512(certBody)
 	sigs := make([]*v1alpha1.QuorumSignature, 0, 2)
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		sig, serr := sigSuite.Sign(rand.Reader, caPrivs[i], digest[:])
 		if serr != nil {
 			sm.Close()
@@ -305,11 +305,15 @@ func newDPIControlFixture(t *testing.T, meshID string) *dpiControlFixture {
 	freshness := statemachine.NewStandbyFreshness(5*time.Second, 64)
 	freshness.ObservePrimaryFrame()
 	ctrl, err := server.NewControlServer(server.Config{
-		StateMachine:       sm,
-		Submit:             submitFn,
-		Freshness:          freshness,
-		ReplicaSnapshot:    func() replication.ReplicaSnapshot { return replication.ReplicaSnapshot{Status: replication.StatusNormal} },
-		ReplicaMetrics:     func() replication.ReplicaMetricSnapshot { return replication.ReplicaMetricSnapshot{FaultDetectorLevel: 0} },
+		StateMachine: sm,
+		Submit:       submitFn,
+		Freshness:    freshness,
+		ReplicaSnapshot: func() replication.ReplicaSnapshot {
+			return replication.ReplicaSnapshot{Status: replication.StatusNormal}
+		},
+		ReplicaMetrics: func() replication.ReplicaMetricSnapshot {
+			return replication.ReplicaMetricSnapshot{FaultDetectorLevel: 0}
+		},
 		IsPrimary:          func() bool { return true },
 		ReplicaSignSuiteID: sigSuite.ID(),
 		ReplicaSignPrivKey: repPriv,
@@ -357,12 +361,12 @@ func startDPIVeilNode(t *testing.T, ctx context.Context, opts engine.IVNPOptions
 	return router, dest, cleanup
 }
 
-func dpiHandshakeAndSyncStream(
+func dpiControlHandshake(
 	t *testing.T,
 	ctx context.Context,
 	httpClient *http.Client,
 	fx *dpiControlFixture,
-) {
+) (*controlcrypto.Session, [controlcrypto.SessionIDSize]byte) {
 	t.Helper()
 	const baseURL = "http://ivmesh-control.internal"
 	codecOpt := connect.WithCodec(v1alpha1.VTProtoCodec{})
@@ -411,11 +415,33 @@ func dpiHandshakeAndSyncStream(
 	if !s.Verify(fx.repPub, simCtrlReplicaSignBytes(fx.meshID, sid, nonce, hsResp.Msg.CiphertextClassical, hsResp.Msg.CiphertextPq), hsResp.Msg.ReplicaSignature) {
 		t.Fatal("replica signature verification failed over Veil")
 	}
-	ms := simDeriveCtrlMasterSecret(fx.meshID, sid, k.ID(), uint16(hsResp.Msg.SelectedAead), nonce, ssC, ssPQ)
+	ms := simDeriveCtrlMasterSecret(simCtrlSecretInput{
+		meshID:      fx.meshID,
+		sessionID:   sid,
+		kemSuiteID:  k.ID(),
+		aeadSuiteID: uint16(hsResp.Msg.SelectedAead),
+		clientNonce: nonce,
+		ssC:         ssC,
+		ssPQ:        ssPQ,
+	})
 	sess, err := controlcrypto.NewSession(sid, uint16(hsResp.Msg.SelectedAead), ms, controlcrypto.AuthModeNode, false)
 	if err != nil {
 		t.Fatalf("controlcrypto.NewSession: %v", err)
 	}
+	return sess, sid
+}
+
+func dpiHandshakeAndSyncStream(
+	t *testing.T,
+	ctx context.Context,
+	httpClient *http.Client,
+	fx *dpiControlFixture,
+) {
+	t.Helper()
+	const baseURL = "http://ivmesh-control.internal"
+	codecOpt := connect.WithCodec(v1alpha1.VTProtoCodec{})
+
+	sess, sid := dpiControlHandshake(t, ctx, httpClient, fx)
 	defer sess.Close()
 
 	streamClient := connect.NewClient[v1alpha1.EncryptedEnvelope, v1alpha1.EncryptedEnvelope](
@@ -470,6 +496,88 @@ func dpiHandshakeAndSyncStream(
 	}
 }
 
+func runDPIActiveProbeComparison(t *testing.T, plainAddr, veilAddr string) {
+	t.Helper()
+	probes := dpiActiveProbes(t)
+	const probeReadWindow = 500 * time.Millisecond
+	plainHTTPBanners := 0
+	veilLeakBanners := 0
+
+	t.Log("Active probe Before (plain TCP) vs After (Veil VTLS TCP bind port):")
+	for _, p := range probes {
+		plainResp, plainErr := dpiSendTCPProbe(plainAddr, p.payload, probeReadWindow)
+		plainBanner, plainLeak := dpiFindLeakBanner(plainResp)
+		if plainLeak {
+			plainHTTPBanners++
+		}
+		if p.name == "http-get" {
+			if !strings.Contains(string(plainResp), "HTTP/1.") ||
+				(!strings.Contains(string(plainResp), " 400 ") && !strings.Contains(string(plainResp), " 404 ")) {
+				t.Fatalf("expected plain TCP HTTP/1.x 400/404 response to %s, got err=%v bytes=%q", p.name, plainErr, string(plainResp))
+			}
+		}
+
+		veilResp, veilErr := dpiSendTCPProbe(veilAddr, p.payload, probeReadWindow)
+		veilBanner, veilLeak := dpiFindLeakBanner(veilResp)
+		if veilLeak {
+			veilLeakBanners++
+			t.Errorf("Veil outer VTLS port leaked banner %q for probe %s: %q", veilBanner, p.name, string(veilResp))
+		}
+		t.Logf("  probe=%-22s plainBytes=%-4d plainLeak=%-5v(%s) plainErr=%v | veilBytes=%-4d veilLeak=%-5v veilErr=%v",
+			p.name, len(plainResp), plainLeak, plainBanner, plainErr, len(veilResp), veilLeak, veilErr)
+	}
+	if plainHTTPBanners == 0 {
+		t.Fatal("expected plain TCP baseline to leak at least one HTTP/1.x banner")
+	}
+	if veilLeakBanners != 0 {
+		t.Fatalf("expected zero leaked banners on Veil outer VTLS port, got %d", veilLeakBanners)
+	}
+}
+
+func verifyDPIVeilClientControlSession(
+	t *testing.T,
+	ctx context.Context,
+	srvRouter *ivnp.Router,
+	srvDest *ivnp.Destination,
+	fx *dpiControlFixture,
+	cliOpts engine.IVNPOptions,
+) {
+	t.Helper()
+	srvRI, err := srvRouter.ExportLocalRouterInfo(engine.IVNPNetworkHandle)
+	if err != nil {
+		t.Fatalf("srvRouter.ExportLocalRouterInfo: %v", err)
+	}
+	cliOpts.BootstrapRouterInfos = [][]byte{srvRI}
+	cliRouter, cliDest, stopCli := startDPIVeilNode(t, ctx, cliOpts)
+	defer stopCli()
+
+	cliRI, err := cliRouter.ExportLocalRouterInfo(engine.IVNPNetworkHandle)
+	if err != nil {
+		t.Fatalf("cliRouter.ExportLocalRouterInfo: %v", err)
+	}
+	if _, err := srvRouter.ImportRouterInfo(ctx, engine.IVNPNetworkHandle, cliRI); err != nil {
+		t.Fatalf("srvRouter.ImportRouterInfo: %v", err)
+	}
+	if _, err := cliRouter.ImportRouterInfo(ctx, engine.IVNPNetworkHandle, srvRI); err != nil {
+		t.Fatalf("cliRouter.ImportRouterInfo: %v", err)
+	}
+
+	wCtx, wCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer wCancel()
+	if err := srvDest.WaitReady(wCtx); err != nil {
+		t.Fatalf("srvDest.WaitReady: %v", err)
+	}
+	if err := cliDest.WaitReady(wCtx); err != nil {
+		t.Fatalf("cliDest.WaitReady: %v", err)
+	}
+
+	httpClient, err := server.NewIVNPHTTPClient(cliDest, srvDest.B32())
+	if err != nil {
+		t.Fatalf("server.NewIVNPHTTPClient: %v", err)
+	}
+	dpiHandshakeAndSyncStream(t, ctx, httpClient, fx)
+}
+
 func TestDPIControlPlaneActiveProbeBeforeVsAfter(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
@@ -514,21 +622,23 @@ func TestDPIControlPlaneActiveProbeBeforeVsAfter(t *testing.T) {
 	)
 	partSecret := []byte("dpi-ctrl-probe-partition-secret")
 
-	srvRouter, srvDest, stopSrv := startDPIVeilNode(t, ctx, engine.IVNPOptions{
+	baseOpts := engine.IVNPOptions{
 		MeshID:          meshID,
 		NetID:           netID,
 		PartitionSecret: partSecret,
 		Mode:            engine.ModeDirectZeroHop,
 		Profile:         engine.ProfileDesktop,
 		IsRelay:         true,
-		Identity:        srvID,
 		EnableVTLS:      true,
 		DisableVQUIC:    true,
-		VTLSBind:        srvBind,
-		VTLSAdvertised:  srvBind,
 		VTLSSNIs:        []string{"fonts.gstatic.com"},
 		Logger:          logger,
-	})
+	}
+	srvOpts := baseOpts
+	srvOpts.Identity = srvID
+	srvOpts.VTLSBind = srvBind
+	srvOpts.VTLSAdvertised = srvBind
+	srvRouter, srvDest, stopSrv := startDPIVeilNode(t, ctx, srvOpts)
 	defer stopSrv()
 
 	ivnpCtx, ivnpCancel := context.WithCancel(ctx)
@@ -546,89 +656,14 @@ func TestDPIControlPlaneActiveProbeBeforeVsAfter(t *testing.T) {
 	// Give ServeIVNP a brief moment to register its listener on port 443.
 	time.Sleep(50 * time.Millisecond)
 
-	probes := dpiActiveProbes(t)
-	const probeReadWindow = 500 * time.Millisecond
-	plainHTTPBanners := 0
-	veilLeakBanners := 0
-
-	t.Log("Active probe Before (plain TCP) vs After (Veil VTLS TCP bind port):")
-	for _, p := range probes {
-		plainResp, plainErr := dpiSendTCPProbe(plainLn.Addr().String(), p.payload, probeReadWindow)
-		plainBanner, plainLeak := dpiFindLeakBanner(plainResp)
-		if plainLeak {
-			plainHTTPBanners++
-		}
-		if p.name == "http-get" {
-			if !strings.Contains(string(plainResp), "HTTP/1.") ||
-				(!strings.Contains(string(plainResp), " 400 ") && !strings.Contains(string(plainResp), " 404 ")) {
-				t.Fatalf("expected plain TCP HTTP/1.x 400/404 response to %s, got err=%v bytes=%q", p.name, plainErr, string(plainResp))
-			}
-		}
-
-		veilResp, veilErr := dpiSendTCPProbe(srvBind.String(), p.payload, probeReadWindow)
-		veilBanner, veilLeak := dpiFindLeakBanner(veilResp)
-		if veilLeak {
-			veilLeakBanners++
-			t.Errorf("Veil outer VTLS port leaked banner %q for probe %s: %q", veilBanner, p.name, string(veilResp))
-		}
-		t.Logf("  probe=%-22s plainBytes=%-4d plainLeak=%-5v(%s) plainErr=%v | veilBytes=%-4d veilLeak=%-5v veilErr=%v",
-			p.name, len(plainResp), plainLeak, plainBanner, plainErr, len(veilResp), veilLeak, veilErr)
-	}
-	if plainHTTPBanners == 0 {
-		t.Fatal("expected plain TCP baseline to leak at least one HTTP/1.x banner")
-	}
-	if veilLeakBanners != 0 {
-		t.Fatalf("expected zero leaked banners on Veil outer VTLS port, got %d", veilLeakBanners)
-	}
+	runDPIActiveProbeComparison(t, plainLn.Addr().String(), srvBind.String())
 
 	// Authenticated Veil client completes Cat-5 Handshake + live SyncStream over IVNP.
-	srvRI, err := srvRouter.ExportLocalRouterInfo(engine.IVNPNetworkHandle)
-	if err != nil {
-		t.Fatalf("srvRouter.ExportLocalRouterInfo: %v", err)
-	}
-	cliRouter, cliDest, stopCli := startDPIVeilNode(t, ctx, engine.IVNPOptions{
-		MeshID:               meshID,
-		NetID:                netID,
-		PartitionSecret:      partSecret,
-		Mode:                 engine.ModeDirectZeroHop,
-		Profile:              engine.ProfileDesktop,
-		IsRelay:              true,
-		Identity:             cliID,
-		EnableVTLS:           true,
-		DisableVQUIC:         true,
-		VTLSBind:             cliBind,
-		VTLSAdvertised:       cliBind,
-		VTLSSNIs:             []string{"fonts.gstatic.com"},
-		BootstrapRouterInfos: [][]byte{srvRI},
-		Logger:               logger,
-	})
-	defer stopCli()
-
-	cliRI, err := cliRouter.ExportLocalRouterInfo(engine.IVNPNetworkHandle)
-	if err != nil {
-		t.Fatalf("cliRouter.ExportLocalRouterInfo: %v", err)
-	}
-	if _, err := srvRouter.ImportRouterInfo(ctx, engine.IVNPNetworkHandle, cliRI); err != nil {
-		t.Fatalf("srvRouter.ImportRouterInfo: %v", err)
-	}
-	if _, err := cliRouter.ImportRouterInfo(ctx, engine.IVNPNetworkHandle, srvRI); err != nil {
-		t.Fatalf("cliRouter.ImportRouterInfo: %v", err)
-	}
-
-	wCtx, wCancel := context.WithTimeout(ctx, 15*time.Second)
-	defer wCancel()
-	if err := srvDest.WaitReady(wCtx); err != nil {
-		t.Fatalf("srvDest.WaitReady: %v", err)
-	}
-	if err := cliDest.WaitReady(wCtx); err != nil {
-		t.Fatalf("cliDest.WaitReady: %v", err)
-	}
-
-	httpClient, err := server.NewIVNPHTTPClient(cliDest, srvDest.B32())
-	if err != nil {
-		t.Fatalf("server.NewIVNPHTTPClient: %v", err)
-	}
-	dpiHandshakeAndSyncStream(t, ctx, httpClient, fx)
+	cliOpts := baseOpts
+	cliOpts.Identity = cliID
+	cliOpts.VTLSBind = cliBind
+	cliOpts.VTLSAdvertised = cliBind
+	verifyDPIVeilClientControlSession(t, ctx, srvRouter, srvDest, fx, cliOpts)
 	t.Log("Authenticated Veil client completed Cat-5 ControlAuthService.Handshake and live SyncStream")
 }
 
@@ -729,13 +764,8 @@ func dpiPercentile(sorted []int, pct float64) int {
 	if len(sorted) == 0 {
 		return 0
 	}
-	idx := int(math.Ceil(pct/100.0*float64(len(sorted)))) - 1
-	if idx < 0 {
-		idx = 0
-	}
-	if idx >= len(sorted) {
-		idx = len(sorted) - 1
-	}
+	idx := max(int(math.Ceil(pct/100.0*float64(len(sorted))))-1, 0)
+	idx = min(idx, len(sorted)-1)
 	return sorted[idx]
 }
 
@@ -777,6 +807,99 @@ func (tap *dpiUDPTap) metrics() dpiWireMetrics {
 	}
 }
 
+type dpiWireNodeSpec struct {
+	meshID         string
+	netID          uint32
+	partSecret     []byte
+	disablePadding bool
+	id             *ivnp.Identity
+	bind           netip.AddrPort
+	advertised     netip.AddrPort
+	dev            *device.ChannelPacketDevice
+	nodeCert       *cert.NodeCert
+	nodePriv       []byte
+	trustBundle    *cert.ReplicaTrustBundle
+	policy         *acl.CompiledPolicy
+	mountedCIDRs   []netip.Prefix
+	logger         *slog.Logger
+}
+
+func startDPIWireEngine(t *testing.T, ctx context.Context, spec dpiWireNodeSpec) *engine.Engine {
+	t.Helper()
+	eng, err := engine.New(ctx, engine.EngineConfig{
+		IVNP: engine.IVNPOptions{
+			MeshID:               spec.meshID,
+			NetID:                spec.netID,
+			PartitionSecret:      spec.partSecret,
+			Mode:                 engine.ModeDirectZeroHop,
+			Profile:              engine.ProfileDesktop,
+			IsRelay:              true,
+			Identity:             spec.id,
+			EnableVQUIC:          true,
+			DisableVTLS:          true,
+			DisableRecordPadding: spec.disablePadding,
+			VQUICBind:            spec.bind,
+			VQUICAdvertised:      spec.advertised,
+			VQUICSNIs:            []string{"fonts.gstatic.com"},
+			Logger:               spec.logger,
+		},
+		Device: spec.dev,
+		Handshake: handshake.Config{
+			MeshID:         spec.meshID,
+			KEMSuiteID:     kem.SuiteP521MLKEM1024,
+			OfferedAEADs:   []uint16{aead.SuiteAES256GCM, aead.SuiteXChaCha20Poly1305},
+			PreferredAEADs: []uint16{aead.SuiteAES256GCM},
+			LocalCert:      spec.nodeCert,
+			LocalPrivKey:   spec.nodePriv,
+			TrustBundle:    spec.trustBundle,
+		},
+		Policy:       spec.policy,
+		LocalContext: cryptokey.LocalContext{MountedMeshCIDRs: spec.mountedCIDRs},
+		Logger:       spec.logger,
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	return eng
+}
+
+type dpiWireCaptureEndpoints struct {
+	devA *device.ChannelPacketDevice
+	devB *device.ChannelPacketDevice
+	ipA4 netip.Addr
+	ipB4 netip.Addr
+	tap  *dpiUDPTap
+}
+
+func runDPIWireWarmupAndCapture(t *testing.T, ctx context.Context, ep dpiWireCaptureEndpoints) {
+	t.Helper()
+	sendOne := func(src, dst *device.ChannelPacketDevice, pkt []byte, timeout time.Duration, label string) {
+		if err := src.InjectOutbound(ctx, pkt); err != nil {
+			t.Fatalf("%s InjectOutbound: %v", label, err)
+		}
+		rCtx, rCancel := context.WithTimeout(ctx, timeout)
+		got, err := dst.ReceiveInbound(rCtx)
+		rCancel()
+		if err != nil || !bytes.Equal(got, pkt) {
+			t.Fatalf("%s ReceiveInbound: err=%v len=%d", label, err, len(got))
+		}
+	}
+
+	sendOne(ep.devA, ep.devB, buildPerfIPv4UDP(ep.ipA4, ep.ipB4, 41000, 9100, bytes.Repeat([]byte{0x11}, 64)), 15*time.Second, "warmup A->B")
+	sendOne(ep.devB, ep.devA, buildPerfIPv4UDP(ep.ipB4, ep.ipA4, 9100, 41000, bytes.Repeat([]byte{0x22}, 64)), 10*time.Second, "warmup B->A")
+
+	const rounds = 64
+	pktA := buildPerfIPv4UDP(ep.ipA4, ep.ipB4, 42000, 9100, bytes.Repeat([]byte{0x5a}, 320))
+	pktB := buildPerfIPv4UDP(ep.ipB4, ep.ipA4, 9100, 42000, bytes.Repeat([]byte{0xa5}, 320))
+
+	ep.tap.setRecording(true)
+	for i := range rounds {
+		sendOne(ep.devA, ep.devB, pktA, 5*time.Second, fmt.Sprintf("round %d A->B", i))
+		sendOne(ep.devB, ep.devA, pktB, 5*time.Second, fmt.Sprintf("round %d B->A", i))
+	}
+	ep.tap.setRecording(false)
+}
+
 func captureDPILiveVeilWire(t *testing.T, ctx context.Context, meshID string, netID uint32, disablePadding bool) dpiWireMetrics {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -800,8 +923,14 @@ func captureDPILiveVeilWire(t *testing.T, ctx context.Context, meshID string, ne
 	ipA6 := netip.MustParseAddr("fd22:3344:5566::10")
 	ipB6 := netip.MustParseAddr("fd22:3344:5566::20")
 
-	certA, privA := ca.issueNodeCert(t, nodeIDA, ivnp.Hash(idA.Hash()), ipA4.String(), ipA6.String(), []string{"tag:node"}, 10)
-	certB, privB := ca.issueNodeCert(t, nodeIDB, ivnp.Hash(idB.Hash()), ipB4.String(), ipB6.String(), []string{"tag:node"}, 20)
+	certA, privA := ca.issueNodeCert(t, perfNodeCertSpec{
+		nodeID: nodeIDA, destHash: ivnp.Hash(idA.Hash()),
+		ipv4: ipA4.String(), ipv6: ipA6.String(), tags: []string{"tag:node"}, serial: 10,
+	})
+	certB, privB := ca.issueNodeCert(t, perfNodeCertSpec{
+		nodeID: nodeIDB, destHash: ivnp.Hash(idB.Hash()),
+		ipv4: ipB4.String(), ipv6: ipB6.String(), tags: []string{"tag:node"}, serial: 20,
+	})
 
 	policy, err := acl.Compile(acl.PolicySpec{
 		DefaultAction: acl.ActionDeny,
@@ -827,117 +956,31 @@ func captureDPILiveVeilWire(t *testing.T, ctx context.Context, meshID string, ne
 	defer devA.Close()
 	defer devB.Close()
 
-	partSecret := []byte("dpi-wire-tap-partition-secret")
-	mountedCIDRs := []netip.Prefix{
-		netip.MustParsePrefix("10.242.0.0/16"),
-		netip.MustParsePrefix("fd22:3344:5566::/48"),
-	}
-
-	engA, err := engine.New(ctx, engine.EngineConfig{
-		IVNP: engine.IVNPOptions{
-			MeshID:               meshID,
-			NetID:                netID,
-			PartitionSecret:      partSecret,
-			Mode:                 engine.ModeDirectZeroHop,
-			Profile:              engine.ProfileDesktop,
-			IsRelay:              true,
-			Identity:             idA,
-			EnableVQUIC:          true,
-			DisableVTLS:          true,
-			DisableRecordPadding: disablePadding,
-			VQUICBind:            bindA,
-			VQUICAdvertised:      tap.addrA,
-			VQUICSNIs:            []string{"fonts.gstatic.com"},
-			Logger:               logger,
+	base := dpiWireNodeSpec{
+		meshID:         meshID,
+		netID:          netID,
+		partSecret:     []byte("dpi-wire-tap-partition-secret"),
+		disablePadding: disablePadding,
+		trustBundle:    ca.trustBundle,
+		policy:         policy,
+		mountedCIDRs: []netip.Prefix{
+			netip.MustParsePrefix("10.242.0.0/16"),
+			netip.MustParsePrefix("fd22:3344:5566::/48"),
 		},
-		Device: devA,
-		Handshake: handshake.Config{
-			MeshID:         meshID,
-			KEMSuiteID:     kem.SuiteP521MLKEM1024,
-			OfferedAEADs:   []uint16{aead.SuiteAES256GCM, aead.SuiteXChaCha20Poly1305},
-			PreferredAEADs: []uint16{aead.SuiteAES256GCM},
-			LocalCert:      certA,
-			LocalPrivKey:   privA,
-			TrustBundle:    ca.trustBundle,
-		},
-		Policy:       policy,
-		LocalContext: cryptokey.LocalContext{MountedMeshCIDRs: mountedCIDRs},
-		Logger:       logger,
-	})
-	if err != nil {
-		t.Fatalf("engine.New(A): %v", err)
+		logger: logger,
 	}
+	specA := base
+	specA.id, specA.bind, specA.advertised, specA.dev, specA.nodeCert, specA.nodePriv = idA, bindA, tap.addrA, devA, certA, privA
+	engA := startDPIWireEngine(t, ctx, specA)
 	defer engA.Close()
 
-	engB, err := engine.New(ctx, engine.EngineConfig{
-		IVNP: engine.IVNPOptions{
-			MeshID:               meshID,
-			NetID:                netID,
-			PartitionSecret:      partSecret,
-			Mode:                 engine.ModeDirectZeroHop,
-			Profile:              engine.ProfileDesktop,
-			IsRelay:              true,
-			Identity:             idB,
-			EnableVQUIC:          true,
-			DisableVTLS:          true,
-			DisableRecordPadding: disablePadding,
-			VQUICBind:            bindB,
-			VQUICAdvertised:      tap.addrB,
-			VQUICSNIs:            []string{"fonts.gstatic.com"},
-			Logger:               logger,
-		},
-		Device: devB,
-		Handshake: handshake.Config{
-			MeshID:         meshID,
-			KEMSuiteID:     kem.SuiteP521MLKEM1024,
-			OfferedAEADs:   []uint16{aead.SuiteAES256GCM, aead.SuiteXChaCha20Poly1305},
-			PreferredAEADs: []uint16{aead.SuiteAES256GCM},
-			LocalCert:      certB,
-			LocalPrivKey:   privB,
-			TrustBundle:    ca.trustBundle,
-		},
-		Policy:       policy,
-		LocalContext: cryptokey.LocalContext{MountedMeshCIDRs: mountedCIDRs},
-		Logger:       logger,
-	})
-	if err != nil {
-		t.Fatalf("engine.New(B): %v", err)
-	}
+	specB := base
+	specB.id, specB.bind, specB.advertised, specB.dev, specB.nodeCert, specB.nodePriv = idB, bindB, tap.addrB, devB, certB, privB
+	engB := startDPIWireEngine(t, ctx, specB)
 	defer engB.Close()
 
-	riA, err := engA.ExportLocalRouterInfo()
-	if err != nil {
-		t.Fatalf("engA.ExportLocalRouterInfo: %v", err)
-	}
-	riB, err := engB.ExportLocalRouterInfo()
-	if err != nil {
-		t.Fatalf("engB.ExportLocalRouterInfo: %v", err)
-	}
-	epA := &cert.NodeEndpoints{
-		MeshID:             meshID,
-		NodeID:             nodeIDA,
-		Seq:                1,
-		ExpiresAt:          time.Now().Unix() + 3600,
-		IVNPRouterHash:     [32]byte(engA.Router().Hash()),
-		IVNPDestB32:        engA.Destination().B32(),
-		IVNPRouterInfoWire: riA,
-	}
-	if err := cert.SignNodeEndpoints(rand.Reader, epA, sign.SuiteMLDSA87Ed448, privA); err != nil {
-		t.Fatalf("SignNodeEndpoints(A): %v", err)
-	}
-	epB := &cert.NodeEndpoints{
-		MeshID:             meshID,
-		NodeID:             nodeIDB,
-		Seq:                1,
-		ExpiresAt:          time.Now().Unix() + 3600,
-		IVNPRouterHash:     [32]byte(engB.Router().Hash()),
-		IVNPDestB32:        engB.Destination().B32(),
-		IVNPRouterInfoWire: riB,
-	}
-	if err := cert.SignNodeEndpoints(rand.Reader, epB, sign.SuiteMLDSA87Ed448, privB); err != nil {
-		t.Fatalf("SignNodeEndpoints(B): %v", err)
-	}
-
+	epA := signPerfEndpoints(t, meshID, nodeIDA, engA, privA)
+	epB := signPerfEndpoints(t, meshID, nodeIDB, engB, privB)
 	if err := engA.UpsertPeer(ctx, engine.PeerConfig{Cert: certB, Endpoints: epB}); err != nil {
 		t.Fatalf("engA.UpsertPeer(B): %v", err)
 	}
@@ -951,60 +994,9 @@ func captureDPILiveVeilWire(t *testing.T, ctx context.Context, meshID string, ne
 		t.Fatalf("engB.WaitReady: %v", err)
 	}
 
-	// Complete Cat-5 handshake and warm bidirectional VQUIC flow before capture.
-	warmupA := buildPerfIPv4UDP(ipA4, ipB4, 41000, 9100, bytes.Repeat([]byte{0x11}, 64))
-	if err := devA.InjectOutbound(ctx, warmupA); err != nil {
-		t.Fatalf("warmup InjectOutbound A->B: %v", err)
-	}
-	wCtx, wCancel := context.WithTimeout(ctx, 15*time.Second)
-	gotWarmA, err := devB.ReceiveInbound(wCtx)
-	wCancel()
-	if err != nil || !bytes.Equal(gotWarmA, warmupA) {
-		t.Fatalf("warmup A->B failed: err=%v len=%d", err, len(gotWarmA))
-	}
-
-	warmupB := buildPerfIPv4UDP(ipB4, ipA4, 9100, 41000, bytes.Repeat([]byte{0x22}, 64))
-	if err := devB.InjectOutbound(ctx, warmupB); err != nil {
-		t.Fatalf("warmup InjectOutbound B->A: %v", err)
-	}
-	wCtx2, wCancel2 := context.WithTimeout(ctx, 10*time.Second)
-	gotWarmB, err := devA.ReceiveInbound(wCtx2)
-	wCancel2()
-	if err != nil || !bytes.Equal(gotWarmB, warmupB) {
-		t.Fatalf("warmup B->A failed: err=%v len=%d", err, len(gotWarmB))
-	}
-
-	// Capture fixed-size L3 payloads (64 rounds x 2 directions x 348 B IPv4 > 44 KiB L3).
-	const rounds = 64
-	fixedPayloadA := bytes.Repeat([]byte{0x5a}, 320)
-	fixedPayloadB := bytes.Repeat([]byte{0xa5}, 320)
-	pktA := buildPerfIPv4UDP(ipA4, ipB4, 42000, 9100, fixedPayloadA)
-	pktB := buildPerfIPv4UDP(ipB4, ipA4, 9100, 42000, fixedPayloadB)
-
-	tap.setRecording(true)
-	for i := 0; i < rounds; i++ {
-		if err := devA.InjectOutbound(ctx, pktA); err != nil {
-			t.Fatalf("round %d InjectOutbound A->B: %v", i, err)
-		}
-		rCtx, rCancel := context.WithTimeout(ctx, 5*time.Second)
-		gotA, rerr := devB.ReceiveInbound(rCtx)
-		rCancel()
-		if rerr != nil || !bytes.Equal(gotA, pktA) {
-			t.Fatalf("round %d ReceiveInbound A->B: err=%v len=%d", i, rerr, len(gotA))
-		}
-
-		if err := devB.InjectOutbound(ctx, pktB); err != nil {
-			t.Fatalf("round %d InjectOutbound B->A: %v", i, err)
-		}
-		rCtx2, rCancel2 := context.WithTimeout(ctx, 5*time.Second)
-		gotB, rerr := devA.ReceiveInbound(rCtx2)
-		rCancel2()
-		if rerr != nil || !bytes.Equal(gotB, pktB) {
-			t.Fatalf("round %d ReceiveInbound B->A: err=%v len=%d", i, rerr, len(gotB))
-		}
-	}
-	tap.setRecording(false)
-
+	runDPIWireWarmupAndCapture(t, ctx, dpiWireCaptureEndpoints{
+		devA: devA, devB: devB, ipA4: ipA4, ipB4: ipB4, tap: tap,
+	})
 	return tap.metrics()
 }
 
@@ -1039,8 +1031,8 @@ func TestDPILiveVeilWireFingerprintPaddingOnVsOff(t *testing.T) {
 	}
 }
 
-func TestDPISoftRekeyJitterAndPort1PaddingSummary(t *testing.T) {
-	// Part 1: Soft-rekey jitter distribution across 256 sessions vs fixed 105s.
+func verifyDPISoftRekeyJitter(t *testing.T) {
+	t.Helper()
 	const rekeySamples = 256
 	key := bytes.Repeat([]byte{0x33}, 32)
 	iv := bytes.Repeat([]byte{0x44}, 12)
@@ -1049,7 +1041,7 @@ func TestDPISoftRekeyJitterAndPort1PaddingSummary(t *testing.T) {
 	var sumSec float64
 	valsSec := make([]float64, rekeySamples)
 
-	for i := 0; i < rekeySamples; i++ {
+	for i := range rekeySamples {
 		sc, err := envelope.NewSessionCipher(envelope.SessionKeys{
 			SuiteID:       aead.SuiteAES256GCM,
 			LocalRxIndex:  1,
@@ -1099,8 +1091,10 @@ func TestDPISoftRekeyJitterAndPort1PaddingSummary(t *testing.T) {
 	if len(distinctRekey) < 200 {
 		t.Fatalf("soft-rekey distinct sample count too low: %d < 200", len(distinctRekey))
 	}
+}
 
-	// Part 2: Port-1 CRLSyncReq frame length randomization across 64 identical requests.
+func verifyDPIPort1CRLSyncPadding(t *testing.T) {
+	t.Helper()
 	const frameSamples = 64
 	req := handshake.CRLSyncReq{
 		MeshID:    "dpi-audit-mesh",
@@ -1110,7 +1104,7 @@ func TestDPISoftRekeyJitterAndPort1PaddingSummary(t *testing.T) {
 	var minFrameLen, maxFrameLen int
 	var buf bytes.Buffer
 
-	for i := 0; i < frameSamples; i++ {
+	for i := range frameSamples {
 		buf.Reset()
 		if err := handshake.WriteCRLSyncReq(&buf, req); err != nil {
 			t.Fatalf("WriteCRLSyncReq[%d]: %v", i, err)
@@ -1142,4 +1136,9 @@ func TestDPISoftRekeyJitterAndPort1PaddingSummary(t *testing.T) {
 	if len(distinctFrameLens) < 16 {
 		t.Fatalf("CRLSyncReq distinct wire lengths too low: %d < 16", len(distinctFrameLens))
 	}
+}
+
+func TestDPISoftRekeyJitterAndPort1PaddingSummary(t *testing.T) {
+	verifyDPISoftRekeyJitter(t)
+	verifyDPIPort1CRLSyncPadding(t)
 }

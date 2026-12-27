@@ -107,8 +107,10 @@
         const choice = btn.getAttribute("data-theme-choice");
         try {
           window.localStorage.setItem("ivmesh_admin_theme", choice);
-        } catch (_) {
-          // Ignore storage errors in restricted contexts.
+        } catch (err) {
+          if (typeof console !== "undefined" && typeof console.warn === "function") {
+            console.warn("Admin theme preference not persisted:", err);
+          }
         }
         applyTheme(choice);
       });

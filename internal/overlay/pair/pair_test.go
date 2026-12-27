@@ -16,7 +16,7 @@ import (
 	"gosuda.org/ivmesh/internal/crypto/sign"
 )
 
-func makeTestIdentity(t *testing.T, meshID string, nodeByte byte) Identity {
+func makeTestIdentity(t *testing.T, nodeByte byte) Identity {
 	t.Helper()
 	ss := sign.Default()
 	pub, priv, err := ss.GenerateKey(rand.Reader)
@@ -26,7 +26,7 @@ func makeTestIdentity(t *testing.T, meshID string, nodeByte byte) Identity {
 	var nid [psk.NodeIDSize]byte
 	nid[0] = nodeByte
 	return Identity{
-		MeshID:      meshID,
+		MeshID:      "ops",
 		NodeID:      nid,
 		KEMSuiteID:  kem.SuiteP521MLKEM1024,
 		SignSuiteID: ss.ID(),
@@ -36,8 +36,8 @@ func makeTestIdentity(t *testing.T, meshID string, nodeByte byte) Identity {
 }
 
 func TestLANCommitThenReveal512BytePSKAndSAS(t *testing.T) {
-	idA := makeTestIdentity(t, "ops", 0x01)
-	idB := makeTestIdentity(t, "ops", 0x02)
+	idA := makeTestIdentity(t, 0x01)
+	idB := makeTestIdentity(t, 0x02)
 
 	cA, cB := net.Pipe()
 	defer cA.Close()
@@ -82,8 +82,8 @@ func TestLANCommitThenReveal512BytePSKAndSAS(t *testing.T) {
 }
 
 func TestPairingRejectsOnSASMismatchOrOperatorDecline(t *testing.T) {
-	idA := makeTestIdentity(t, "ops", 0x01)
-	idB := makeTestIdentity(t, "ops", 0x02)
+	idA := makeTestIdentity(t, 0x01)
+	idB := makeTestIdentity(t, 0x02)
 
 	cA, cB := net.Pipe()
 	defer cA.Close()

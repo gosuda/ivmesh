@@ -154,18 +154,18 @@ type IVNPOptions struct {
 	PartitionSecret      []byte
 	PartitionKeyOverride *[32]byte // optional explicit 32-byte partition key
 
-	Mode           NetworkMode
-	Profile        ResourceProfile
-	IsRelay        bool // sets ParticipationContributor on listening routers
-	RelayCount     int  // >= 2 raises NetDB MinRouters/FloodfillK to 2
+	Mode             NetworkMode
+	Profile          ResourceProfile
+	IsRelay          bool // sets ParticipationContributor on listening routers
+	RelayCount       int  // >= 2 raises NetDB MinRouters/FloodfillK to 2
 	StateDir         string
 	Logger           *slog.Logger
 	ReadyMode        ivnp.DestinationReadyMode
 	WaitReadyOnStart bool // when false and ReadyMode is zero, uses ReadyAsync so Engine.New never blocks before peers are imported
 	Identity         *ivnp.Identity
-	SocketControl  ivnp.SocketControlFunc
-	PeerAdmission  ivnp.PeerAdmissionFunc
-	PeerAddressPol ivnp.PeerAddressPolicy
+	SocketControl    ivnp.SocketControlFunc
+	PeerAdmission    ivnp.PeerAdmissionFunc
+	PeerAddressPol   ivnp.PeerAddressPolicy
 
 	// Veil transport configuration. At least one of EnableVQUIC or EnableVTLS
 	// must be true (defaults to VQUIC + VTLS enabled when both are false).
@@ -249,18 +249,32 @@ func BuildIVNPRouterConfig(opts IVNPOptions) (ivnp.RouterConfig, error) {
 		return ivnp.RouterConfig{}, fmt.Errorf("engine: at least one Veil transport (VQUIC or VTLS) must be enabled")
 	}
 
+	netOpts := buildIVNPNetworkOptions(opts, useVTLS, useVQUIC)
+	netCfg := buildIVNPNetworkConfig(opts, netID, netOpts)
+
+	limits := DesktopRouterLimits()
+	if opts.Profile == ProfileMobile {
+		limits = MobileRouterLimits()
+	}
+	routerOpts := []ivnp.RouterOption{ivnp.WithLimits(limits)}
+	if opts.StateDir != "" {
+		routerOpts = append(routerOpts, ivnp.WithPersistence(opts.StateDir))
+	}
+	if opts.Logger != nil {
+		routerOpts = append(routerOpts, ivnp.WithLogger(opts.Logger))
+	}
+	return ivnp.NewRouterConfig(netCfg).With(routerOpts...), nil
+}
+
+func buildIVNPNetworkOptions(opts IVNPOptions, useVTLS, useVQUIC bool) []ivnp.NetworkOption {
 	maxSessions := 256
 	if opts.Profile == ProfileMobile {
 		maxSessions = 16
 	}
-
-	minRouters := 1
-	floodfillK := 1
+	minRouters, floodfillK := 1, 1
 	if opts.RelayCount >= 2 {
-		minRouters = 2
-		floodfillK = 2
+		minRouters, floodfillK = 2, 2
 	}
-
 	netDBCfg := ivnp.NetDBConfig{
 		DisableBucketSubnetQuota: true,
 		MinRouters:               minRouters,
@@ -268,75 +282,21 @@ func BuildIVNPRouterConfig(opts IVNPOptions) (ivnp.RouterConfig, error) {
 		LeaseSetFloodfillK:       floodfillK,
 	}
 
-	var netOpts []ivnp.NetworkOption
-	netOpts = append(netOpts,
+	netOpts := []ivnp.NetworkOption{
 		ivnp.WithDisableReseed(),
 		ivnp.WithIPRestriction(0),
 		ivnp.WithDisableNTCP2(),
 		ivnp.WithDisableSSU2(),
 		ivnp.WithNetDBConfig(netDBCfg),
-	)
+	}
 	if opts.PeerAddressPol != ivnp.PeerAddressPolicyDefault {
 		netOpts = append(netOpts, ivnp.WithPeerAddressPolicy(opts.PeerAddressPol))
 	}
-
 	if useVTLS {
-		vtlsBind := opts.VTLSBind
-		if opts.Mode != ModeClientOutboundOnly && !vtlsBind.IsValid() {
-			vtlsBind = defaultBindForAdvertised(opts.VTLSAdvertised)
-		}
-		vtlsCfg := ivnp.VeilTransportConfig{
-			TransportConfig: ivnp.TransportConfig{
-				Enabled:     true,
-				Bind:        vtlsBind,
-				Advertised:  opts.VTLSAdvertised,
-				MaxSessions: maxSessions,
-				IdleTimeout: 10 * time.Minute,
-			},
-			SNIs:                 append([]string(nil), opts.VTLSSNIs...),
-			SNIClasses:           opts.SNIClasses,
-			DeniedProviders:      opts.DeniedProviders,
-			AllowMITMBypass:      opts.AllowMITMBypass,
-			DisableAutoPin:       opts.DisableAutoPin,
-			FallbackAddr:         opts.VTLSFallbackAddr,
-			ShortID:              opts.ShortID,
-			DisableRecordPadding: opts.DisableRecordPadding,
-		}
-		if opts.Mode == ModeClientOutboundOnly {
-			vtlsCfg.OutboundOnly = true
-			vtlsCfg.Bind = netip.AddrPort{}
-			vtlsCfg.Advertised = netip.AddrPort{}
-		}
-		netOpts = append(netOpts, ivnp.WithVTLS(vtlsCfg))
+		netOpts = append(netOpts, ivnp.WithVTLS(buildVeilTransportConfig(opts, opts.VTLSBind, opts.VTLSAdvertised, opts.VTLSSNIs, opts.VTLSFallbackAddr, maxSessions)))
 	}
 	if useVQUIC {
-		vquicBind := opts.VQUICBind
-		if opts.Mode != ModeClientOutboundOnly && !vquicBind.IsValid() {
-			vquicBind = defaultBindForAdvertised(opts.VQUICAdvertised)
-		}
-		vquicCfg := ivnp.VeilTransportConfig{
-			TransportConfig: ivnp.TransportConfig{
-				Enabled:     true,
-				Bind:        vquicBind,
-				Advertised:  opts.VQUICAdvertised,
-				MaxSessions: maxSessions,
-				IdleTimeout: 10 * time.Minute,
-			},
-			SNIs:                 append([]string(nil), opts.VQUICSNIs...),
-			SNIClasses:           opts.SNIClasses,
-			DeniedProviders:      opts.DeniedProviders,
-			AllowMITMBypass:      opts.AllowMITMBypass,
-			DisableAutoPin:       opts.DisableAutoPin,
-			FallbackAddr:         opts.VQUICFallbackAddr,
-			ShortID:              opts.ShortID,
-			DisableRecordPadding: opts.DisableRecordPadding,
-		}
-		if opts.Mode == ModeClientOutboundOnly {
-			vquicCfg.OutboundOnly = true
-			vquicCfg.Bind = netip.AddrPort{}
-			vquicCfg.Advertised = netip.AddrPort{}
-		}
-		netOpts = append(netOpts, ivnp.WithVQUIC(vquicCfg))
+		netOpts = append(netOpts, ivnp.WithVQUIC(buildVeilTransportConfig(opts, opts.VQUICBind, opts.VQUICAdvertised, opts.VQUICSNIs, opts.VQUICFallbackAddr, maxSessions)))
 	}
 
 	// Order invariant: WithOutboundOnly MUST be placed AFTER WithVTLS/WithVQUIC
@@ -346,11 +306,9 @@ func BuildIVNPRouterConfig(opts IVNPOptions) (ivnp.RouterConfig, error) {
 	} else {
 		netOpts = append(netOpts, ivnp.WithAllowZeroHop())
 	}
-
 	if opts.SharePort && opts.Mode != ModeClientOutboundOnly {
 		netOpts = append(netOpts, ivnp.WithSharedPort())
 	}
-
 	if partKey := opts.effectivePartitionKey(); partKey != ([32]byte{}) {
 		netOpts = append(netOpts, ivnp.WithPartitionKey(partKey))
 	}
@@ -363,43 +321,51 @@ func BuildIVNPRouterConfig(opts IVNPOptions) (ivnp.RouterConfig, error) {
 	if len(opts.BootstrapRouterInfos) > 0 {
 		netOpts = append(netOpts, ivnp.WithPeerSeeds(opts.BootstrapRouterInfos...))
 	}
+	return netOpts
+}
 
-	var netCfg ivnp.NetworkConfig
-	switch opts.Mode {
-	case ModeClientOutboundOnly:
-		netOpts = append([]ivnp.NetworkOption{ivnp.WithParticipation(ivnp.ParticipationClient)}, netOpts...)
-		netCfg = ivnp.NewClientNetwork(IVNPNetworkHandle, netID, netOpts...)
-	case ModeDirectZeroHop:
-		part := ivnp.ParticipationOnDemand
-		if opts.IsRelay {
-			part = ivnp.ParticipationContributor
+func buildVeilTransportConfig(opts IVNPOptions, bind, adv netip.AddrPort, snis []string, fallback string, maxSessions int) ivnp.VeilTransportConfig {
+	outboundOnly := opts.Mode == ModeClientOutboundOnly
+	var effectiveBind, effectiveAdv netip.AddrPort
+	if !outboundOnly {
+		effectiveBind = bind
+		if !effectiveBind.IsValid() {
+			effectiveBind = defaultBindForAdvertised(adv)
 		}
-		netOpts = append([]ivnp.NetworkOption{ivnp.WithParticipation(part)}, netOpts...)
-		netCfg = ivnp.NewDirectNetwork(IVNPNetworkHandle, netID, netOpts...)
-	default: // ModeDedicatedDirectFirst
-		part := ivnp.ParticipationOnDemand
-		if opts.IsRelay {
-			part = ivnp.ParticipationContributor
-		}
-		netOpts = append([]ivnp.NetworkOption{ivnp.WithParticipation(part)}, netOpts...)
-		netCfg = ivnp.NewDedicatedNetwork(IVNPNetworkHandle, netID, netOpts...)
+		effectiveAdv = adv
 	}
+	return ivnp.VeilTransportConfig{
+		Enabled:              true,
+		OutboundOnly:         outboundOnly,
+		Bind:                 effectiveBind,
+		Advertised:           effectiveAdv,
+		MaxSessions:          maxSessions,
+		IdleTimeout:          10 * time.Minute,
+		SNIs:                 append([]string(nil), snis...),
+		SNIClasses:           opts.SNIClasses,
+		DeniedProviders:      opts.DeniedProviders,
+		AllowMITMBypass:      opts.AllowMITMBypass,
+		DisableAutoPin:       opts.DisableAutoPin,
+		FallbackAddr:         fallback,
+		ShortID:              opts.ShortID,
+		DisableRecordPadding: opts.DisableRecordPadding,
+	}
+}
 
-	limits := DesktopRouterLimits()
-	if opts.Profile == ProfileMobile {
-		limits = MobileRouterLimits()
+func buildIVNPNetworkConfig(opts IVNPOptions, netID uint32, netOpts []ivnp.NetworkOption) ivnp.NetworkConfig {
+	if opts.Mode == ModeClientOutboundOnly {
+		allOpts := append([]ivnp.NetworkOption{ivnp.WithParticipation(ivnp.ParticipationClient)}, netOpts...)
+		return ivnp.NewClientNetwork(IVNPNetworkHandle, netID, allOpts...)
 	}
-
-	routerOpts := []ivnp.RouterOption{
-		ivnp.WithLimits(limits),
+	part := ivnp.ParticipationOnDemand
+	if opts.IsRelay {
+		part = ivnp.ParticipationContributor
 	}
-	if opts.StateDir != "" {
-		routerOpts = append(routerOpts, ivnp.WithPersistence(opts.StateDir))
+	allOpts := append([]ivnp.NetworkOption{ivnp.WithParticipation(part)}, netOpts...)
+	if opts.Mode == ModeDirectZeroHop {
+		return ivnp.NewDirectNetwork(IVNPNetworkHandle, netID, allOpts...)
 	}
-	if opts.Logger != nil {
-		routerOpts = append(routerOpts, ivnp.WithLogger(opts.Logger))
-	}
-	return ivnp.NewRouterConfig(netCfg).With(routerOpts...), nil
+	return ivnp.NewDedicatedNetwork(IVNPNetworkHandle, netID, allOpts...)
 }
 
 // BuildIVNPDestinationConfig builds the matching ivnp.DestinationConfig for
@@ -485,37 +451,38 @@ func parseVeilDeniedProviders(names []string) (veil.SNIProviderMask, error) {
 	return mask, nil
 }
 
+func parseOptionalVeilAddrPort(field, raw string, dst *netip.AddrPort) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	ap, err := netip.ParseAddrPort(s)
+	if err != nil {
+		return fmt.Errorf("engine: invalid %s %q: %w", field, raw, err)
+	}
+	*dst = ap
+	return nil
+}
+
+func applyVeilAddrPorts(opts *IVNPOptions, v *v1alpha1.VeilTransportSpec) error {
+	if err := parseOptionalVeilAddrPort("veil.vtls_bind_addr", v.VtlsBindAddr, &opts.VTLSBind); err != nil {
+		return err
+	}
+	if err := parseOptionalVeilAddrPort("veil.vquic_bind_addr", v.VquicBindAddr, &opts.VQUICBind); err != nil {
+		return err
+	}
+	if err := parseOptionalVeilAddrPort("veil.vtls_advertised_addr", v.VtlsAdvertisedAddr, &opts.VTLSAdvertised); err != nil {
+		return err
+	}
+	return parseOptionalVeilAddrPort("veil.vquic_advertised_addr", v.VquicAdvertisedAddr, &opts.VQUICAdvertised)
+}
+
 func applyVeilTransportSpec(opts *IVNPOptions, v *v1alpha1.VeilTransportSpec) error {
 	if v == nil {
 		return nil
 	}
-	if s := strings.TrimSpace(v.VtlsBindAddr); s != "" {
-		ap, err := netip.ParseAddrPort(s)
-		if err != nil {
-			return fmt.Errorf("engine: invalid veil.vtls_bind_addr %q: %w", v.VtlsBindAddr, err)
-		}
-		opts.VTLSBind = ap
-	}
-	if s := strings.TrimSpace(v.VquicBindAddr); s != "" {
-		ap, err := netip.ParseAddrPort(s)
-		if err != nil {
-			return fmt.Errorf("engine: invalid veil.vquic_bind_addr %q: %w", v.VquicBindAddr, err)
-		}
-		opts.VQUICBind = ap
-	}
-	if s := strings.TrimSpace(v.VtlsAdvertisedAddr); s != "" {
-		ap, err := netip.ParseAddrPort(s)
-		if err != nil {
-			return fmt.Errorf("engine: invalid veil.vtls_advertised_addr %q: %w", v.VtlsAdvertisedAddr, err)
-		}
-		opts.VTLSAdvertised = ap
-	}
-	if s := strings.TrimSpace(v.VquicAdvertisedAddr); s != "" {
-		ap, err := netip.ParseAddrPort(s)
-		if err != nil {
-			return fmt.Errorf("engine: invalid veil.vquic_advertised_addr %q: %w", v.VquicAdvertisedAddr, err)
-		}
-		opts.VQUICAdvertised = ap
+	if err := applyVeilAddrPorts(opts, v); err != nil {
+		return err
 	}
 	if len(v.VtlsSnis) > 0 {
 		opts.VTLSSNIs = append([]string(nil), v.VtlsSnis...)
@@ -532,7 +499,10 @@ func applyVeilTransportSpec(opts *IVNPOptions, v *v1alpha1.VeilTransportSpec) er
 	opts.AllowMITMBypass = v.AllowMitmBypass
 	opts.ShortID = strings.TrimSpace(v.ShortId)
 	opts.SharePort = v.SharePort
+	return applyVeilSNIPolicy(opts, v)
+}
 
+func applyVeilSNIPolicy(opts *IVNPOptions, v *v1alpha1.VeilTransportSpec) error {
 	if len(v.SniClasses) > 0 {
 		classes, err := parseVeilSNIClasses(v.SniClasses)
 		if err != nil {
@@ -627,11 +597,17 @@ func IVNPOptionsFromControlSpec(spec *v1alpha1.ControlServerSpec) (IVNPOptions, 
 	if err := applyVeilTransportSpec(&opts, spec.Veil); err != nil {
 		return IVNPOptions{}, err
 	}
+	if err := applyControlDefaultBinds(&opts); err != nil {
+		return IVNPOptions{}, err
+	}
+	return opts, nil
+}
 
+func applyControlDefaultBinds(opts *IVNPOptions) error {
 	useVTLS := opts.vtlsEnabled()
 	useVQUIC := opts.vquicEnabled()
 	if !useVTLS && !useVQUIC {
-		return IVNPOptions{}, errors.New("engine: at least one Veil transport (VQUIC or VTLS) must be enabled")
+		return errors.New("engine: at least one Veil transport (VQUIC or VTLS) must be enabled")
 	}
 	if useVTLS && !opts.VTLSBind.IsValid() {
 		opts.VTLSBind = defaultBindForAdvertised(opts.VTLSAdvertised)
@@ -639,5 +615,5 @@ func IVNPOptionsFromControlSpec(spec *v1alpha1.ControlServerSpec) (IVNPOptions, 
 	if useVQUIC && !opts.VQUICBind.IsValid() {
 		opts.VQUICBind = defaultBindForAdvertised(opts.VQUICAdvertised)
 	}
-	return opts, nil
+	return nil
 }

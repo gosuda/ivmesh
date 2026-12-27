@@ -174,7 +174,7 @@ func TestBusCloseRaceNoFrameLeakAndClientBusTracked(t *testing.T) {
 
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
-	for worker := 0; worker < 4; worker++ {
+	for worker := range 4 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
@@ -250,7 +250,7 @@ func TestAsyncClientBusBoundedQueueDropOnFull(t *testing.T) {
 	defer f.Release()
 
 	cb := bus.ClientBus()
-	for i := 0; i < 32; i++ {
+	for range 32 {
 		cb.SendReplica(1, f)
 	}
 	if bus.DroppedClient() == 0 {

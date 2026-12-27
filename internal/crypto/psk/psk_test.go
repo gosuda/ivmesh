@@ -162,17 +162,14 @@ func TestRatchetSlotConcurrencyAndOverflow(t *testing.T) {
 	var wg sync.WaitGroup
 	tokens := make([]uint64, 8)
 	for i := range tokens {
-		i := i
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			_, tok, err := b.ResolveForPeerToken(pairID, metaA)
 			if err != nil || tok == 0 {
 				t.Errorf("concurrent ResolveForPeerToken[%d]: tok=%d err=%v", i, tok, err)
 				return
 			}
 			tokens[i] = tok
-		}()
+		})
 	}
 	wg.Wait()
 

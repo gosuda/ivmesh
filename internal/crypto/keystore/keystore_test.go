@@ -23,12 +23,19 @@ func TestFileKeyStorePermissionsAndPersistence(t *testing.T) {
 	}
 	defer sealer.Close()
 
+	secret := make([]byte, 512)
+	_, _ = rand.Read(secret)
+	writeInitialKeyStore(t, path, sealer, secret)
+	verifyReopenedKeyStore(t, path, sealer, secret)
+	verifyWrongKEKRejection(t, path, salt)
+}
+
+func writeInitialKeyStore(t *testing.T, path string, sealer KEKSealer, secret []byte) {
+	t.Helper()
 	ks, err := OpenFileKeyStore(path, sealer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	secret := make([]byte, 512)
-	_, _ = rand.Read(secret)
 	if err := ks.Put("psk:pair-1", secret); err != nil {
 		t.Fatal(err)
 	}
@@ -45,8 +52,10 @@ func TestFileKeyStorePermissionsAndPersistence(t *testing.T) {
 	if err := ks.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
 
-	// Re-open with same KEK.
+func verifyReopenedKeyStore(t *testing.T, path string, sealer KEKSealer, secret []byte) {
+	t.Helper()
 	ks2, err := OpenFileKeyStore(path, sealer)
 	if err != nil {
 		t.Fatal(err)
@@ -66,8 +75,10 @@ func TestFileKeyStorePermissionsAndPersistence(t *testing.T) {
 	if _, err := ks2.Get("psk:pair-1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
+}
 
-	// Wrong KEK must fail closed.
+func verifyWrongKEKRejection(t *testing.T, path string, salt []byte) {
+	t.Helper()
 	wrong, err := DeriveSoftwareKEK("sw-test", []byte("wrong passphrase"), salt)
 	if err != nil {
 		t.Fatal(err)
@@ -77,7 +88,6 @@ func TestFileKeyStorePermissionsAndPersistence(t *testing.T) {
 		t.Fatalf("expected ErrInvalidFormat on wrong KEK, got %v", err)
 	}
 
-	// Different sealer ID must fail closed.
 	other, err := DeriveSoftwareKEK("other-sealer", []byte("correct horse battery staple"), salt)
 	if err != nil {
 		t.Fatal(err)

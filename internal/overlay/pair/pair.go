@@ -95,6 +95,211 @@ func FormatSAS(digest [psk.SASSize]byte) SASInfo {
 	}
 }
 
+func buildSignedPairInit(id Identity, kemSuite kem.Suite, signSuite sign.Suite, pubC, pubPQ, randI []byte) (*v1alpha1.PskPairInit, [psk.CommitmentSize]byte, error) {
+	ephemCombined := concatBytes(pubC, pubPQ)
+	initScope := psk.PairID(id.MeshID, id.NodeID, id.NodeID)
+	commI, err := psk.Commit(initScope, id.NodeID, ephemCombined, randI)
+	if err != nil {
+		return nil, [psk.CommitmentSize]byte{}, err
+	}
+	initMsg := &v1alpha1.PskPairInit{
+		MeshId:              id.MeshID,
+		SenderNodeId:        id.NodeID[:],
+		KemSuiteId:          uint32(kemSuite.ID()),
+		IdentitySignSuiteId: uint32(signSuite.ID()),
+		IdentityPubKey:      id.SignPubKey,
+		EphemPubClassical:   pubC,
+		EphemPubPq:          pubPQ,
+		Commitment:          commI[:],
+	}
+	initSig, err := signSuite.Sign(rand.Reader, id.SignPrivKey, pairInitSignInput(initMsg))
+	if err != nil {
+		return nil, [psk.CommitmentSize]byte{}, fmt.Errorf("pair: sign init: %w", err)
+	}
+	initMsg.Signature = initSig
+	return initMsg, commI, nil
+}
+
+func readAndVerifyPairResp(conn net.Conn, id Identity, initMsg *v1alpha1.PskPairInit, verifyPeer PeerVerifier) (*v1alpha1.PskPairResp, [psk.NodeIDSize]byte, error) {
+	respMsg := &v1alpha1.PskPairResp{}
+	if err := readProtoFrame(conn, respMsg); err != nil {
+		return nil, [psk.NodeIDSize]byte{}, fmt.Errorf("pair: read resp: %w", err)
+	}
+	if len(respMsg.ResponderNodeId) != psk.NodeIDSize || len(respMsg.Commitment) != psk.CommitmentSize {
+		return nil, [psk.NodeIDSize]byte{}, ErrInvalidIdentity
+	}
+	var peerNodeID [psk.NodeIDSize]byte
+	copy(peerNodeID[:], respMsg.ResponderNodeId)
+	if peerNodeID == id.NodeID {
+		return nil, [psk.NodeIDSize]byte{}, fmt.Errorf("%w: cannot pair with self", ErrInvalidIdentity)
+	}
+	peerSignSuite, err := sign.Lookup(uint16(respMsg.IdentitySignSuiteId))
+	if err != nil {
+		return nil, [psk.NodeIDSize]byte{}, err
+	}
+	if verifyPeer != nil {
+		if err := verifyPeer(id.MeshID, peerNodeID, uint16(respMsg.IdentitySignSuiteId), respMsg.IdentityPubKey); err != nil {
+			return nil, [psk.NodeIDSize]byte{}, err
+		}
+	}
+	if !peerSignSuite.Verify(respMsg.IdentityPubKey, pairRespSignInput(initMsg, respMsg), respMsg.Signature) {
+		return nil, [psk.NodeIDSize]byte{}, ErrSignatureVerifyFail
+	}
+	return respMsg, peerNodeID, nil
+}
+
+type confirmExchange struct {
+	conn        net.Conn
+	tx          *channelCipher
+	rx          *channelCipher
+	localID     [psk.NodeIDSize]byte
+	peerID      [psk.NodeIDSize]byte
+	pairID      []byte
+	transcript  [64]byte
+	randA       []byte
+	randB       []byte
+	peerPubKey  []byte
+	isInitiator bool
+	sasDigest   [psk.SASSize]byte
+	sasInfo     SASInfo
+	confirm     ConfirmFunc
+}
+
+func (c confirmExchange) runInitiator(ctx context.Context) error {
+	accepted, err := c.confirm(ctx, c.peerID, c.sasInfo)
+	confirmMsg := &v1alpha1.PskPairConfirm{
+		SenderNodeId: c.localID[:],
+		Accepted:     err == nil && accepted,
+		SasDigest:    c.sasDigest[:],
+	}
+	_ = writeEncryptedFrame(c.conn, c.tx, 2, confirmMsg)
+	if err != nil {
+		return err
+	}
+	if !accepted {
+		return ErrLocalRejectedSAS
+	}
+	peerConfirm := &v1alpha1.PskPairConfirm{}
+	if err := readEncryptedFrame(c.conn, c.rx, 2, peerConfirm); err != nil {
+		return fmt.Errorf("pair: read peer confirm: %w", err)
+	}
+	return verifyPeerConfirm(peerConfirm, c.sasDigest)
+}
+
+func (c confirmExchange) runResponder(ctx context.Context) error {
+	accepted, err := c.confirm(ctx, c.peerID, c.sasInfo)
+	peerConfirm := &v1alpha1.PskPairConfirm{}
+	readErr := readEncryptedFrame(c.conn, c.rx, 2, peerConfirm)
+
+	confirmMsg := &v1alpha1.PskPairConfirm{
+		SenderNodeId: c.localID[:],
+		Accepted:     err == nil && accepted,
+		SasDigest:    c.sasDigest[:],
+	}
+	_ = writeEncryptedFrame(c.conn, c.tx, 2, confirmMsg)
+	if err != nil {
+		return err
+	}
+	if !accepted {
+		return ErrLocalRejectedSAS
+	}
+	if readErr != nil {
+		return fmt.Errorf("pair: read init confirm: %w", readErr)
+	}
+	return verifyPeerConfirm(peerConfirm, c.sasDigest)
+}
+
+func verifyPeerConfirm(peerConfirm *v1alpha1.PskPairConfirm, sasDigest [psk.SASSize]byte) error {
+	if !peerConfirm.Accepted {
+		return ErrPeerRejectedSAS
+	}
+	if subtle.ConstantTimeCompare(peerConfirm.SasDigest, sasDigest[:]) != 1 {
+		return ErrSASDigestMismatch
+	}
+	return nil
+}
+
+type revealExchange struct {
+	conn      net.Conn
+	tx        *channelCipher
+	rx        *channelCipher
+	id        Identity
+	peerID    [psk.NodeIDSize]byte
+	pairID    []byte
+	peerComm  [psk.CommitmentSize]byte
+	peerBind  []byte
+	localRand []byte
+}
+
+func (r revealExchange) runInitiator() ([]byte, error) {
+	if err := writeEncryptedFrame(r.conn, r.tx, 1, &v1alpha1.PskPairReveal{
+		SenderNodeId: r.id.NodeID[:],
+		RandomNonce:  r.localRand,
+	}); err != nil {
+		return nil, fmt.Errorf("pair: send reveal: %w", err)
+	}
+	revealR := &v1alpha1.PskPairReveal{}
+	if err := readEncryptedFrame(r.conn, r.rx, 1, revealR); err != nil {
+		return nil, fmt.Errorf("pair: read peer reveal: %w", err)
+	}
+	if len(revealR.RandomNonce) != psk.RandSize {
+		return nil, psk.ErrInvalidSize
+	}
+	if err := psk.VerifyCommit(r.peerComm, r.pairID, r.peerID, r.peerBind, revealR.RandomNonce); err != nil {
+		clear(revealR.RandomNonce)
+		return nil, err
+	}
+	return revealR.RandomNonce, nil
+}
+
+func (r revealExchange) runResponder() ([]byte, error) {
+	revealI := &v1alpha1.PskPairReveal{}
+	if err := readEncryptedFrame(r.conn, r.rx, 1, revealI); err != nil {
+		return nil, fmt.Errorf("pair: read init reveal: %w", err)
+	}
+	if len(revealI.RandomNonce) != psk.RandSize {
+		return nil, psk.ErrInvalidSize
+	}
+	initScope := psk.PairID(r.id.MeshID, r.peerID, r.peerID)
+	if err := psk.VerifyCommit(r.peerComm, initScope, r.peerID, r.peerBind, revealI.RandomNonce); err != nil {
+		clear(revealI.RandomNonce)
+		return nil, err
+	}
+	if err := writeEncryptedFrame(r.conn, r.tx, 1, &v1alpha1.PskPairReveal{
+		SenderNodeId: r.id.NodeID[:],
+		RandomNonce:  r.localRand,
+	}); err != nil {
+		clear(revealI.RandomNonce)
+		return nil, fmt.Errorf("pair: send resp reveal: %w", err)
+	}
+	return revealI.RandomNonce, nil
+}
+
+func finalizePairing(ctx context.Context, ex confirmExchange) (*Result, error) {
+	sasDigest, derivedPSK, err := psk.DeriveSASAndPSK(ex.pairID, ex.transcript, ex.randA, ex.randB)
+	if err != nil {
+		return nil, err
+	}
+	ex.sasDigest = sasDigest
+	ex.sasInfo = FormatSAS(sasDigest)
+	if ex.isInitiator {
+		err = ex.runInitiator(ctx)
+	} else {
+		err = ex.runResponder(ctx)
+	}
+	if err != nil {
+		clear(derivedPSK[:])
+		return nil, err
+	}
+	return &Result{
+		PairID:     ex.pairID,
+		PeerNodeID: ex.peerID,
+		PeerPubKey: append([]byte(nil), ex.peerPubKey...),
+		SAS:        ex.sasInfo,
+		PSK:        derivedPSK,
+	}, nil
+}
+
 // RunInitiator performs the initiator side of `ivmesh pair --lan` over conn
 // (dialed via mDNS discovery or explicit `--addr host:port`).
 func RunInitiator(ctx context.Context, conn net.Conn, id Identity, confirm ConfirmFunc, verifyPeer PeerVerifier) (*Result, error) {
@@ -108,7 +313,6 @@ func RunInitiator(ctx context.Context, conn net.Conn, id Identity, confirm Confi
 	if err != nil {
 		return nil, err
 	}
-
 	ephemKP, err := kemSuite.GenerateKeySplit(rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("pair: kem keygen: %w", err)
@@ -121,65 +325,18 @@ func RunInitiator(ctx context.Context, conn net.Conn, id Identity, confirm Confi
 	}
 	defer clear(randI[:])
 
-	// Bind commitment to ephemeral public key + local MeshID/NodeID.
-	// Note: because initiator may not know responder NodeID until PskPairResp arrives
-	// on an explicit --addr dial, we bind the preliminary commitment to local scope
-	// and re-verify full PairID commitment in transcript + reveal!
-	ephemCombined := concatBytes(ephemKP.PubClassical, ephemKP.PubPQ)
-	initScope := psk.PairID(id.MeshID, id.NodeID, id.NodeID)
-	commI, err := psk.Commit(initScope, id.NodeID, ephemCombined, randI[:])
+	initMsg, commI, err := buildSignedPairInit(id, kemSuite, signSuite, ephemKP.PubClassical, ephemKP.PubPQ, randI[:])
 	if err != nil {
 		return nil, err
 	}
-
-	initMsg := &v1alpha1.PskPairInit{
-		MeshId:              id.MeshID,
-		SenderNodeId:        id.NodeID[:],
-		KemSuiteId:          uint32(kemSuite.ID()),
-		IdentitySignSuiteId: uint32(signSuite.ID()),
-		IdentityPubKey:      id.SignPubKey,
-		EphemPubClassical:   ephemKP.PubClassical,
-		EphemPubPq:          ephemKP.PubPQ,
-		Commitment:          commI[:],
-	}
-	initSig, err := signSuite.Sign(rand.Reader, id.SignPrivKey, pairInitSignInput(initMsg))
-	if err != nil {
-		return nil, fmt.Errorf("pair: sign init: %w", err)
-	}
-	initMsg.Signature = initSig
-
 	if err := writeProtoFrame(conn, initMsg); err != nil {
 		return nil, fmt.Errorf("pair: write init: %w", err)
 	}
-
-	// Flight 2: receive PskPairResp.
-	respMsg := &v1alpha1.PskPairResp{}
-	if err := readProtoFrame(conn, respMsg); err != nil {
-		return nil, fmt.Errorf("pair: read resp: %w", err)
-	}
-	if len(respMsg.ResponderNodeId) != psk.NodeIDSize || len(respMsg.Commitment) != psk.CommitmentSize {
-		return nil, ErrInvalidIdentity
-	}
-	var peerNodeID [psk.NodeIDSize]byte
-	copy(peerNodeID[:], respMsg.ResponderNodeId)
-	if peerNodeID == id.NodeID {
-		return nil, fmt.Errorf("%w: cannot pair with self", ErrInvalidIdentity)
-	}
-
-	peerSignSuite, err := sign.Lookup(uint16(respMsg.IdentitySignSuiteId))
+	respMsg, peerNodeID, err := readAndVerifyPairResp(conn, id, initMsg, verifyPeer)
 	if err != nil {
 		return nil, err
 	}
-	if verifyPeer != nil {
-		if err := verifyPeer(id.MeshID, peerNodeID, uint16(respMsg.IdentitySignSuiteId), respMsg.IdentityPubKey); err != nil {
-			return nil, err
-		}
-	}
-	if !peerSignSuite.Verify(respMsg.IdentityPubKey, pairRespSignInput(initMsg, respMsg), respMsg.Signature) {
-		return nil, ErrSignatureVerifyFail
-	}
 
-	// Decapsulate Cat-5 ephemeral shared secrets to protect Reveal and Confirm flights.
 	ssC, ssPQ, err := kemSuite.DecapsulateSplit(ephemKP.PrivClassical, ephemKP.PrivPQ, respMsg.CiphertextClassical, respMsg.CiphertextPq)
 	if err != nil {
 		return nil, fmt.Errorf("pair: kem decap: %w", err)
@@ -191,83 +348,87 @@ func RunInitiator(ctx context.Context, conn net.Conn, id Identity, confirm Confi
 	var commR [psk.CommitmentSize]byte
 	copy(commR[:], respMsg.Commitment)
 
-	txCipher, rxCipher, th, err := deriveChannelAndTranscript(pairID, true, id.NodeID, peerNodeID,
-		id.SignPubKey, respMsg.IdentityPubKey, ephemKP.PubClassical, ephemKP.PubPQ,
-		respMsg.CiphertextClassical, respMsg.CiphertextPq, commI, commR, ssC, ssPQ)
+	txCipher, rxCipher, th, err := deriveChannelAndTranscript(channelDeriveInput{
+		pairID: pairID, isInitiator: true, initID: id.NodeID, respID: peerNodeID,
+		initPub: id.SignPubKey, respPub: respMsg.IdentityPubKey,
+		ePubC: ephemKP.PubClassical, ePubPQ: ephemKP.PubPQ,
+		ctC: respMsg.CiphertextClassical, ctPQ: respMsg.CiphertextPq,
+		commI: commI, commR: commR, ssC: ssC, ssPQ: ssPQ,
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	// Flight 3: reveal randI over authenticated ephemeral Cat-5 AEAD channel (only AFTER both commitments arrived).
-	revealI := &v1alpha1.PskPairReveal{
-		SenderNodeId: id.NodeID[:],
-		RandomNonce:  randI[:],
-	}
-	if err := writeEncryptedFrame(conn, txCipher, 1, revealI); err != nil {
-		return nil, fmt.Errorf("pair: send reveal: %w", err)
-	}
-
-	revealR := &v1alpha1.PskPairReveal{}
-	if err := readEncryptedFrame(conn, rxCipher, 1, revealR); err != nil {
-		return nil, fmt.Errorf("pair: read peer reveal: %w", err)
-	}
-	if len(revealR.RandomNonce) != psk.RandSize {
-		return nil, psk.ErrInvalidSize
-	}
-	defer clear(revealR.RandomNonce)
-
-	// Verify responder commitment matches revealed 512-byte random entropy!
-	ctCombined := concatBytes(respMsg.CiphertextClassical, respMsg.CiphertextPq)
-	if err := psk.VerifyCommit(commR, pairID, peerNodeID, ctCombined, revealR.RandomNonce); err != nil {
-		return nil, err
-	}
-
-	// Canonical randA / randB ordering by min/max NodeID so both sides derive identical SAS & PSK.
-	randA, randB := orderByNodeID(id.NodeID, peerNodeID, randI[:], revealR.RandomNonce)
-	sasDigest, derivedPSK, err := psk.DeriveSASAndPSK(pairID, th, randA, randB)
+	randR, err := revealExchange{
+		conn: conn, tx: txCipher, rx: rxCipher, id: id, peerID: peerNodeID,
+		pairID: pairID, peerComm: commR,
+		peerBind: concatBytes(respMsg.CiphertextClassical, respMsg.CiphertextPq), localRand: randI[:],
+	}.runInitiator()
 	if err != nil {
 		return nil, err
 	}
-	sasInfo := FormatSAS(sasDigest)
+	defer clear(randR)
 
-	// Operator SAS confirmation BEFORE persisting PSK.
-	accepted, err := confirm(ctx, peerNodeID, sasInfo)
-	confirmMsg := &v1alpha1.PskPairConfirm{
-		SenderNodeId: id.NodeID[:],
-		Accepted:     err == nil && accepted,
-		SasDigest:    sasDigest[:],
+	randA, randB := orderByNodeID(id.NodeID, peerNodeID, randI[:], randR)
+	return finalizePairing(ctx, confirmExchange{
+		conn: conn, tx: txCipher, rx: rxCipher, localID: id.NodeID, peerID: peerNodeID,
+		pairID: pairID, transcript: th, randA: randA, randB: randB,
+		peerPubKey: respMsg.IdentityPubKey, isInitiator: true, confirm: confirm,
+	})
+}
+
+func readAndVerifyPairInit(conn net.Conn, id Identity, verifyPeer PeerVerifier) (*v1alpha1.PskPairInit, [psk.NodeIDSize]byte, kem.Suite, error) {
+	initMsg := &v1alpha1.PskPairInit{}
+	if err := readProtoFrame(conn, initMsg); err != nil {
+		return nil, [psk.NodeIDSize]byte{}, nil, fmt.Errorf("pair: read init: %w", err)
 	}
-	_ = writeEncryptedFrame(conn, txCipher, 2, confirmMsg)
+	if initMsg.MeshId != id.MeshID || len(initMsg.SenderNodeId) != psk.NodeIDSize || len(initMsg.Commitment) != psk.CommitmentSize {
+		return nil, [psk.NodeIDSize]byte{}, nil, ErrInvalidIdentity
+	}
+	var peerNodeID [psk.NodeIDSize]byte
+	copy(peerNodeID[:], initMsg.SenderNodeId)
+	if peerNodeID == id.NodeID {
+		return nil, [psk.NodeIDSize]byte{}, nil, fmt.Errorf("%w: cannot pair with self", ErrInvalidIdentity)
+	}
+	kemSuite, err := kem.Lookup(uint16(initMsg.KemSuiteId), false)
 	if err != nil {
-		clear(derivedPSK[:])
-		return nil, err
+		return nil, [psk.NodeIDSize]byte{}, nil, err
 	}
-	if !accepted {
-		clear(derivedPSK[:])
-		return nil, ErrLocalRejectedSAS
+	peerSignSuite, err := sign.Lookup(uint16(initMsg.IdentitySignSuiteId))
+	if err != nil {
+		return nil, [psk.NodeIDSize]byte{}, nil, err
 	}
+	if verifyPeer != nil {
+		if err := verifyPeer(id.MeshID, peerNodeID, uint16(initMsg.IdentitySignSuiteId), initMsg.IdentityPubKey); err != nil {
+			return nil, [psk.NodeIDSize]byte{}, nil, err
+		}
+	}
+	if !peerSignSuite.Verify(initMsg.IdentityPubKey, pairInitSignInput(initMsg), initMsg.Signature) {
+		return nil, [psk.NodeIDSize]byte{}, nil, ErrSignatureVerifyFail
+	}
+	return initMsg, peerNodeID, kemSuite, nil
+}
 
-	peerConfirm := &v1alpha1.PskPairConfirm{}
-	if err := readEncryptedFrame(conn, rxCipher, 2, peerConfirm); err != nil {
-		clear(derivedPSK[:])
-		return nil, fmt.Errorf("pair: read peer confirm: %w", err)
+func buildSignedPairResp(id Identity, signSuite sign.Suite, initMsg *v1alpha1.PskPairInit, pairID []byte, encap *kem.EncapResult, randR []byte) (*v1alpha1.PskPairResp, [psk.CommitmentSize]byte, error) {
+	ctCombined := concatBytes(encap.CTClassical, encap.CTPQ)
+	commR, err := psk.Commit(pairID, id.NodeID, ctCombined, randR)
+	if err != nil {
+		return nil, [psk.CommitmentSize]byte{}, err
 	}
-	if !peerConfirm.Accepted {
-		clear(derivedPSK[:])
-		return nil, ErrPeerRejectedSAS
+	respMsg := &v1alpha1.PskPairResp{
+		ResponderNodeId:     id.NodeID[:],
+		IdentitySignSuiteId: uint32(signSuite.ID()),
+		IdentityPubKey:      id.SignPubKey,
+		CiphertextClassical: encap.CTClassical,
+		CiphertextPq:        encap.CTPQ,
+		Commitment:          commR[:],
 	}
-	if subtle.ConstantTimeCompare(peerConfirm.SasDigest, sasDigest[:]) != 1 {
-		clear(derivedPSK[:])
-		return nil, ErrSASDigestMismatch
+	respSig, err := signSuite.Sign(rand.Reader, id.SignPrivKey, pairRespSignInput(initMsg, respMsg))
+	if err != nil {
+		return nil, [psk.CommitmentSize]byte{}, fmt.Errorf("pair: sign resp: %w", err)
 	}
-
-	return &Result{
-		PairID:     pairID,
-		PeerNodeID: peerNodeID,
-		PeerPubKey: append([]byte(nil), respMsg.IdentityPubKey...),
-		SAS:        sasInfo,
-		PSK:        derivedPSK,
-	}, nil
+	respMsg.Signature = respSig
+	return respMsg, commR, nil
 }
 
 // RunResponder performs the responder side of `ivmesh pair --lan` on an accepted conn.
@@ -283,35 +444,9 @@ func RunResponder(ctx context.Context, conn net.Conn, id Identity, confirm Confi
 		return nil, err
 	}
 
-	// Flight 1: receive PskPairInit.
-	initMsg := &v1alpha1.PskPairInit{}
-	if err := readProtoFrame(conn, initMsg); err != nil {
-		return nil, fmt.Errorf("pair: read init: %w", err)
-	}
-	if initMsg.MeshId != id.MeshID || len(initMsg.SenderNodeId) != psk.NodeIDSize || len(initMsg.Commitment) != psk.CommitmentSize {
-		return nil, ErrInvalidIdentity
-	}
-	var peerNodeID [psk.NodeIDSize]byte
-	copy(peerNodeID[:], initMsg.SenderNodeId)
-	if peerNodeID == id.NodeID {
-		return nil, fmt.Errorf("%w: cannot pair with self", ErrInvalidIdentity)
-	}
-
-	kemSuite, err := kem.Lookup(uint16(initMsg.KemSuiteId), false)
+	initMsg, peerNodeID, kemSuite, err := readAndVerifyPairInit(conn, id, verifyPeer)
 	if err != nil {
 		return nil, err
-	}
-	peerSignSuite, err := sign.Lookup(uint16(initMsg.IdentitySignSuiteId))
-	if err != nil {
-		return nil, err
-	}
-	if verifyPeer != nil {
-		if err := verifyPeer(id.MeshID, peerNodeID, uint16(initMsg.IdentitySignSuiteId), initMsg.IdentityPubKey); err != nil {
-			return nil, err
-		}
-	}
-	if !peerSignSuite.Verify(initMsg.IdentityPubKey, pairInitSignInput(initMsg), initMsg.Signature) {
-		return nil, ErrSignatureVerifyFail
 	}
 
 	encap, err := kemSuite.EncapsulateSplit(rand.Reader, initMsg.EphemPubClassical, initMsg.EphemPubPq)
@@ -327,26 +462,10 @@ func RunResponder(ctx context.Context, conn net.Conn, id Identity, confirm Confi
 	defer clear(randR[:])
 
 	pairID := psk.PairID(id.MeshID, id.NodeID, peerNodeID)
-	ctCombined := concatBytes(encap.CTClassical, encap.CTPQ)
-	commR, err := psk.Commit(pairID, id.NodeID, ctCombined, randR[:])
+	respMsg, commR, err := buildSignedPairResp(id, signSuite, initMsg, pairID, encap, randR[:])
 	if err != nil {
 		return nil, err
 	}
-
-	respMsg := &v1alpha1.PskPairResp{
-		ResponderNodeId:     id.NodeID[:],
-		IdentitySignSuiteId: uint32(signSuite.ID()),
-		IdentityPubKey:      id.SignPubKey,
-		CiphertextClassical: encap.CTClassical,
-		CiphertextPq:        encap.CTPQ,
-		Commitment:          commR[:],
-	}
-	respSig, err := signSuite.Sign(rand.Reader, id.SignPrivKey, pairRespSignInput(initMsg, respMsg))
-	if err != nil {
-		return nil, fmt.Errorf("pair: sign resp: %w", err)
-	}
-	respMsg.Signature = respSig
-
 	if err := writeProtoFrame(conn, respMsg); err != nil {
 		return nil, fmt.Errorf("pair: write resp: %w", err)
 	}
@@ -354,84 +473,33 @@ func RunResponder(ctx context.Context, conn net.Conn, id Identity, confirm Confi
 	var commI [psk.CommitmentSize]byte
 	copy(commI[:], initMsg.Commitment)
 
-	txCipher, rxCipher, th, err := deriveChannelAndTranscript(pairID, false, peerNodeID, id.NodeID,
-		initMsg.IdentityPubKey, id.SignPubKey, initMsg.EphemPubClassical, initMsg.EphemPubPq,
-		encap.CTClassical, encap.CTPQ, commI, commR, encap.SSClassical, encap.SSPQ)
+	txCipher, rxCipher, th, err := deriveChannelAndTranscript(channelDeriveInput{
+		pairID: pairID, isInitiator: false, initID: peerNodeID, respID: id.NodeID,
+		initPub: initMsg.IdentityPubKey, respPub: id.SignPubKey,
+		ePubC: initMsg.EphemPubClassical, ePubPQ: initMsg.EphemPubPq,
+		ctC: encap.CTClassical, ctPQ: encap.CTPQ,
+		commI: commI, commR: commR, ssC: encap.SSClassical, ssPQ: encap.SSPQ,
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	// Flight 3: read initiator reveal, verify initiator commitment, then send responder reveal.
-	revealI := &v1alpha1.PskPairReveal{}
-	if err := readEncryptedFrame(conn, rxCipher, 1, revealI); err != nil {
-		return nil, fmt.Errorf("pair: read init reveal: %w", err)
-	}
-	if len(revealI.RandomNonce) != psk.RandSize {
-		return nil, psk.ErrInvalidSize
-	}
-	defer clear(revealI.RandomNonce)
-
-	initScope := psk.PairID(id.MeshID, peerNodeID, peerNodeID)
-	ephemCombined := concatBytes(initMsg.EphemPubClassical, initMsg.EphemPubPq)
-	if err := psk.VerifyCommit(commI, initScope, peerNodeID, ephemCombined, revealI.RandomNonce); err != nil {
-		return nil, err
-	}
-
-	revealR := &v1alpha1.PskPairReveal{
-		SenderNodeId: id.NodeID[:],
-		RandomNonce:  randR[:],
-	}
-	if err := writeEncryptedFrame(conn, txCipher, 1, revealR); err != nil {
-		return nil, fmt.Errorf("pair: send resp reveal: %w", err)
-	}
-
-	randA, randB := orderByNodeID(peerNodeID, id.NodeID, revealI.RandomNonce, randR[:])
-	sasDigest, derivedPSK, err := psk.DeriveSASAndPSK(pairID, th, randA, randB)
+	randI, err := revealExchange{
+		conn: conn, tx: txCipher, rx: rxCipher, id: id, peerID: peerNodeID,
+		pairID: pairID, peerComm: commI,
+		peerBind: concatBytes(initMsg.EphemPubClassical, initMsg.EphemPubPq), localRand: randR[:],
+	}.runResponder()
 	if err != nil {
 		return nil, err
 	}
-	sasInfo := FormatSAS(sasDigest)
+	defer clear(randI)
 
-	accepted, err := confirm(ctx, peerNodeID, sasInfo)
-
-	// Read initiator confirm first (alternating half-duplex turns avoid unbuffered pipe deadlocks).
-	peerConfirm := &v1alpha1.PskPairConfirm{}
-	readErr := readEncryptedFrame(conn, rxCipher, 2, peerConfirm)
-
-	confirmMsg := &v1alpha1.PskPairConfirm{
-		SenderNodeId: id.NodeID[:],
-		Accepted:     err == nil && accepted,
-		SasDigest:    sasDigest[:],
-	}
-	_ = writeEncryptedFrame(conn, txCipher, 2, confirmMsg)
-	if err != nil {
-		clear(derivedPSK[:])
-		return nil, err
-	}
-	if !accepted {
-		clear(derivedPSK[:])
-		return nil, ErrLocalRejectedSAS
-	}
-	if readErr != nil {
-		clear(derivedPSK[:])
-		return nil, fmt.Errorf("pair: read init confirm: %w", readErr)
-	}
-	if !peerConfirm.Accepted {
-		clear(derivedPSK[:])
-		return nil, ErrPeerRejectedSAS
-	}
-	if subtle.ConstantTimeCompare(peerConfirm.SasDigest, sasDigest[:]) != 1 {
-		clear(derivedPSK[:])
-		return nil, ErrSASDigestMismatch
-	}
-
-	return &Result{
-		PairID:     pairID,
-		PeerNodeID: peerNodeID,
-		PeerPubKey: append([]byte(nil), initMsg.IdentityPubKey...),
-		SAS:        sasInfo,
-		PSK:        derivedPSK,
-	}, nil
+	randA, randB := orderByNodeID(peerNodeID, id.NodeID, randI, randR[:])
+	return finalizePairing(ctx, confirmExchange{
+		conn: conn, tx: txCipher, rx: rxCipher, localID: id.NodeID, peerID: peerNodeID,
+		pairID: pairID, transcript: th, randA: randA, randB: randB,
+		peerPubKey: initMsg.IdentityPubKey, isInitiator: false, confirm: confirm,
+	})
 }
 
 func resolveSuites(id Identity) (kem.Suite, sign.Suite, error) {
@@ -459,43 +527,53 @@ type channelCipher struct {
 	iv   []byte
 }
 
-func deriveChannelAndTranscript(
-	pairID []byte,
-	isInitiator bool,
-	initID, respID [psk.NodeIDSize]byte,
-	initPub, respPub, ePubC, ePubPQ, ctC, ctPQ []byte,
-	commI, commR [psk.CommitmentSize]byte,
-	ssC, ssPQ []byte,
-) (tx, rx *channelCipher, transcriptHash [64]byte, err error) {
+type channelDeriveInput struct {
+	pairID      []byte
+	isInitiator bool
+	initID      [psk.NodeIDSize]byte
+	respID      [psk.NodeIDSize]byte
+	initPub     []byte
+	respPub     []byte
+	ePubC       []byte
+	ePubPQ      []byte
+	ctC         []byte
+	ctPQ        []byte
+	commI       [psk.CommitmentSize]byte
+	commR       [psk.CommitmentSize]byte
+	ssC         []byte
+	ssPQ        []byte
+}
+
+func deriveChannelAndTranscript(in channelDeriveInput) (tx, rx *channelCipher, transcriptHash [64]byte, err error) {
 	// Order A/B canonically by NodeID for PairingTranscriptInput.
 	var pubA, pubB []byte
 	var commA, commB [psk.CommitmentSize]byte
-	if string(initID[:]) <= string(respID[:]) {
-		pubA, pubB = initPub, respPub
-		commA, commB = commI, commR
+	if string(in.initID[:]) <= string(in.respID[:]) {
+		pubA, pubB = in.initPub, in.respPub
+		commA, commB = in.commI, in.commR
 	} else {
-		pubA, pubB = respPub, initPub
-		commA, commB = commR, commI
+		pubA, pubB = in.respPub, in.initPub
+		commA, commB = in.commR, in.commI
 	}
 	transcriptHash = psk.TranscriptHash(psk.PairingTranscriptInput{
-		PairID:       pairID,
+		PairID:       in.pairID,
 		IdentityPubA: pubA,
 		IdentityPubB: pubB,
-		EphemPubC:    ePubC,
-		EphemPubPQ:   ePubPQ,
-		CTClassical:  ctC,
-		CTPQ:         ctPQ,
+		EphemPubC:    in.ePubC,
+		EphemPubPQ:   in.ePubPQ,
+		CTClassical:  in.ctC,
+		CTPQ:         in.ctPQ,
 		CommA:        commA,
 		CommB:        commB,
 	})
 
 	// Chained HKDF-Extract over classical + PQ shared secrets for channel AEAD protection.
-	ck1, err := hkdf.Extract(sha512.New, ssC, transcriptHash[:])
+	ck1, err := hkdf.Extract(sha512.New, in.ssC, transcriptHash[:])
 	if err != nil {
 		return nil, nil, transcriptHash, err
 	}
 	defer clear(ck1)
-	ck2, err := hkdf.Extract(sha512.New, ssPQ, ck1)
+	ck2, err := hkdf.Extract(sha512.New, in.ssPQ, ck1)
 	if err != nil {
 		return nil, nil, transcriptHash, err
 	}
@@ -527,7 +605,7 @@ func deriveChannelAndTranscript(
 
 	chI2R := &channelCipher{aead: cI2R, iv: append([]byte(nil), i2rMat[32:]...)}
 	chR2I := &channelCipher{aead: cR2I, iv: append([]byte(nil), r2iMat[32:]...)}
-	if isInitiator {
+	if in.isInitiator {
 		return chI2R, chR2I, transcriptHash, nil
 	}
 	return chR2I, chI2R, transcriptHash, nil
@@ -667,7 +745,7 @@ func xorSeqNonce(iv []byte, seq uint64) []byte {
 	var seqLE [8]byte
 	binary.LittleEndian.PutUint64(seqLE[:], seq)
 	off := len(nonce) - 8
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		nonce[off+i] ^= seqLE[i]
 	}
 	return nonce

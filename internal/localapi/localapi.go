@@ -180,133 +180,63 @@ func NewServer(svc Service, auth *AuthPolicy) *Server {
 	return &Server{svc: svc, auth: auth}
 }
 
+type unaryRegistrar struct {
+	mux  *http.ServeMux
+	srv  *Server
+	opts []connect.HandlerOption
+}
+
+func registerUnary[Req, Resp any](
+	reg unaryRegistrar,
+	proc string,
+	role Role,
+	meshOf func(*Req) string,
+	fn func(context.Context, *Req) (*Resp, error),
+) {
+	reg.mux.Handle(proc, connect.NewUnaryHandler(
+		proc,
+		func(ctx context.Context, req *connect.Request[Req]) (*connect.Response[Resp], error) {
+			ctx, err := reg.srv.authorize(ctx, req.Header(), role, meshOf(req.Msg))
+			if err != nil {
+				return nil, err
+			}
+			resp, err := fn(ctx, req.Msg)
+			if err != nil {
+				return nil, err
+			}
+			return connect.NewResponse(resp), nil
+		},
+		reg.opts...,
+	))
+}
+
 // Handler returns the ConnectRPC http.Handler mounting all 7 LocalAPI procedures with VTProtoCodec.
 func (s *Server) Handler() http.Handler {
-	opts := []connect.HandlerOption{
-		connect.WithCodec(v1alpha1.VTProtoCodec{}),
-		connect.WithReadMaxBytes(defaultMaxReadBytes),
+	reg := unaryRegistrar{
+		mux: http.NewServeMux(),
+		srv: s,
+		opts: []connect.HandlerOption{
+			connect.WithCodec(v1alpha1.VTProtoCodec{}),
+			connect.WithReadMaxBytes(defaultMaxReadBytes),
+		},
 	}
-	mux := http.NewServeMux()
 
-	mux.Handle(v1alpha1.ProcedureLocalAPIStatus, connect.NewUnaryHandler(
-		v1alpha1.ProcedureLocalAPIStatus,
-		func(ctx context.Context, req *connect.Request[v1alpha1.StatusRequest]) (*connect.Response[v1alpha1.StatusResponse], error) {
-			ctx, err := s.authorize(ctx, req.Header(), RoleReadOnly, req.Msg.GetMesh())
-			if err != nil {
-				return nil, err
+	registerUnary(reg, v1alpha1.ProcedureLocalAPIStatus, RoleReadOnly, (*v1alpha1.StatusRequest).GetMesh, s.svc.Status)
+	registerUnary(reg, v1alpha1.ProcedureLocalAPIUp, RoleAdmin, (*v1alpha1.UpRequest).GetMesh, s.svc.Up)
+	registerUnary(reg, v1alpha1.ProcedureLocalAPIDown, RoleAdmin, (*v1alpha1.DownRequest).GetMesh, s.svc.Down)
+	registerUnary(reg, v1alpha1.ProcedureLocalAPIPing, RoleReadOnly, (*v1alpha1.PingRequest).GetMesh, s.svc.Ping)
+	registerUnary(reg, v1alpha1.ProcedureLocalAPINetcheck, RoleReadOnly, (*v1alpha1.NetcheckRequest).GetMesh, s.svc.Netcheck)
+	registerUnary(reg, v1alpha1.ProcedureLocalAPIPair, RoleAdmin, (*v1alpha1.PairRequest).GetMesh, s.svc.Pair)
+	registerUnary(reg, v1alpha1.ProcedureLocalAPIPairConfirm, RoleAdmin, func(req *v1alpha1.PairConfirmRequest) string {
+		if resolver, ok := s.svc.(PairSessionMeshResolver); ok {
+			if mesh, found := resolver.ResolvePairSessionMesh(req.GetPairSessionId()); found {
+				return mesh
 			}
-			resp, err := s.svc.Status(ctx, req.Msg)
-			if err != nil {
-				return nil, err
-			}
-			return connect.NewResponse(resp), nil
-		},
-		opts...,
-	))
+		}
+		return ""
+	}, s.svc.PairConfirm)
 
-	mux.Handle(v1alpha1.ProcedureLocalAPIUp, connect.NewUnaryHandler(
-		v1alpha1.ProcedureLocalAPIUp,
-		func(ctx context.Context, req *connect.Request[v1alpha1.UpRequest]) (*connect.Response[v1alpha1.UpResponse], error) {
-			ctx, err := s.authorize(ctx, req.Header(), RoleAdmin, req.Msg.GetMesh())
-			if err != nil {
-				return nil, err
-			}
-			resp, err := s.svc.Up(ctx, req.Msg)
-			if err != nil {
-				return nil, err
-			}
-			return connect.NewResponse(resp), nil
-		},
-		opts...,
-	))
-
-	mux.Handle(v1alpha1.ProcedureLocalAPIDown, connect.NewUnaryHandler(
-		v1alpha1.ProcedureLocalAPIDown,
-		func(ctx context.Context, req *connect.Request[v1alpha1.DownRequest]) (*connect.Response[v1alpha1.DownResponse], error) {
-			ctx, err := s.authorize(ctx, req.Header(), RoleAdmin, req.Msg.GetMesh())
-			if err != nil {
-				return nil, err
-			}
-			resp, err := s.svc.Down(ctx, req.Msg)
-			if err != nil {
-				return nil, err
-			}
-			return connect.NewResponse(resp), nil
-		},
-		opts...,
-	))
-
-	mux.Handle(v1alpha1.ProcedureLocalAPIPing, connect.NewUnaryHandler(
-		v1alpha1.ProcedureLocalAPIPing,
-		func(ctx context.Context, req *connect.Request[v1alpha1.PingRequest]) (*connect.Response[v1alpha1.PingResponse], error) {
-			ctx, err := s.authorize(ctx, req.Header(), RoleReadOnly, req.Msg.GetMesh())
-			if err != nil {
-				return nil, err
-			}
-			resp, err := s.svc.Ping(ctx, req.Msg)
-			if err != nil {
-				return nil, err
-			}
-			return connect.NewResponse(resp), nil
-		},
-		opts...,
-	))
-
-	mux.Handle(v1alpha1.ProcedureLocalAPINetcheck, connect.NewUnaryHandler(
-		v1alpha1.ProcedureLocalAPINetcheck,
-		func(ctx context.Context, req *connect.Request[v1alpha1.NetcheckRequest]) (*connect.Response[v1alpha1.NetcheckResponse], error) {
-			ctx, err := s.authorize(ctx, req.Header(), RoleReadOnly, req.Msg.GetMesh())
-			if err != nil {
-				return nil, err
-			}
-			resp, err := s.svc.Netcheck(ctx, req.Msg)
-			if err != nil {
-				return nil, err
-			}
-			return connect.NewResponse(resp), nil
-		},
-		opts...,
-	))
-
-	mux.Handle(v1alpha1.ProcedureLocalAPIPair, connect.NewUnaryHandler(
-		v1alpha1.ProcedureLocalAPIPair,
-		func(ctx context.Context, req *connect.Request[v1alpha1.PairRequest]) (*connect.Response[v1alpha1.PairResponse], error) {
-			ctx, err := s.authorize(ctx, req.Header(), RoleAdmin, req.Msg.GetMesh())
-			if err != nil {
-				return nil, err
-			}
-			resp, err := s.svc.Pair(ctx, req.Msg)
-			if err != nil {
-				return nil, err
-			}
-			return connect.NewResponse(resp), nil
-		},
-		opts...,
-	))
-
-	mux.Handle(v1alpha1.ProcedureLocalAPIPairConfirm, connect.NewUnaryHandler(
-		v1alpha1.ProcedureLocalAPIPairConfirm,
-		func(ctx context.Context, req *connect.Request[v1alpha1.PairConfirmRequest]) (*connect.Response[v1alpha1.PairConfirmResponse], error) {
-			targetMesh := ""
-			if resolver, ok := s.svc.(PairSessionMeshResolver); ok {
-				if mesh, found := resolver.ResolvePairSessionMesh(req.Msg.GetPairSessionId()); found {
-					targetMesh = mesh
-				}
-			}
-			ctx, err := s.authorize(ctx, req.Header(), RoleAdmin, targetMesh)
-			if err != nil {
-				return nil, err
-			}
-			resp, err := s.svc.PairConfirm(ctx, req.Msg)
-			if err != nil {
-				return nil, err
-			}
-			return connect.NewResponse(resp), nil
-		},
-		opts...,
-	))
-
-	return mux
+	return reg.mux
 }
 
 // NewHTTPServer builds an *http.Server whose ConnContext automatically extracts

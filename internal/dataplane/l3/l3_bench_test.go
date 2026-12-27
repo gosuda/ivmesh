@@ -96,7 +96,9 @@ func BenchmarkParseIPv6(b *testing.B) {
 func BenchmarkClampTCPMSSIPv4(b *testing.B) {
 	src := netip.MustParseAddr("10.240.0.10")
 	dst := netip.MustParseAddr("10.240.0.20")
-	template := buildIPv4TCPSYN(src, dst, 40000, 443, 1460, true, false, nil)
+	template := buildIPv4TCPSYN(ipv4TCPSYNSpec{
+		src: src, dst: dst, srcPort: 40000, dstPort: 443, mss: 1460, includeMSS: true,
+	})
 	info, err := Parse(template)
 	if err != nil {
 		b.Fatal(err)
@@ -120,7 +122,9 @@ func BenchmarkClampTCPMSSIPv6Insert(b *testing.B) {
 	dst := netip.MustParseAddr("fd11:2233:4455::20")
 	extraOpt := []byte{4, 2, 1, 1}
 	tfoData := []byte("GET / HTTP/1.1\r\nHost: mesh\r\n\r\n")
-	template := buildIPv6TCPSYN(src, dst, 50000, 443, 0, false, extraOpt, tfoData)
+	template := buildIPv6TCPSYN(ipv6TCPSYNSpec{
+		src: src, dst: dst, srcPort: 50000, dstPort: 443, extraOpts: extraOpt, tfoPayload: tfoData,
+	})
 	info, err := Parse(template)
 	if err != nil {
 		b.Fatal(err)
@@ -144,7 +148,10 @@ func BenchmarkSynthesizeICMPv4FragNeeded(b *testing.B) {
 	src := netip.MustParseAddr("10.240.0.10")
 	dst := netip.MustParseAddr("10.240.0.20")
 	routerIP := netip.MustParseAddr("10.240.0.1")
-	orig := buildIPv4TCPSYN(src, dst, 12345, 443, 1212, true, false, bytes.Repeat([]byte{0xab}, 1100))
+	orig := buildIPv4TCPSYN(ipv4TCPSYNSpec{
+		src: src, dst: dst, srcPort: 12345, dstPort: 443,
+		mss: 1212, includeMSS: true, payload: bytes.Repeat([]byte{0xab}, 1100),
+	})
 	origInfo, err := Parse(orig)
 	if err != nil {
 		b.Fatal(err)

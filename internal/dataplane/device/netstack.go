@@ -66,100 +66,21 @@ type NetstackDevice struct {
 
 // NewNetstackDevice creates and initializes a gVisor userspace netstack device.
 func NewNetstackDevice(cfg NetstackConfig) (*NetstackDevice, error) {
-	if cfg.Name == "" {
-		cfg.Name = "ivm-netstack"
-	}
-	if cfg.MTU <= 0 {
-		cfg.MTU = l3.DefaultTUNMTU
-	}
-	if cfg.BatchSize <= 0 {
-		cfg.BatchSize = DesktopBatchSize
-	}
-	if cfg.ChannelDepth <= 0 {
-		cfg.ChannelDepth = 512
-	}
+	cfg = normalizeNetstackConfig(cfg)
 
-	s := stack.New(stack.Options{
-		NetworkProtocols: []stack.NetworkProtocolFactory{
-			ipv4.NewProtocol,
-			ipv6.NewProtocol,
-		},
-		TransportProtocols: []stack.TransportProtocolFactory{
-			tcp.NewProtocol,
-			udp.NewProtocol,
-			icmp.NewProtocol4,
-			icmp.NewProtocol6,
-		},
-	})
-
-	// Enable TCP SACK for resilient loss recovery over tunnel links.
-	sackOpt := tcpip.TCPSACKEnabled(true)
-	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sackOpt)
-
+	s := newNetstackTCPStack()
 	linkEP := channel.New(cfg.ChannelDepth, uint32(cfg.MTU), "")
 	if tcpipErr := s.CreateNIC(netstackNICID, linkEP); tcpipErr != nil {
 		s.Close()
 		return nil, fmt.Errorf("device: gvisor CreateNIC: %s", tcpipErr)
 	}
-
-	var routes []tcpip.Route
-	if cfg.LocalIPv4.IsValid() {
-		v4 := cfg.LocalIPv4.Unmap()
-		if !v4.Is4() {
-			s.Close()
-			return nil, fmt.Errorf("device: LocalIPv4 %v is not IPv4", cfg.LocalIPv4)
-		}
-		protoAddr := tcpip.ProtocolAddress{
-			Protocol:          ipv4.ProtocolNumber,
-			AddressWithPrefix: netip.PrefixFrom(v4, 32),
-		}
-		if tcpipErr := s.AddProtocolAddress(netstackNICID, protoAddr, stack.AddressProperties{}); tcpipErr != nil {
-			s.Close()
-			return nil, fmt.Errorf("device: gvisor AddProtocolAddress(v4): %s", tcpipErr)
-		}
-		routes = append(routes, tcpip.Route{
-			Destination: header.IPv4EmptySubnet,
-			NIC:         netstackNICID,
-		})
+	if err := configureNetstackAddresses(s, cfg); err != nil {
+		s.Close()
+		return nil, err
 	}
-	if cfg.LocalIPv6.IsValid() {
-		v6 := cfg.LocalIPv6.Unmap()
-		if !v6.Is6() {
-			s.Close()
-			return nil, fmt.Errorf("device: LocalIPv6 %v is not IPv6", cfg.LocalIPv6)
-		}
-		protoAddr := tcpip.ProtocolAddress{
-			Protocol:          ipv6.ProtocolNumber,
-			AddressWithPrefix: netip.PrefixFrom(v6, 128),
-		}
-		if tcpipErr := s.AddProtocolAddress(netstackNICID, protoAddr, stack.AddressProperties{}); tcpipErr != nil {
-			s.Close()
-			return nil, fmt.Errorf("device: gvisor AddProtocolAddress(v6): %s", tcpipErr)
-		}
-		routes = append(routes, tcpip.Route{
-			Destination: header.IPv6EmptySubnet,
-			NIC:         netstackNICID,
-		})
-	}
-	if len(routes) == 0 {
-		routes = []tcpip.Route{
-			{Destination: header.IPv4EmptySubnet, NIC: netstackNICID},
-			{Destination: header.IPv6EmptySubnet, NIC: netstackNICID},
-		}
-	}
-	s.SetRouteTable(routes)
-
-	if cfg.Promiscuous {
-		if tcpipErr := s.SetPromiscuousMode(netstackNICID, true); tcpipErr != nil {
-			s.Close()
-			return nil, fmt.Errorf("device: gvisor SetPromiscuousMode: %s", tcpipErr)
-		}
-	}
-	if cfg.Spoofing {
-		if tcpipErr := s.SetSpoofing(netstackNICID, true); tcpipErr != nil {
-			s.Close()
-			return nil, fmt.Errorf("device: gvisor SetSpoofing: %s", tcpipErr)
-		}
+	if err := configureNetstackModes(s, cfg); err != nil {
+		s.Close()
+		return nil, err
 	}
 
 	readCtx, readCancel := context.WithCancel(context.Background())
@@ -173,6 +94,101 @@ func NewNetstackDevice(cfg NetstackConfig) (*NetstackDevice, error) {
 		readCtx:    readCtx,
 		readCancel: readCancel,
 	}, nil
+}
+
+func normalizeNetstackConfig(cfg NetstackConfig) NetstackConfig {
+	if cfg.Name == "" {
+		cfg.Name = "ivm-netstack"
+	}
+	if cfg.MTU <= 0 {
+		cfg.MTU = l3.DefaultTUNMTU
+	}
+	if cfg.BatchSize <= 0 {
+		cfg.BatchSize = DesktopBatchSize
+	}
+	if cfg.ChannelDepth <= 0 {
+		cfg.ChannelDepth = 512
+	}
+	return cfg
+}
+
+func newNetstackTCPStack() *stack.Stack {
+	s := stack.New(stack.Options{
+		NetworkProtocols: []stack.NetworkProtocolFactory{
+			ipv4.NewProtocol,
+			ipv6.NewProtocol,
+		},
+		TransportProtocols: []stack.TransportProtocolFactory{
+			tcp.NewProtocol,
+			udp.NewProtocol,
+			icmp.NewProtocol4,
+			icmp.NewProtocol6,
+		},
+	})
+	// Enable TCP SACK for resilient loss recovery over tunnel links.
+	sackOpt := tcpip.TCPSACKEnabled(true)
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sackOpt)
+	return s
+}
+
+func configureNetstackAddresses(s *stack.Stack, cfg NetstackConfig) error {
+	var routes []tcpip.Route
+	if cfg.LocalIPv4.IsValid() {
+		v4 := cfg.LocalIPv4.Unmap()
+		if !v4.Is4() {
+			return fmt.Errorf("device: LocalIPv4 %v is not IPv4", cfg.LocalIPv4)
+		}
+		protoAddr := tcpip.ProtocolAddress{
+			Protocol:          ipv4.ProtocolNumber,
+			AddressWithPrefix: netip.PrefixFrom(v4, 32),
+		}
+		if tcpipErr := s.AddProtocolAddress(netstackNICID, protoAddr, stack.AddressProperties{}); tcpipErr != nil {
+			return fmt.Errorf("device: gvisor AddProtocolAddress(v4): %s", tcpipErr)
+		}
+		routes = append(routes, tcpip.Route{
+			Destination: header.IPv4EmptySubnet,
+			NIC:         netstackNICID,
+		})
+	}
+	if cfg.LocalIPv6.IsValid() {
+		v6 := cfg.LocalIPv6.Unmap()
+		if !v6.Is6() {
+			return fmt.Errorf("device: LocalIPv6 %v is not IPv6", cfg.LocalIPv6)
+		}
+		protoAddr := tcpip.ProtocolAddress{
+			Protocol:          ipv6.ProtocolNumber,
+			AddressWithPrefix: netip.PrefixFrom(v6, 128),
+		}
+		if tcpipErr := s.AddProtocolAddress(netstackNICID, protoAddr, stack.AddressProperties{}); tcpipErr != nil {
+			return fmt.Errorf("device: gvisor AddProtocolAddress(v6): %s", tcpipErr)
+		}
+		routes = append(routes, tcpip.Route{
+			Destination: header.IPv6EmptySubnet,
+			NIC:         netstackNICID,
+		})
+	}
+	if len(routes) == 0 {
+		routes = []tcpip.Route{
+			{Destination: header.IPv4EmptySubnet, NIC: netstackNICID},
+			{Destination: header.IPv6EmptySubnet, NIC: netstackNICID},
+		}
+	}
+	s.SetRouteTable(routes)
+	return nil
+}
+
+func configureNetstackModes(s *stack.Stack, cfg NetstackConfig) error {
+	if cfg.Promiscuous {
+		if tcpipErr := s.SetPromiscuousMode(netstackNICID, true); tcpipErr != nil {
+			return fmt.Errorf("device: gvisor SetPromiscuousMode: %s", tcpipErr)
+		}
+	}
+	if cfg.Spoofing {
+		if tcpipErr := s.SetSpoofing(netstackNICID, true); tcpipErr != nil {
+			return fmt.Errorf("device: gvisor SetSpoofing: %s", tcpipErr)
+		}
+	}
+	return nil
 }
 
 // Stack returns the underlying gVisor *stack.Stack for overlay Subnet Router,
@@ -245,7 +261,7 @@ func (n *NetstackDevice) DialAddrPort(ctx context.Context, network string, targe
 	normTarget := netip.AddrPortFrom(normAddr, target.Port())
 
 	if err := n.CheckPreConnect(ctx, network, normTarget); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrDestinationBlocked, err)
+		return nil, fmt.Errorf("%w: %w", ErrDestinationBlocked, err)
 	}
 
 	fullAddr, protoNum, err := toTCPIPFullAddr(normTarget)
@@ -319,7 +335,7 @@ func toTCPIPFullAddr(ap netip.AddrPort) (tcpip.FullAddress, tcpip.NetworkProtoco
 		a4 := addr.As4()
 		return tcpip.FullAddress{
 			NIC:  netstackNICID,
-			Addr: tcpip.AddrFrom4(a4),
+			Addr: netip.AddrFrom4(a4),
 			Port: ap.Port(),
 		}, ipv4.ProtocolNumber, nil
 	}
@@ -327,7 +343,7 @@ func toTCPIPFullAddr(ap netip.AddrPort) (tcpip.FullAddress, tcpip.NetworkProtoco
 		a6 := addr.As16()
 		return tcpip.FullAddress{
 			NIC:  netstackNICID,
-			Addr: tcpip.AddrFrom16(a6),
+			Addr: netip.AddrFrom16(a6),
 			Port: ap.Port(),
 		}, ipv6.ProtocolNumber, nil
 	}
@@ -378,7 +394,7 @@ func (n *NetstackDevice) ReadBatch(bufs [][]byte, sizes []int, offset int) (int,
 		sz, err := copyPacketBufferTo(bufs[count][offset:], nextPkt)
 		nextPkt.DecRef()
 		if err != nil {
-			return count, nil
+			return count, err
 		}
 		sizes[count] = sz
 		count++

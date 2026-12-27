@@ -84,9 +84,9 @@ func (xchacha20Poly1305Suite) NewAEAD(key []byte) (cipher.AEAD, error) {
 }
 
 var (
-	aesGCM   Suite = aes256GCMSuite{}
-	xchacha  Suite = xchacha20Poly1305Suite{}
-	allIDs         = []uint16{SuiteAES256GCM, SuiteXChaCha20Poly1305}
+	aesGCM  Suite = aes256GCMSuite{}
+	xchacha Suite = xchacha20Poly1305Suite{}
+	allIDs        = []uint16{SuiteAES256GCM, SuiteXChaCha20Poly1305}
 )
 
 // Lookup returns the AEAD suite for the given wire ID.
@@ -141,7 +141,7 @@ func XORNonce(dst, writeIV []byte, counter uint64) error {
 	var le [8]byte
 	binary.LittleEndian.PutUint64(le[:], counter)
 	off := len(dst) - 8
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		dst[off+i] ^= le[i]
 	}
 	return nil

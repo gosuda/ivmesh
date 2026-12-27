@@ -149,7 +149,7 @@ func UnmarshalMeta(b []byte) (Meta, error) {
 	return m, nil
 }
 
-// --- Commit-then-reveal 512-byte pairing protocol ---
+// Commit-then-reveal 512-byte pairing protocol.
 
 // GenerateRandom draws 512 bytes of CSPRNG pairing entropy.
 func GenerateRandom(rand io.Reader) ([RandSize]byte, error) {
@@ -188,15 +188,15 @@ func VerifyCommit(expected [CommitmentSize]byte, pairID []byte, senderNodeID [No
 
 // PairingTranscriptInput contains all fields committed in PairingTranscriptHash.
 type PairingTranscriptInput struct {
-	PairID         []byte
-	IdentityPubA   []byte
-	IdentityPubB   []byte
-	EphemPubC      []byte
-	EphemPubPQ     []byte
-	CTClassical    []byte
-	CTPQ           []byte
-	CommA          [CommitmentSize]byte
-	CommB          [CommitmentSize]byte
+	PairID       []byte
+	IdentityPubA []byte
+	IdentityPubB []byte
+	EphemPubC    []byte
+	EphemPubPQ   []byte
+	CTClassical  []byte
+	CTPQ         []byte
+	CommA        [CommitmentSize]byte
+	CommB        [CommitmentSize]byte
 }
 
 // TranscriptHash computes the canonical pairing transcript SHA-512 digest.
@@ -251,7 +251,7 @@ func DeriveSASAndPSK(pairID []byte, transcriptHash [64]byte, randA, randB []byte
 	return sas, secret, nil
 }
 
-// --- Crash-safe 2-slot ratchetPsk state ---
+// Crash-safe 2-slot ratchetPsk state.
 
 // DeriveNextEpoch computes:
 // PSK(e+1) = HKDF-SHA512-Expand(HKDF-Extract(PairID, PSK(e)), "ivmesh-psk-ratchet-v1" || u64BE(e+1), 512).
@@ -356,6 +356,43 @@ func (r *RatchetSlot) ResolveForPeer(pairID []byte, peerMeta Meta) ([PSKSize]byt
 	return matched, token != 0, err
 }
 
+func verifyPSKFingerprint(secret *[PSKSize]byte, pairID []byte, epoch uint64, want [FingerprintSize]byte) error {
+	fp, err := ComputeFingerprint(secret[:], pairID, epoch)
+	if err != nil {
+		return err
+	}
+	if subtle.ConstantTimeCompare(fp[:], want[:]) != 1 {
+		return ErrPSKMismatch
+	}
+	return nil
+}
+
+func (r *RatchetSlot) resolveTentativeNextLocked(pairID []byte, peerMeta Meta) ([PSKSize]byte, uint64, error) {
+	var zero [PSKSize]byte
+	// Refuse tentative advance if prevPSK is still populated (|epochA - epochB| <= 1 invariant).
+	if r.HasPrev {
+		return zero, 0, ErrRatchetBlocked
+	}
+	cand, err := DeriveNextEpoch(pairID, r.CurrPSK[:], peerMeta.Epoch)
+	if err != nil {
+		return zero, 0, err
+	}
+	if err := verifyPSKFingerprint(&cand, pairID, peerMeta.Epoch, peerMeta.Fingerprint); err != nil {
+		clear(cand[:])
+		return zero, 0, err
+	}
+	if r.pending == nil {
+		r.pending = make(map[uint64]pendingRatchet)
+	}
+	r.nextToken++
+	tok := r.nextToken
+	r.pending[tok] = pendingRatchet{epoch: peerMeta.Epoch, psk: cand}
+	r.tentative = true
+	r.pendingPSK = cand
+	r.pendingEp = peerMeta.Epoch
+	return cand, tok, nil
+}
+
 // ResolveForPeerToken matches an incoming peer PSKMeta and returns an opaque
 // per-handshake tentative token (0 if not tentative) for CommitTentativeToken / AbortTentativeToken.
 func (r *RatchetSlot) ResolveForPeerToken(pairID []byte, peerMeta Meta) ([PSKSize]byte, uint64, error) {
@@ -367,12 +404,8 @@ func (r *RatchetSlot) ResolveForPeerToken(pairID []byte, peerMeta Meta) ([PSKSiz
 	defer r.mu.Unlock()
 
 	if peerMeta.Epoch == r.Epoch {
-		fp, err := ComputeFingerprint(r.CurrPSK[:], pairID, r.Epoch)
-		if err != nil {
+		if err := verifyPSKFingerprint(&r.CurrPSK, pairID, r.Epoch, peerMeta.Fingerprint); err != nil {
 			return zero, 0, err
-		}
-		if subtle.ConstantTimeCompare(fp[:], peerMeta.Fingerprint[:]) != 1 {
-			return zero, 0, ErrPSKMismatch
 		}
 		return r.CurrPSK, 0, nil
 	}
@@ -381,44 +414,14 @@ func (r *RatchetSlot) ResolveForPeerToken(pairID []byte, peerMeta Meta) ([PSKSiz
 		if !r.HasPrev {
 			return zero, 0, ErrPSKMismatch
 		}
-		fp, err := ComputeFingerprint(r.PrevPSK[:], pairID, r.Epoch-1)
-		if err != nil {
+		if err := verifyPSKFingerprint(&r.PrevPSK, pairID, r.Epoch-1, peerMeta.Fingerprint); err != nil {
 			return zero, 0, err
-		}
-		if subtle.ConstantTimeCompare(fp[:], peerMeta.Fingerprint[:]) != 1 {
-			return zero, 0, ErrPSKMismatch
 		}
 		return r.PrevPSK, 0, nil
 	}
 
 	if r.Epoch < math.MaxUint64 && peerMeta.Epoch == r.Epoch+1 {
-		// Refuse tentative advance if prevPSK is still populated (|epochA - epochB| <= 1 invariant).
-		if r.HasPrev {
-			return zero, 0, ErrRatchetBlocked
-		}
-		cand, err := DeriveNextEpoch(pairID, r.CurrPSK[:], peerMeta.Epoch)
-		if err != nil {
-			return zero, 0, err
-		}
-		fp, err := ComputeFingerprint(cand[:], pairID, peerMeta.Epoch)
-		if err != nil {
-			clear(cand[:])
-			return zero, 0, err
-		}
-		if subtle.ConstantTimeCompare(fp[:], peerMeta.Fingerprint[:]) != 1 {
-			clear(cand[:])
-			return zero, 0, ErrPSKMismatch
-		}
-		if r.pending == nil {
-			r.pending = make(map[uint64]pendingRatchet)
-		}
-		r.nextToken++
-		tok := r.nextToken
-		r.pending[tok] = pendingRatchet{epoch: peerMeta.Epoch, psk: cand}
-		r.tentative = true
-		r.pendingPSK = cand
-		r.pendingEp = peerMeta.Epoch
-		return cand, tok, nil
+		return r.resolveTentativeNextLocked(pairID, peerMeta)
 	}
 
 	return zero, 0, ErrPSKMismatch

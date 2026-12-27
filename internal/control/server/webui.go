@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
 	"embed"
@@ -295,26 +296,35 @@ func (w *AdminWebUI) hostAllowed(host string) bool {
 func (w *AdminWebUI) fetchMetadataAllowed(req *http.Request) bool {
 	isSafe := req.Method == http.MethodGet || req.Method == http.MethodHead
 	sfs := strings.ToLower(strings.TrimSpace(req.Header.Get("Sec-Fetch-Site")))
-	if sfs != "" {
-		if isSafe {
-			if sfs != "same-origin" && sfs != "none" {
-				return false
-			}
-		} else if sfs != "same-origin" {
-			return false
-		}
-	}
-	origin := strings.TrimSpace(req.Header.Get("Origin"))
-	if origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host != req.Host || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
-			return false
-		}
-	}
-	if !isSafe && origin == "" && sfs != "same-origin" {
+	if !secFetchSiteAllowed(sfs, isSafe) {
 		return false
 	}
-	return true
+	origin := strings.TrimSpace(req.Header.Get("Origin"))
+	if origin != "" && !originMatchesHost(origin, req.Host) {
+		return false
+	}
+	return isSafe || origin != "" || sfs == "same-origin"
+}
+
+func secFetchSiteAllowed(sfs string, isSafe bool) bool {
+	if sfs == "" {
+		return true
+	}
+	if isSafe {
+		return sfs == "same-origin" || sfs == "none"
+	}
+	return sfs == "same-origin"
+}
+
+func originMatchesHost(origin, host string) bool {
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	return u.Host == host && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == ""
 }
 
 func readFixedBoundedBody(r io.Reader, max int) ([]byte, func(), error) {
@@ -579,17 +589,15 @@ func (w *AdminWebUI) handleUpdateOIDC(rw http.ResponseWriter, req *http.Request)
 // decodeJSONStringBytes decodes an optional JSON string token directly into a
 // mutable byte slice without creating an immutable Go string containing the secret.
 func decodeJSONStringBytes(raw json.RawMessage) ([]byte, error) {
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	if len(raw) == 4 && raw[0] == 'n' && raw[1] == 'u' && raw[2] == 'l' && raw[3] == 'l' {
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return nil, nil
 	}
 	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
 		return nil, io.ErrUnexpectedEOF
 	}
 	out := make([]byte, 0, len(raw)-2)
-	for i := 1; i < len(raw)-1; i++ {
+	end := len(raw) - 1
+	for i := 1; i < end; i++ {
 		c := raw[i]
 		if c != '\\' {
 			if c < 0x20 {
@@ -599,49 +607,70 @@ func decodeJSONStringBytes(raw json.RawMessage) ([]byte, error) {
 			out = append(out, c)
 			continue
 		}
-		i++
-		if i >= len(raw)-1 {
+		var err error
+		out, i, err = appendJSONEscape(out, raw, i, end)
+		if err != nil {
 			clear(out)
-			return nil, io.ErrUnexpectedEOF
-		}
-		switch raw[i] {
-		case '"', '\\', '/':
-			out = append(out, raw[i])
-		case 'b':
-			out = append(out, '\b')
-		case 'f':
-			out = append(out, '\f')
-		case 'n':
-			out = append(out, '\n')
-		case 'r':
-			out = append(out, '\r')
-		case 't':
-			out = append(out, '\t')
-		case 'u':
-			if i+4 >= len(raw)-1 {
-				clear(out)
-				return nil, io.ErrUnexpectedEOF
-			}
-			var r rune
-			for k := 1; k <= 4; k++ {
-				hv, ok := hexNibble(raw[i+k])
-				if !ok {
-					clear(out)
-					return nil, io.ErrUnexpectedEOF
-				}
-				r = (r << 4) | hv
-			}
-			i += 4
-			var enc [utf8.UTFMax]byte
-			n := utf8.EncodeRune(enc[:], r)
-			out = append(out, enc[:n]...)
-			clear(enc[:])
-		default:
-			clear(out)
-			return nil, io.ErrUnexpectedEOF
+			return nil, err
 		}
 	}
 	return out, nil
+}
+
+func appendJSONEscape(out []byte, raw json.RawMessage, backslashIdx, end int) ([]byte, int, error) {
+	idx := backslashIdx + 1
+	if idx >= end {
+		return out, idx, io.ErrUnexpectedEOF
+	}
+	if b, ok := simpleJSONEscapeByte(raw[idx]); ok {
+		return append(out, b), idx, nil
+	}
+	if raw[idx] != 'u' {
+		return out, idx, io.ErrUnexpectedEOF
+	}
+	r, err := decodeJSONUnicodeEscape(raw, idx, end)
+	if err != nil {
+		return out, idx, err
+	}
+	var enc [utf8.UTFMax]byte
+	n := utf8.EncodeRune(enc[:], r)
+	out = append(out, enc[:n]...)
+	clear(enc[:])
+	return out, idx + 4, nil
+}
+
+func simpleJSONEscapeByte(b byte) (byte, bool) {
+	switch b {
+	case '"', '\\', '/':
+		return b, true
+	case 'b':
+		return '\b', true
+	case 'f':
+		return '\f', true
+	case 'n':
+		return '\n', true
+	case 'r':
+		return '\r', true
+	case 't':
+		return '\t', true
+	default:
+		return 0, false
+	}
+}
+
+func decodeJSONUnicodeEscape(raw json.RawMessage, uIdx, end int) (rune, error) {
+	if uIdx+4 >= end {
+		return 0, io.ErrUnexpectedEOF
+	}
+	var r rune
+	for k := 1; k <= 4; k++ {
+		hv, ok := hexNibble(raw[uIdx+k])
+		if !ok {
+			return 0, io.ErrUnexpectedEOF
+		}
+		r = (r << 4) | hv
+	}
+	return r, nil
 }
 
 func hexNibble(b byte) (rune, bool) {
@@ -695,33 +724,43 @@ func (w *AdminWebUI) handleNodeDecision(rw http.ResponseWriter, req *http.Reques
 	}
 
 	w.mu.Lock()
-	for i := range w.overview.Nodes {
-		if w.overview.Nodes[i].NodeID == nodeID {
-			prev := w.overview.Nodes[i].Status
-			w.overview.Nodes[i].Status = newStatus
-			w.overview.Nodes[i].LastSeen = "just now"
-			if prev == "Pending" {
-				for m := range w.overview.Meshes {
-					if w.overview.Meshes[m].MeshID == w.overview.Nodes[i].MeshID {
-						if w.overview.Meshes[m].Pending > 0 {
-							w.overview.Meshes[m].Pending--
-						}
-						if payload.Approve {
-							w.overview.Meshes[m].ActiveNodes++
-						}
-						w.overview.Meshes[m].Revision++
-					}
-				}
-			}
-			break
-		}
-	}
-	w.overview.Cluster.CommitOp++
-	w.appendAuditLocked("operator", action, nodeID, "committed")
+	w.applyNodeDecisionLocked(nodeID, newStatus, action, payload.Approve)
 	w.mu.Unlock()
 
 	rw.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(rw).Encode(map[string]any{"ok": true, "nodeId": nodeID, "status": newStatus})
+}
+
+func (w *AdminWebUI) applyNodeDecisionLocked(nodeID, newStatus, action string, approve bool) {
+	for i := range w.overview.Nodes {
+		if w.overview.Nodes[i].NodeID != nodeID {
+			continue
+		}
+		prev := w.overview.Nodes[i].Status
+		w.overview.Nodes[i].Status = newStatus
+		w.overview.Nodes[i].LastSeen = "just now"
+		if prev == "Pending" {
+			w.updateMeshPendingLocked(w.overview.Nodes[i].MeshID, approve)
+		}
+		break
+	}
+	w.overview.Cluster.CommitOp++
+	w.appendAuditLocked("operator", action, nodeID, "committed")
+}
+
+func (w *AdminWebUI) updateMeshPendingLocked(meshID string, approve bool) {
+	for m := range w.overview.Meshes {
+		if w.overview.Meshes[m].MeshID != meshID {
+			continue
+		}
+		if w.overview.Meshes[m].Pending > 0 {
+			w.overview.Meshes[m].Pending--
+		}
+		if approve {
+			w.overview.Meshes[m].ActiveNodes++
+		}
+		w.overview.Meshes[m].Revision++
+	}
 }
 
 func (w *AdminWebUI) createSessionLocked() (string, string, error) {
@@ -769,44 +808,29 @@ func (w *AdminWebUI) pruneExpiredSessionsLocked() {
 	}
 }
 
-func (w *AdminWebUI) setSessionCookies(rw http.ResponseWriter, sid, csrf string) {
-	http.SetCookie(rw, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    sid,
+func buildAdminCookie(name, value string, httpOnly, secure bool, maxAge int) *http.Cookie {
+	c := &http.Cookie{
+		Name:     name,
+		Value:    value,
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   w.cfg.SecureCookie,
-	})
-	http.SetCookie(rw, &http.Cookie{
-		Name:     csrfCookieName,
-		Value:    csrf,
-		Path:     "/",
-		HttpOnly: false,
-		SameSite: http.SameSiteStrictMode,
-		Secure:   w.cfg.SecureCookie,
-	})
+		Secure:   true,
+		MaxAge:   maxAge,
+	}
+	c.HttpOnly = httpOnly
+	c.Secure = secure
+	return c
+}
+
+func (w *AdminWebUI) setSessionCookies(rw http.ResponseWriter, sid, csrf string) {
+	http.SetCookie(rw, buildAdminCookie(sessionCookieName, sid, true, w.cfg.SecureCookie, 0))
+	http.SetCookie(rw, buildAdminCookie(csrfCookieName, csrf, false, w.cfg.SecureCookie, 0))
 }
 
 func (w *AdminWebUI) clearSessionCookies(rw http.ResponseWriter) {
-	http.SetCookie(rw, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-		Secure:   w.cfg.SecureCookie,
-		MaxAge:   -1,
-	})
-	http.SetCookie(rw, &http.Cookie{
-		Name:     csrfCookieName,
-		Value:    "",
-		Path:     "/",
-		HttpOnly: false,
-		SameSite: http.SameSiteStrictMode,
-		Secure:   w.cfg.SecureCookie,
-		MaxAge:   -1,
-	})
+	http.SetCookie(rw, buildAdminCookie(sessionCookieName, "", true, w.cfg.SecureCookie, -1))
+	http.SetCookie(rw, buildAdminCookie(csrfCookieName, "", false, w.cfg.SecureCookie, -1))
 }
 
 func (w *AdminWebUI) hasValidSession(req *http.Request) bool {
@@ -822,13 +846,12 @@ func (w *AdminWebUI) hasValidSession(req *http.Request) bool {
 }
 
 func (w *AdminWebUI) verifyCSRFForLogin(req *http.Request) error {
-	cookie, err := req.Cookie(sessionCookieName)
-	if err != nil || cookie.Value == "" {
-		// Allow initial login if no session cookie exists yet.
-		return nil
+	if cookie, err := req.Cookie(sessionCookieName); err == nil && cookie.Value != "" {
+		_, reqErr := w.requireSessionAndCSRF(req)
+		return reqErr
 	}
-	_, err = w.requireSessionAndCSRF(req)
-	return err
+	// Allow initial login if no session cookie exists yet.
+	return nil
 }
 
 func (w *AdminWebUI) requireSessionAndCSRF(req *http.Request) (string, error) {

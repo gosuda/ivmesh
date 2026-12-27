@@ -217,8 +217,8 @@ func (b *GatewayBridge) ServeInboundForwarder(ctx context.Context, ln net.Listen
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
 			}
 			return err
 		}

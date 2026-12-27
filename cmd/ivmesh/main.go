@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -86,10 +87,12 @@ func newUpCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			if resp.GetAuthUrl() != "" {
-				fmt.Fprintf(opts.stdout, "Authenticate at: %s\n", resp.GetAuthUrl())
+				if _, err := fmt.Fprintf(opts.stdout, "Authenticate at: %s\n", resp.GetAuthUrl()); err != nil {
+					return err
+				}
 			}
-			fmt.Fprintf(opts.stdout, "%s\n", resp.GetMessage())
-			return nil
+			_, err = fmt.Fprintf(opts.stdout, "%s\n", resp.GetMessage())
+			return err
 		},
 	}
 	cmd.Flags().StringVar(&mesh, "mesh", "", "mesh name")
@@ -144,8 +147,8 @@ func newStatusCmd(opts *cliOptions) *cobra.Command {
 					_, err = opts.stdout.Write(y)
 					return err
 				}
-				fmt.Fprintln(opts.stdout, string(j))
-				return nil
+				_, err = fmt.Fprintln(opts.stdout, string(j))
+				return err
 			}
 			fmt.Fprintf(opts.stdout, "ivmeshd %s (userspace=%v)\n", resp.GetDaemonVersion(), resp.GetUserspaceMode())
 			for _, m := range resp.GetMeshes() {
@@ -221,8 +224,8 @@ func newNetcheckCmd(opts *cliOptions) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				fmt.Fprintln(opts.stdout, string(j))
-				return nil
+				_, err = fmt.Fprintln(opts.stdout, string(j))
+				return err
 			}
 			fmt.Fprintf(opts.stdout, "VQUIC=%v VTLS=%v IPv4=%v IPv6=%v NAT=%s\n",
 				resp.GetVquicReachable(), resp.GetVtlsReachable(), resp.GetIpv4Reachable(), resp.GetIpv6Reachable(), resp.GetNatType())
@@ -301,9 +304,25 @@ func newPolicyCmd(opts *cliOptions) *cobra.Command {
 				}
 			}
 			if asJSON {
+				jsonResults := make([]map[string]any, 0, len(results))
+				for _, r := range results {
+					jsonResults = append(jsonResults, map[string]any{
+						"Index":    r.Index,
+						"Src":      r.Src,
+						"Dst":      r.Dst,
+						"Proto":    r.Proto,
+						"Expected": r.Expected,
+						"Actual":   r.Actual,
+						"Matched":  r.Matched,
+						"Passed":   r.Passed,
+						"Err":      r.Err,
+					})
+				}
 				enc := json.NewEncoder(opts.stdout)
 				enc.SetIndent("", "  ")
-				_ = enc.Encode(results)
+				if err := enc.Encode(jsonResults); err != nil {
+					return err
+				}
 			} else {
 				for _, r := range results {
 					status := "PASS"
@@ -353,14 +372,14 @@ func newMigrateCmd(opts *cliOptions) *cobra.Command {
 					return err
 				}
 				if outPolicy != "" {
-					if err := os.WriteFile(outPolicy, res.PolicyYAML, 0o600); err != nil {
+					if err := writePrivateFile(outPolicy, res.PolicyYAML); err != nil {
 						return err
 					}
 				} else {
 					fmt.Fprintf(opts.stdout, "---\n%s", string(res.PolicyYAML))
 				}
 				if outNode != "" {
-					if err := os.WriteFile(outNode, res.NodeYAML, 0o600); err != nil {
+					if err := writePrivateFile(outNode, res.NodeYAML); err != nil {
 						return err
 					}
 				} else {
@@ -416,13 +435,42 @@ func newAdminCmd(opts *cliOptions) *cobra.Command {
 	return cmd
 }
 
-func main() {
+func writePrivateFile(path string, data []byte) error {
+	clean := filepath.Clean(path)
+	dir, base := filepath.Split(clean)
+	if dir == "" {
+		dir = "."
+	}
+	if base == "" || base == "." || base == ".." {
+		return fmt.Errorf("invalid output path %q", path)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	f, err := root.OpenFile(base, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func runMain() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	opts := &cliOptions{}
 	cmd := newRootCmd(opts)
-	if err := cmd.ExecuteContext(ctx); err != nil {
+	return cmd.ExecuteContext(ctx)
+}
+
+func main() {
+	if err := runMain(); err != nil {
 		fmt.Fprintf(os.Stderr, "ivmesh: %v\n", err)
 		os.Exit(1)
 	}

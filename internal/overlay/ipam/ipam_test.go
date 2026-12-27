@@ -29,7 +29,7 @@ func TestDeriveULAPrefixDeterministicAndSpecCompliant(t *testing.T) {
 	if raw[0] != 0xfd {
 		t.Fatalf("expected ULA byte 0xfd, got 0x%02x", raw[0])
 	}
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if raw[1+i] != sum[i] {
 			t.Fatalf("byte %d mismatch: got 0x%02x want 0x%02x", 1+i, raw[1+i], sum[i])
 		}
@@ -110,7 +110,7 @@ func TestPoolAllocateReserveRelease(t *testing.T) {
 	}
 
 	seenV4 := make(map[netip.Addr]bool)
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		id := string(rune('a' + i))
 		alloc, err := pool.Allocate(id)
 		if err != nil {

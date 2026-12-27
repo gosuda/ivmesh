@@ -217,6 +217,11 @@ func TestCertRenewalRollbackCRLMeshAndCanonicalUnmarshal(t *testing.T) {
 	}
 
 	// Canonical binary body round-trip for NodeCert and CRL.
+	verifyCertAndCRLCanonicalUnmarshal(t, prev, nodeID, now)
+}
+
+func verifyCertAndCRLCanonicalUnmarshal(t *testing.T, prev *NodeCert, nodeID [NodeIDSize]byte, now int64) {
+	t.Helper()
 	decodedCert, err := UnmarshalNodeCertBody(prev.SigningBytes())
 	if err != nil {
 		t.Fatalf("UnmarshalNodeCertBody: %v", err)

@@ -18,13 +18,13 @@ import (
 )
 
 type testFixture struct {
-	tb       *cert.ReplicaTrustBundle
-	rPrivs   [][]byte
-	certA    *cert.NodeCert
-	privA    []byte
-	certB    *cert.NodeCert
-	privB    []byte
-	now      int64
+	tb     *cert.ReplicaTrustBundle
+	rPrivs [][]byte
+	certA  *cert.NodeCert
+	privA  []byte
+	certB  *cert.NodeCert
+	privB  []byte
+	now    int64
 }
 
 func makeFixture(t *testing.T) *testFixture {
@@ -94,87 +94,98 @@ func TestFullHandshakeAndRekey(t *testing.T) {
 	suites := []uint16{kem.SuiteP521MLKEM1024, kem.SuiteX448SNTRUP1277}
 
 	for _, kemID := range suites {
-		c1, c2 := net.Pipe()
-		cfgA := Config{
-			MeshID: "ops", KEMSuiteID: kemID, OfferedAEADs: aead.SupportedIDs(),
-			LocalCert: fix.certA, LocalPrivKey: fix.privA, TrustBundle: fix.tb,
-			Rand: rand.Reader, RemoteDestHash: &fix.certB.IVNPDestHash,
-		}
-		cfgB := Config{
-			MeshID: "ops", KEMSuiteID: kemID, PreferredAEADs: []uint16{aead.SuiteXChaCha20Poly1305},
-			LocalCert: fix.certB, LocalPrivKey: fix.privB, TrustBundle: fix.tb,
-			Rand: rand.Reader, RemoteDestHash: &fix.certA.IVNPDestHash,
-		}
-
-		var sessA, sessB *SessionState
-		var errA, errB error
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			sessB, errB = Respond(c2, cfgB, 200)
-		}()
-		sessA, errA = Initiate(c1, cfgA, 100)
-		<-done
-		_ = c1.Close()
-		_ = c2.Close()
-		if errA != nil || errB != nil {
-			t.Fatalf("kem=0x%04x handshake failed: A=%v B=%v", kemID, errA, errB)
-		}
-		defer sessA.Clear()
-		defer sessB.Clear()
-
-		if sessA.SelectedAEAD != aead.SuiteXChaCha20Poly1305 || sessB.SelectedAEAD != aead.SuiteXChaCha20Poly1305 {
-			t.Fatalf("AEAD negotiation mismatch")
-		}
-
-		// Verify bidirectional encrypted data transfer.
-		pkt, _, err := sessA.Cipher.SealFrame(nil, envelope.FrameData, []byte("ping-cat5"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, pt, _, err := sessB.Cipher.OpenFrame(nil, pkt)
-		if err != nil || !bytes.Equal(pt, []byte("ping-cat5")) {
-			t.Fatalf("post-handshake decrypt failed: %v", err)
-		}
-
-		// Hitless soft rekey with cert renewal on Initiator.
-		rc1, rc2 := net.Pipe()
-		renewedA := *fix.certA
-		renewedA.Serial = 11
-		renewedA.NotAfter = fix.now + 7200
-		renewedA.QuorumSigs = nil
-		ss := sign.Default()
-		rs1, _ := cert.SignNodeCert(rand.Reader, &renewedA, "r1", ss.ID(), fix.rPrivs[0])
-		rs2, _ := cert.SignNodeCert(rand.Reader, &renewedA, "r2", ss.ID(), fix.rPrivs[1])
-		renewedA.QuorumSigs = []cert.QuorumSignature{rs1, rs2}
-
-		var rkA, rkB *SessionState
-		done = make(chan struct{})
-		go func() {
-			defer close(done)
-			rkB, errB = RespondRekey(rc2, cfgB, sessB, 201, nil)
-		}()
-		rkA, errA = InitiateRekey(rc1, cfgA, sessA, 101, &renewedA)
-		<-done
-		_ = rc1.Close()
-		_ = rc2.Close()
-		if errA != nil || errB != nil {
-			t.Fatalf("kem=0x%04x rekey failed: A=%v B=%v", kemID, errA, errB)
-		}
-		defer rkA.Clear()
-		defer rkB.Clear()
-		if rkB.PeerCert.Serial != 11 || rkA.RekeyEpoch != 1 || rkB.RekeyEpoch != 1 {
-			t.Fatalf("rekey state mismatch")
-		}
-		pkt2, _, err := rkB.Cipher.SealFrame(nil, envelope.FrameData, []byte("after-rekey"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, pt2, _, err := rkA.Cipher.OpenFrame(nil, pkt2)
-		if err != nil || !bytes.Equal(pt2, []byte("after-rekey")) {
-			t.Fatalf("post-rekey decrypt failed: %v", err)
-		}
+		verifyHandshakeAndRekeyForSuite(t, fix, kemID)
 	}
+}
+
+func verifyHandshakeAndRekeyForSuite(t *testing.T, fix *testFixture, kemID uint16) {
+	t.Helper()
+	c1, c2 := net.Pipe()
+	cfgA := Config{
+		MeshID: "ops", KEMSuiteID: kemID, OfferedAEADs: aead.SupportedIDs(),
+		LocalCert: fix.certA, LocalPrivKey: fix.privA, TrustBundle: fix.tb,
+		Rand: rand.Reader, RemoteDestHash: &fix.certB.IVNPDestHash,
+	}
+	cfgB := Config{
+		MeshID: "ops", KEMSuiteID: kemID, PreferredAEADs: []uint16{aead.SuiteXChaCha20Poly1305},
+		LocalCert: fix.certB, LocalPrivKey: fix.privB, TrustBundle: fix.tb,
+		Rand: rand.Reader, RemoteDestHash: &fix.certA.IVNPDestHash,
+	}
+
+	var sessA, sessB *SessionState
+	var errA, errB error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sessB, errB = Respond(c2, cfgB, 200)
+	}()
+	sessA, errA = Initiate(c1, cfgA, 100)
+	<-done
+	_ = c1.Close()
+	_ = c2.Close()
+	if errA != nil || errB != nil {
+		t.Fatalf("kem=0x%04x handshake failed: A=%v B=%v", kemID, errA, errB)
+	}
+	defer sessA.Clear()
+	defer sessB.Clear()
+
+	if sessA.SelectedAEAD != aead.SuiteXChaCha20Poly1305 || sessB.SelectedAEAD != aead.SuiteXChaCha20Poly1305 {
+		t.Fatalf("AEAD negotiation mismatch")
+	}
+	verifySessionMessage(t, sessA, sessB, "ping-cat5")
+
+	verifySoftRekeyWithRenewal(t, fix, kemID, rekeyPeer{cfg: cfgA, sess: sessA}, rekeyPeer{cfg: cfgB, sess: sessB})
+}
+
+type rekeyPeer struct {
+	cfg  Config
+	sess *SessionState
+}
+
+func verifySessionMessage(t *testing.T, tx, rx *SessionState, msg string) {
+	t.Helper()
+	pkt, _, err := tx.Cipher.SealFrame(nil, envelope.FrameData, []byte(msg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pt, _, err := rx.Cipher.OpenFrame(nil, pkt)
+	if err != nil || string(pt) != msg {
+		t.Fatalf("decrypt %q failed: %v", msg, err)
+	}
+}
+
+func verifySoftRekeyWithRenewal(t *testing.T, fix *testFixture, kemID uint16, peerA, peerB rekeyPeer) {
+	t.Helper()
+	rc1, rc2 := net.Pipe()
+	renewedA := *fix.certA
+	renewedA.Serial = 11
+	renewedA.NotAfter = fix.now + 7200
+	renewedA.QuorumSigs = nil
+	ss := sign.Default()
+	rs1, _ := cert.SignNodeCert(rand.Reader, &renewedA, "r1", ss.ID(), fix.rPrivs[0])
+	rs2, _ := cert.SignNodeCert(rand.Reader, &renewedA, "r2", ss.ID(), fix.rPrivs[1])
+	renewedA.QuorumSigs = []cert.QuorumSignature{rs1, rs2}
+
+	var rkA, rkB *SessionState
+	var errA, errB error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rkB, errB = RespondRekey(rc2, peerB.cfg, peerB.sess, 201, nil)
+	}()
+	rkA, errA = InitiateRekey(rc1, peerA.cfg, peerA.sess, 101, &renewedA)
+	<-done
+	_ = rc1.Close()
+	_ = rc2.Close()
+	if errA != nil || errB != nil {
+		t.Fatalf("kem=0x%04x rekey failed: A=%v B=%v", kemID, errA, errB)
+	}
+	defer rkA.Clear()
+	defer rkB.Clear()
+	if rkB.PeerCert.Serial != 11 || rkA.RekeyEpoch != 1 || rkB.RekeyEpoch != 1 {
+		t.Fatalf("rekey state mismatch")
+	}
+	verifySessionMessage(t, rkB, rkA, "after-rekey")
 }
 
 func TestHandshakePSKAndMismatchFailClosed(t *testing.T) {
@@ -296,8 +307,17 @@ func TestHandshakeRejectsSelfReflection(t *testing.T) {
 
 func TestRekeyCRLRevocationPreservationProvisionalAndWireSize(t *testing.T) {
 	fix := makeFixture(t)
+	verifyLargeSLHDSAHandshakeResp(t, fix)
+	cfgA, cfgB, rkA, rkB := establishAndVerifyCRLPreservingRekey(t, fix)
+	defer rkA.Clear()
+	defer rkB.Clear()
+	verifyRevokedPeerRekeyRejected(t, fix, cfgB, rkB)
+	verifyDroppedRekeyCommitProvisional(t, cfgA, cfgB, rkA, rkB)
+	verifyCRLSyncRoundTrip(t, cfgB.CRL)
+}
 
-	// 1. Large 3-of-5 SLH-DSA-256f HandshakeResp must fit within MaxFrameSize (256 KiB) with vtprotobuf.
+func verifyLargeSLHDSAHandshakeResp(t *testing.T, fix *testFixture) {
+	t.Helper()
 	largeCert := *fix.certB
 	largeCert.QuorumSigs = []cert.QuorumSignature{
 		{SignerReplicaID: "r1", SuiteID: sign.SuiteSLHDSASHAKE256f, Signature: bytes.Repeat([]byte{0x11}, 49856)},
@@ -323,12 +343,12 @@ func TestRekeyCRLRevocationPreservationProvisionalAndWireSize(t *testing.T) {
 	if len(decodedResp.NodeCertR.QuorumSigs) != 3 || len(decodedResp.Signature) != 49856 {
 		t.Fatalf("unexpected decoded SLH-DSA-256f frame sizes")
 	}
+}
 
-	// 2. Establish baseline session and verify soft rekey preserves CRL epoch/digest
-	//    and rejects revoked unchanged peer certs.
+func establishAndVerifyCRLPreservingRekey(t *testing.T, fix *testFixture) (Config, Config, *SessionState, *SessionState) {
+	t.Helper()
 	crlA := &cert.CRL{MeshID: "ops", CRLEpoch: 4, IssuedAt: fix.now, ExpiresAt: fix.now + 3600}
 	crlB := &cert.CRL{MeshID: "ops", CRLEpoch: 6, IssuedAt: fix.now, ExpiresAt: fix.now + 3600}
-
 	cfgA := Config{
 		MeshID: "ops", KEMSuiteID: kem.SuiteP521MLKEM1024, OfferedAEADs: aead.SupportedIDs(),
 		LocalCert: fix.certA, LocalPrivKey: fix.privA, TrustBundle: fix.tb, CRL: crlA, Rand: rand.Reader,
@@ -338,6 +358,9 @@ func TestRekeyCRLRevocationPreservationProvisionalAndWireSize(t *testing.T) {
 		LocalCert: fix.certB, LocalPrivKey: fix.privB, TrustBundle: fix.tb, CRL: crlB, Rand: rand.Reader,
 	}
 	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
 	var sessA, sessB *SessionState
 	var errA, errB error
 	done := make(chan struct{})
@@ -350,8 +373,9 @@ func TestRekeyCRLRevocationPreservationProvisionalAndWireSize(t *testing.T) {
 	if errA != nil || errB != nil {
 		t.Fatalf("initial handshake: A=%v B=%v", errA, errB)
 	}
+	defer sessA.Clear()
+	defer sessB.Clear()
 
-	// Soft rekey with bumped CRL epochs preserves/updates RemoteCRLEpoch/RemoteCRLDigest.
 	cfgA.CRL = &cert.CRL{MeshID: "ops", CRLEpoch: 5, IssuedAt: fix.now, ExpiresAt: fix.now + 3600}
 	cfgB.CRL = &cert.CRL{MeshID: "ops", CRLEpoch: 8, IssuedAt: fix.now, ExpiresAt: fix.now + 3600}
 	var rkA, rkB *SessionState
@@ -371,12 +395,11 @@ func TestRekeyCRLRevocationPreservationProvisionalAndWireSize(t *testing.T) {
 	if rkB.RemoteCRLEpoch != 5 || rkB.RemoteCRLDigest != cfgA.CRL.SummaryDigest() {
 		t.Fatalf("responder RemoteCRL lost on rekey: epoch=%d", rkB.RemoteCRLEpoch)
 	}
-	sessA.Clear()
-	sessB.Clear()
-	_ = c1.Close()
-	_ = c2.Close()
+	return cfgA, cfgB, rkA, rkB
+}
 
-	// 3. Revoked unchanged peer cert must fail rekey immediately.
+func verifyRevokedPeerRekeyRejected(t *testing.T, fix *testFixture, cfgB Config, rkB *SessionState) {
+	t.Helper()
 	cfgBRevoked := cfgB
 	cfgBRevoked.CRL = &cert.CRL{
 		MeshID: "ops", CRLEpoch: 9, IssuedAt: fix.now, ExpiresAt: fix.now + 3600,
@@ -389,27 +412,25 @@ func TestRekeyCRLRevocationPreservationProvisionalAndWireSize(t *testing.T) {
 	if !errors.Is(errRev, cert.ErrRevoked) {
 		t.Fatalf("expected cert.ErrRevoked on revoked peer rekey, got %v", errRev)
 	}
+}
 
-	// 4. Dropped RekeyCommit with OnProvisionalRekey installs provisional RX cipher
-	//    that authenticates initiator's first data packet on NewSessionID_R.
+func verifyDroppedRekeyCommitProvisional(t *testing.T, cfgA, cfgB Config, rkA, rkB *SessionState) {
+	t.Helper()
 	iConn, iProxy := net.Pipe()
 	rProxy, rConn := net.Pipe()
 	go func() {
 		defer rProxy.Close()
 		defer iProxy.Close()
-		// Forward RekeyInit I -> R
 		mt, pl, err := ReadFrame(iProxy)
 		if err != nil {
 			return
 		}
 		_ = WriteFrame(rProxy, mt, pl)
-		// Forward RekeyResp R -> I
 		mt, pl, err = ReadFrame(rProxy)
 		if err != nil {
 			return
 		}
 		_ = WriteFrame(iProxy, mt, pl)
-		// Drop RekeyCommit from I and close R side so RespondRekey sees EOF.
 		_, _, _ = ReadFrame(iProxy)
 	}()
 
@@ -418,7 +439,7 @@ func TestRekeyCRLRevocationPreservationProvisionalAndWireSize(t *testing.T) {
 	cfgBProv.OnProvisionalRekey = func(s *SessionState) {
 		provisional = s
 	}
-	done = make(chan struct{})
+	done := make(chan struct{})
 	var rkA2 *SessionState
 	var errA2, errB2 error
 	go func() {
@@ -432,12 +453,14 @@ func TestRekeyCRLRevocationPreservationProvisionalAndWireSize(t *testing.T) {
 	if errA2 != nil {
 		t.Fatalf("initiator rekey failed: %v", errA2)
 	}
+	defer rkA2.Clear()
 	if !errors.Is(errB2, ErrRekeyCommitDropped) {
 		t.Fatalf("expected ErrRekeyCommitDropped on responder, got %v", errB2)
 	}
 	if provisional == nil {
 		t.Fatal("expected OnProvisionalRekey to receive provisional session")
 	}
+	defer provisional.Clear()
 	pkt, _, err := rkA2.Cipher.SealFrame(nil, envelope.FrameData, []byte("hello-after-dropped-commit"))
 	if err != nil {
 		t.Fatalf("SealFrame on initiator new session: %v", err)
@@ -447,12 +470,10 @@ func TestRekeyCRLRevocationPreservationProvisionalAndWireSize(t *testing.T) {
 		t.Fatalf("provisional RX failed to decrypt first packet: ft=%d pt=%q err=%v", ft, string(pt), err)
 	}
 	provisional.ConfirmProvisional()
-	provisional.Clear()
-	rkA2.Clear()
-	rkA.Clear()
-	rkB.Clear()
+}
 
-	// 5. CRLSync vtprotobuf round-trip.
+func verifyCRLSyncRoundTrip(t *testing.T, crl *cert.CRL) {
+	t.Helper()
 	var crlBuf bytes.Buffer
 	if err := WriteCRLSyncReq(&crlBuf, CRLSyncReq{MeshID: "ops", HaveEpoch: 3}); err != nil {
 		t.Fatalf("WriteCRLSyncReq: %v", err)
@@ -461,7 +482,7 @@ func TestRekeyCRLRevocationPreservationProvisionalAndWireSize(t *testing.T) {
 	if err != nil || gotReq.MeshID != "ops" || gotReq.HaveEpoch != 3 {
 		t.Fatalf("ReadCRLSyncReq: %+v err=%v", gotReq, err)
 	}
-	if err := WriteCRLSyncResp(&crlBuf, CRLSyncResp{CRL: cfgB.CRL}); err != nil {
+	if err := WriteCRLSyncResp(&crlBuf, CRLSyncResp{CRL: crl}); err != nil {
 		t.Fatalf("WriteCRLSyncResp: %v", err)
 	}
 	gotResp, err := ReadCRLSyncResp(&crlBuf)
@@ -475,16 +496,20 @@ func TestPeerStreamFramePaddingAndBounds(t *testing.T) {
 		t.Fatalf("rekey safety bound violated: %v + %v + %v >= %v",
 			envelope.SoftRekeyMax, StreamTimeout, envelope.RekeyOverlapTime, envelope.HardRekeyTime)
 	}
+	var digest [32]byte
+	digest[0] = 0x55
+	verifyRekeyInitPaddingDistribution(t, digest)
+	verifyBoundaryFramePadding(t, digest)
+	verifyOversizedPaddingRejected(t, digest)
+}
 
-	// 1. 64 identical RekeyInit frames produce >= 16 distinct wire lengths,
-	//    stay <= MaxFrameSize, zero-fill padding, and round-trip losslessly.
+func verifyRekeyInitPaddingDistribution(t *testing.T, digest [32]byte) {
+	t.Helper()
 	var snd, rcv [cert.NodeIDSize]byte
 	snd[0] = 0x10
 	rcv[0] = 0x20
 	var pskMeta [25]byte
 	pskMeta[0] = 1
-	var digest [32]byte
-	digest[0] = 0x55
 	var mac [64]byte
 	mac[0] = 0xaa
 
@@ -504,51 +529,97 @@ func TestPeerStreamFramePaddingAndBounds(t *testing.T) {
 	}
 
 	lengths := make(map[int]struct{}, 64)
-	for i := 0; i < 64; i++ {
-		var wire bytes.Buffer
-		if err := marshalMsg(&wire, MsgRekeyInit, &rk); err != nil {
-			t.Fatalf("marshalMsg RekeyInit[%d]: %v", i, err)
-		}
-		rawWire := wire.Bytes()
-		if len(rawWire) < 5 || len(rawWire)-4 > MaxFrameSize {
-			t.Fatalf("RekeyInit[%d] frame size out of bounds: total=%d", i, len(rawWire))
-		}
+	for i := range 64 {
+		rawWire := verifySinglePaddedRekeyInit(t, i, &rk)
 		lengths[len(rawWire)] = struct{}{}
-
-		// Verify raw protobuf Padding is zero-filled and bounded.
-		gotType, payload, err := ReadFrame(bytes.NewReader(rawWire))
-		if err != nil || gotType != MsgRekeyInit {
-			t.Fatalf("ReadFrame[%d]: type=0x%02x err=%v", i, gotType, err)
-		}
-		var pf v1alpha1.PeerStreamFrame
-		if err := pf.UnmarshalVT(payload); err != nil {
-			t.Fatalf("UnmarshalVT[%d]: %v", i, err)
-		}
-		if len(pf.Padding) > maxFramePadding {
-			t.Fatalf("RekeyInit[%d] padding len=%d > %d", i, len(pf.Padding), maxFramePadding)
-		}
-		for idx, b := range pf.Padding {
-			if b != 0 {
-				t.Fatalf("RekeyInit[%d] non-zero padding byte at %d: 0x%02x", i, idx, b)
-			}
-		}
-
-		// Verify lossless decode via unmarshalMsg.
-		var decoded RekeyInit
-		if err := unmarshalMsg(bytes.NewReader(rawWire), MsgRekeyInit, &decoded); err != nil {
-			t.Fatalf("unmarshalMsg[%d]: %v", i, err)
-		}
-		if decoded.SenderNodeID != rk.SenderNodeID || decoded.ReceiverNodeID != rk.ReceiverNodeID ||
-			decoded.RekeyEpoch != rk.RekeyEpoch || decoded.NewSessionIDI != rk.NewSessionIDI ||
-			decoded.MAC != rk.MAC || !bytes.Equal(decoded.EphemPubPQ, rk.EphemPubPQ) {
-			t.Fatalf("RekeyInit[%d] round-trip mismatch", i)
-		}
 	}
 	if len(lengths) < 16 {
 		t.Fatalf("expected >= 16 distinct RekeyInit wire lengths across 64 samples, got %d", len(lengths))
 	}
+}
 
-	// 2. Exact near-MaxFrameSize boundary tests for avail in {0, 2, 3, 129, 130, 131, 258}.
+func verifySinglePaddedRekeyInit(t *testing.T, i int, rk *RekeyInit) []byte {
+	t.Helper()
+	var wire bytes.Buffer
+	if err := marshalMsg(&wire, MsgRekeyInit, rk); err != nil {
+		t.Fatalf("marshalMsg RekeyInit[%d]: %v", i, err)
+	}
+	rawWire := wire.Bytes()
+	if len(rawWire) < 5 || len(rawWire)-4 > MaxFrameSize {
+		t.Fatalf("RekeyInit[%d] frame size out of bounds: total=%d", i, len(rawWire))
+	}
+	verifyRawFramePadding(t, i, rawWire)
+	var decoded RekeyInit
+	if err := unmarshalMsg(bytes.NewReader(rawWire), MsgRekeyInit, &decoded); err != nil {
+		t.Fatalf("unmarshalMsg[%d]: %v", i, err)
+	}
+	if !rekeyInitMatches(&decoded, rk) {
+		t.Fatalf("RekeyInit[%d] round-trip mismatch", i)
+	}
+	return rawWire
+}
+
+func verifyRawFramePadding(t *testing.T, i int, rawWire []byte) {
+	t.Helper()
+	gotType, payload, err := ReadFrame(bytes.NewReader(rawWire))
+	if err != nil || gotType != MsgRekeyInit {
+		t.Fatalf("ReadFrame[%d]: type=0x%02x err=%v", i, gotType, err)
+	}
+	var pf v1alpha1.PeerStreamFrame
+	if err := pf.UnmarshalVT(payload); err != nil {
+		t.Fatalf("UnmarshalVT[%d]: %v", i, err)
+	}
+	if len(pf.Padding) > maxFramePadding {
+		t.Fatalf("RekeyInit[%d] padding len=%d > %d", i, len(pf.Padding), maxFramePadding)
+	}
+	for idx, b := range pf.Padding {
+		if b != 0 {
+			t.Fatalf("RekeyInit[%d] non-zero padding byte at %d: 0x%02x", i, idx, b)
+		}
+	}
+}
+
+func rekeyInitMatches(got, want *RekeyInit) bool {
+	return got.SenderNodeID == want.SenderNodeID &&
+		got.ReceiverNodeID == want.ReceiverNodeID &&
+		got.RekeyEpoch == want.RekeyEpoch &&
+		got.NewSessionIDI == want.NewSessionIDI &&
+		got.MAC == want.MAC &&
+		bytes.Equal(got.EphemPubPQ, want.EphemPubPQ)
+}
+
+func buildExactSizedCommit(t *testing.T, digest [32]byte, avail int) HandshakeCommit {
+	t.Helper()
+	probe := HandshakeCommit{ConfirmI: digest}
+	basePF, err := toProtoFrame(MsgHandshakeCommit, &probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetSize := MaxFrameSize - 1 - avail
+	sigLen := max(targetSize-basePF.SizeVT()-4, 0)
+	for delta := -16; delta <= 16; delta++ {
+		candLen := sigLen + delta
+		if candLen < 0 {
+			continue
+		}
+		cand := HandshakeCommit{
+			Signature: make([]byte, candLen),
+			ConfirmI:  digest,
+		}
+		pf, err := toProtoFrame(MsgHandshakeCommit, &cand)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pf.SizeVT() == targetSize {
+			return cand
+		}
+	}
+	t.Fatalf("failed to construct exact boundary frame for avail=%d (target=%d)", avail, targetSize)
+	return HandshakeCommit{}
+}
+
+func verifyBoundaryFramePadding(t *testing.T, digest [32]byte) {
+	t.Helper()
 	boundaryCases := []struct {
 		avail      int
 		wantMaxPad int
@@ -565,52 +636,13 @@ func TestPeerStreamFramePaddingAndBounds(t *testing.T) {
 		if got := maxPaddingForAvailable(bc.avail); got != bc.wantMaxPad {
 			t.Fatalf("maxPaddingForAvailable(%d)=%d, want %d", bc.avail, got, bc.wantMaxPad)
 		}
-
-		// Build a HandshakeCommit whose unpadded PeerStreamFrame.SizeVT() leaves exact bc.avail bytes.
-		probe := HandshakeCommit{ConfirmI: digest}
-		basePF, err := toProtoFrame(MsgHandshakeCommit, &probe)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// Target unpadded proto size = MaxFrameSize - 1 - bc.avail.
-		// Adjust Signature length iteratively so SizeVT() hits the exact target.
-		targetSize := MaxFrameSize - 1 - bc.avail
-		sigLen := targetSize - basePF.SizeVT() - 4
-		if sigLen < 0 {
-			sigLen = 0
-		}
-		var exactMsg HandshakeCommit
-		matched := false
-		for delta := -16; delta <= 16; delta++ {
-			candLen := sigLen + delta
-			if candLen < 0 {
-				continue
-			}
-			cand := HandshakeCommit{
-				Signature: make([]byte, candLen),
-				ConfirmI:  digest,
-			}
-			pf, err := toProtoFrame(MsgHandshakeCommit, &cand)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if pf.SizeVT() == targetSize {
-				exactMsg = cand
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			t.Fatalf("failed to construct exact boundary frame for avail=%d (target=%d)", bc.avail, targetSize)
-		}
-
-		for trial := 0; trial < 32; trial++ {
+		exactMsg := buildExactSizedCommit(t, digest, bc.avail)
+		for trial := range 32 {
 			var buf bytes.Buffer
 			if err := marshalMsg(&buf, MsgHandshakeCommit, &exactMsg); err != nil {
 				t.Fatalf("avail=%d trial=%d marshalMsg failed: %v", bc.avail, trial, err)
 			}
-			frameLen := buf.Len() - 4
-			if frameLen > MaxFrameSize {
+			if frameLen := buf.Len() - 4; frameLen > MaxFrameSize {
 				t.Fatalf("avail=%d trial=%d frameLen=%d exceeded MaxFrameSize=%d", bc.avail, trial, frameLen, MaxFrameSize)
 			}
 			var decoded HandshakeCommit
@@ -622,8 +654,10 @@ func TestPeerStreamFramePaddingAndBounds(t *testing.T) {
 			}
 		}
 	}
+}
 
-	// 3. Oversized padding (> 255 bytes) must be rejected with ErrMalformedWireFrame.
+func verifyOversizedPaddingRejected(t *testing.T, digest [32]byte) {
+	t.Helper()
 	for _, badPadLen := range []int{256, 1024} {
 		pf := &v1alpha1.PeerStreamFrame{
 			Payload: &v1alpha1.PeerStreamFrame_RekeyCommit{

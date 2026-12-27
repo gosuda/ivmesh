@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -206,12 +207,11 @@ func (p *ProxyCarrier) checkHTTPProxyAuth(hdr string) bool {
 		return false
 	}
 	hdr = strings.TrimSpace(hdr)
-	if strings.HasPrefix(hdr, "Bearer ") {
-		tok := strings.TrimPrefix(hdr, "Bearer ")
+	if tok, ok := strings.CutPrefix(hdr, "Bearer "); ok {
 		return subtle.ConstantTimeCompare([]byte(tok), []byte(p.cfg.AuthToken)) == 1
 	}
-	if strings.HasPrefix(hdr, "Basic ") {
-		raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(hdr, "Basic "))
+	if b64, ok := strings.CutPrefix(hdr, "Basic "); ok {
+		raw, err := base64.StdEncoding.DecodeString(b64)
 		if err != nil {
 			return false
 		}
@@ -233,8 +233,8 @@ func (p *ProxyCarrier) ServeSOCKS5(ctx context.Context, ln net.Listener) error {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
 			}
 			return err
 		}
@@ -242,81 +242,62 @@ func (p *ProxyCarrier) ServeSOCKS5(ctx context.Context, ln net.Listener) error {
 	}
 }
 
-func (p *ProxyCarrier) handleSOCKS5Conn(ctx context.Context, conn net.Conn) {
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-	br := bufio.NewReader(conn)
-
-	// 1. Greeting: VER(1) NMETHODS(1) METHODS(N)
+func (p *ProxyCarrier) socks5Greeting(conn net.Conn, br *bufio.Reader) bool {
 	hdr := make([]byte, 2)
 	if _, err := io.ReadFull(br, hdr); err != nil || hdr[0] != 0x05 {
-		return
+		return false
 	}
 	methods := make([]byte, int(hdr[1]))
 	if _, err := io.ReadFull(br, methods); err != nil {
-		return
-	}
-
-	if strings.TrimSpace(p.cfg.AuthToken) == "" {
-		_, _ = conn.Write([]byte{0x05, 0xff})
-		return
+		return false
 	}
 	const wantMethod = byte(0x02) // RFC 1929 username/password (fail closed; no 0x00 no-auth)
-	supported := false
-	for _, m := range methods {
-		if m == wantMethod {
-			supported = true
-			break
-		}
-	}
-	if !supported {
+	if strings.TrimSpace(p.cfg.AuthToken) == "" || !slices.Contains(methods, wantMethod) {
 		_, _ = conn.Write([]byte{0x05, 0xff})
-		return
+		return false
 	}
-	if _, err := conn.Write([]byte{0x05, wantMethod}); err != nil {
-		return
-	}
+	_, err := conn.Write([]byte{0x05, wantMethod})
+	return err == nil
+}
 
-	// 2. Mandatory RFC 1929 username/password authentication.
-	{
-		ver, err := br.ReadByte()
-		if err != nil || ver != 0x01 {
-			return
-		}
-		ulen, err := br.ReadByte()
-		if err != nil {
-			return
-		}
-		ubuf := make([]byte, int(ulen))
-		if _, err := io.ReadFull(br, ubuf); err != nil {
-			return
-		}
-		plen, err := br.ReadByte()
-		if err != nil {
-			return
-		}
-		pbuf := make([]byte, int(plen))
-		if _, err := io.ReadFull(br, pbuf); err != nil {
-			return
-		}
-		defer clear(pbuf)
-		if subtle.ConstantTimeCompare(pbuf, []byte(p.cfg.AuthToken)) != 1 {
-			_, _ = conn.Write([]byte{0x01, 0x01})
-			return
-		}
-		if _, err := conn.Write([]byte{0x01, 0x00}); err != nil {
-			return
-		}
+func (p *ProxyCarrier) socks5Authenticate(conn net.Conn, br *bufio.Reader) bool {
+	ver, err := br.ReadByte()
+	if err != nil || ver != 0x01 {
+		return false
 	}
+	ulen, err := br.ReadByte()
+	if err != nil {
+		return false
+	}
+	ubuf := make([]byte, int(ulen))
+	if _, err := io.ReadFull(br, ubuf); err != nil {
+		return false
+	}
+	plen, err := br.ReadByte()
+	if err != nil {
+		return false
+	}
+	pbuf := make([]byte, int(plen))
+	if _, err := io.ReadFull(br, pbuf); err != nil {
+		return false
+	}
+	defer clear(pbuf)
+	if subtle.ConstantTimeCompare(pbuf, []byte(p.cfg.AuthToken)) != 1 {
+		_, _ = conn.Write([]byte{0x01, 0x01})
+		return false
+	}
+	_, err = conn.Write([]byte{0x01, 0x00})
+	return err == nil
+}
 
-	// 3. Request: VER(1) CMD(1) RSV(1) ATYP(1) DST.ADDR DST.PORT(2)
+func readSOCKS5Target(conn net.Conn, br *bufio.Reader) (string, uint16, bool) {
 	reqHdr := make([]byte, 4)
 	if _, err := io.ReadFull(br, reqHdr); err != nil || reqHdr[0] != 0x05 {
-		return
+		return "", 0, false
 	}
 	if reqHdr[1] != 0x01 { // Only TCP CONNECT supported (UDP WireGuard/TURN out of scope).
 		_, _ = conn.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return
+		return "", 0, false
 	}
 
 	var host string
@@ -324,43 +305,57 @@ func (p *ProxyCarrier) handleSOCKS5Conn(ctx context.Context, conn net.Conn) {
 	case 0x01: // IPv4
 		var b [4]byte
 		if _, err := io.ReadFull(br, b[:]); err != nil {
-			return
+			return "", 0, false
 		}
 		host = netip.AddrFrom4(b).String()
 	case 0x03: // Domain
 		dlen, err := br.ReadByte()
 		if err != nil {
-			return
+			return "", 0, false
 		}
 		dbuf := make([]byte, int(dlen))
 		if _, err := io.ReadFull(br, dbuf); err != nil {
-			return
+			return "", 0, false
 		}
 		host = string(dbuf)
 	case 0x04: // IPv6
 		var b [16]byte
 		if _, err := io.ReadFull(br, b[:]); err != nil {
-			return
+			return "", 0, false
 		}
 		host = netip.AddrFrom16(b).String()
 	default:
 		_, _ = conn.Write([]byte{0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return
+		return "", 0, false
 	}
 
 	var portBuf [2]byte
 	if _, err := io.ReadFull(br, portBuf[:]); err != nil {
+		return "", 0, false
+	}
+	return host, binary.BigEndian.Uint16(portBuf[:]), true
+}
+
+func (p *ProxyCarrier) handleSOCKS5Conn(ctx context.Context, conn net.Conn) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	br := bufio.NewReader(conn)
+
+	if !p.socks5Greeting(conn, br) || !p.socks5Authenticate(conn, br) {
 		return
 	}
-	port := binary.BigEndian.Uint16(portBuf[:])
+	host, port, ok := readSOCKS5Target(conn, br)
+	if !ok {
+		return
+	}
 
 	if err := p.AuthorizeTarget(host, port); err != nil {
-		_, _ = conn.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0}) // connection not allowed by ruleset
+		_, _ = conn.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
 	dialAddr, err := p.resolveAndFilterTarget(ctx, host, port)
 	if err != nil {
-		_, _ = conn.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0}) // connection not allowed by ruleset
+		_, _ = conn.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
 

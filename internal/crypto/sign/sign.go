@@ -90,7 +90,7 @@ func SupportedIDs() []uint16 {
 	}
 }
 
-// --- 0x0101: ML-DSA-87 + Ed448 hybrid ---
+// 0x0101: ML-DSA-87 + Ed448 hybrid.
 
 type mldsaEd448Suite struct{}
 
@@ -150,7 +150,7 @@ func (mldsaEd448Suite) Sign(rand io.Reader, priv, msg []byte) ([]byte, error) {
 	}
 	var pqPriv mldsa87.PrivateKey
 	if err := pqPriv.UnmarshalBinary(priv[:mldsa87.PrivateKeySize]); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidPrivateKey, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidPrivateKey, err)
 	}
 	cPriv := ed448.PrivateKey(make([]byte, ed448.PrivateKeySize))
 	copy(cPriv, priv[mldsa87.PrivateKeySize:])
@@ -190,7 +190,7 @@ func (mldsaEd448Suite) Verify(pub, msg, sig []byte) bool {
 	return okPQ && okC
 }
 
-// --- 0x0102..0x0105: SLH-DSA-256 (FIPS 205) ---
+// 0x0102..0x0105: SLH-DSA-256 (FIPS 205).
 
 type slhSuite struct {
 	id    uint16
@@ -227,7 +227,7 @@ func (s slhSuite) Sign(rand io.Reader, priv, msg []byte) ([]byte, error) {
 	var sk slhdsa.PrivateKey
 	sk.ID = s.param
 	if err := sk.UnmarshalBinary(priv); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidPrivateKey, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidPrivateKey, err)
 	}
 	if rand == nil {
 		return slhdsa.SignDeterministic(&sk, slhdsa.NewMessage(msg), nil)

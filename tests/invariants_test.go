@@ -50,6 +50,67 @@ func walkRepoFiles(t *testing.T, root string, fn func(relPath, absPath string)) 
 	}
 }
 
+var forbiddenCurveIdentSubstrings = []string{
+	"x25519",
+	"ed25519",
+	"curve25519",
+	"edwards25519",
+	"secp256k1",
+}
+
+func checkForbiddenCurveSelector(fset *token.FileSet, rel string, aliases map[string]string, node *ast.SelectorExpr) []string {
+	var out []string
+	selName := node.Sel.Name
+	lowSel := strings.ToLower(selName)
+	for _, bad := range forbiddenCurveIdentSubstrings {
+		if strings.Contains(lowSel, bad) {
+			pos := fset.Position(node.Pos())
+			out = append(out, rel+":"+itoa(pos.Line)+": forbidden curve symbol ."+selName)
+		}
+	}
+	if selName != "P256" {
+		return out
+	}
+	id, ok := node.X.(*ast.Ident)
+	if !ok {
+		return out
+	}
+	pkgPath := aliases[id.Name]
+	if pkgPath == "crypto/ecdh" || pkgPath == "crypto/elliptic" || id.Name == "ecdh" || id.Name == "elliptic" {
+		pos := fset.Position(node.Pos())
+		out = append(out, rel+":"+itoa(pos.Line)+": forbidden curve "+id.Name+"."+selName)
+	}
+	return out
+}
+
+func checkForbiddenCurveIdent(fset *token.FileSet, rel string, node *ast.Ident) []string {
+	var out []string
+	low := strings.ToLower(node.Name)
+	for _, bad := range forbiddenCurveIdentSubstrings {
+		if !strings.Contains(low, bad) {
+			continue
+		}
+		// Ignore test function names that explicitly assert rejection of legacy names.
+		if strings.HasSuffix(rel, "_test.go") && (strings.HasPrefix(node.Name, "Test") || strings.HasPrefix(node.Name, "test")) {
+			continue
+		}
+		pos := fset.Position(node.Pos())
+		out = append(out, rel+":"+itoa(pos.Line)+": forbidden curve identifier "+node.Name)
+	}
+	return out
+}
+
+func checkForbiddenCurveASTNode(fset *token.FileSet, rel string, aliases map[string]string, n ast.Node) []string {
+	switch node := n.(type) {
+	case *ast.SelectorExpr:
+		return checkForbiddenCurveSelector(fset, rel, aliases, node)
+	case *ast.Ident:
+		return checkForbiddenCurveIdent(fset, rel, node)
+	default:
+		return nil
+	}
+}
+
 func TestNoForbidden256BitCurves(t *testing.T) {
 	root := repoRoot(t)
 
@@ -65,26 +126,11 @@ func TestNoForbidden256BitCurves(t *testing.T) {
 		"ethereum/go-ethereum/crypto/secp256k1",
 	}
 
-	forbiddenIdentSubstrings := []string{
-		"x25519",
-		"ed25519",
-		"curve25519",
-		"edwards25519",
-		"secp256k1",
-	}
-
-	forbiddenP256Selectors := map[string]bool{
-		"P256": true,
-	}
-
 	fset := token.NewFileSet()
 	var violations []string
 
 	walkRepoFiles(t, root, func(rel, abs string) {
-		if !strings.HasSuffix(rel, ".go") {
-			return
-		}
-		if rel == "tests/invariants_test.go" {
+		if !strings.HasSuffix(rel, ".go") || rel == "tests/invariants_test.go" {
 			return
 		}
 		src, err := os.ReadFile(abs)
@@ -117,38 +163,7 @@ func TestNoForbidden256BitCurves(t *testing.T) {
 
 		// Inspect AST identifiers and selector expressions.
 		ast.Inspect(file, func(n ast.Node) bool {
-			switch node := n.(type) {
-			case *ast.SelectorExpr:
-				selName := node.Sel.Name
-				lowSel := strings.ToLower(selName)
-				for _, bad := range forbiddenIdentSubstrings {
-					if strings.Contains(lowSel, bad) {
-						pos := fset.Position(node.Pos())
-						violations = append(violations, rel+":"+itoa(pos.Line)+": forbidden curve symbol ."+selName)
-					}
-				}
-				if forbiddenP256Selectors[selName] {
-					if id, ok := node.X.(*ast.Ident); ok {
-						pkgPath := aliases[id.Name]
-						if pkgPath == "crypto/ecdh" || pkgPath == "crypto/elliptic" || id.Name == "ecdh" || id.Name == "elliptic" {
-							pos := fset.Position(node.Pos())
-							violations = append(violations, rel+":"+itoa(pos.Line)+": forbidden curve "+id.Name+"."+selName)
-						}
-					}
-				}
-			case *ast.Ident:
-				low := strings.ToLower(node.Name)
-				for _, bad := range forbiddenIdentSubstrings {
-					if strings.Contains(low, bad) {
-						// Ignore test function names that explicitly assert rejection of legacy names.
-						if strings.HasSuffix(rel, "_test.go") && (strings.HasPrefix(node.Name, "Test") || strings.HasPrefix(node.Name, "test")) {
-							continue
-						}
-						pos := fset.Position(node.Pos())
-						violations = append(violations, rel+":"+itoa(pos.Line)+": forbidden curve identifier "+node.Name)
-					}
-				}
-			}
+			violations = append(violations, checkForbiddenCurveASTNode(fset, rel, aliases, n)...)
 			return true
 		})
 	})
@@ -290,7 +305,6 @@ func TestBuildAllBinaries(t *testing.T) {
 	}
 
 	for _, tgt := range targets {
-		tgt := tgt
 		t.Run(tgt.name, func(t *testing.T) {
 			pkgDir := filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(tgt.pkg, "./")))
 			if _, err := os.Stat(pkgDir); err != nil {

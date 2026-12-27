@@ -88,29 +88,29 @@ type SocketProtector interface {
 
 // TunnelConfig configures a mobile VPN tunnel session.
 type TunnelConfig struct {
-	MeshID            string
-	TUNFD             int
-	MTU               int
-	StateDir          string
-	MemoryLimitBytes  int64
-	Protector         SocketProtector // optional: Android VpnService.protect; nil on iOS
-	DeviceOverride    device.PacketDevice
-	EngineConfig      *engine.EngineConfig
+	MeshID           string
+	TUNFD            int
+	MTU              int
+	StateDir         string
+	MemoryLimitBytes int64
+	Protector        SocketProtector // optional: Android VpnService.protect; nil on iOS
+	DeviceOverride   device.PacketDevice
+	EngineConfig     *engine.EngineConfig
 }
 
 // MemoryProfile summarizes the enforced mobile resource limits for verification and telemetry.
 type MemoryProfile struct {
-	GoMemoryLimitBytes     int64  `json:"goMemoryLimitBytes"`
-	MaxDestinations        int    `json:"maxDestinations"`
-	MaxPendingPacketWrites int    `json:"maxPendingPacketWrites"`
-	PacketQueueBytes       int64  `json:"packetQueueBytes"`
-	DestMaxPackets         int    `json:"destMaxPackets"`
-	DestMaxBytes           int64  `json:"destMaxBytes"`
-	OutboundShards         int    `json:"outboundShards"`
-	CoDelCapacity          int    `json:"codelCapacity"`
-	BatchSize              int    `json:"batchSize"`
-	OutboundOnly           bool   `json:"outboundOnly"`
-	MaxSessions            int    `json:"maxSessions"`
+	GoMemoryLimitBytes     int64 `json:"goMemoryLimitBytes"`
+	MaxDestinations        int   `json:"maxDestinations"`
+	MaxPendingPacketWrites int   `json:"maxPendingPacketWrites"`
+	PacketQueueBytes       int64 `json:"packetQueueBytes"`
+	DestMaxPackets         int   `json:"destMaxPackets"`
+	DestMaxBytes           int64 `json:"destMaxBytes"`
+	OutboundShards         int   `json:"outboundShards"`
+	CoDelCapacity          int   `json:"codelCapacity"`
+	BatchSize              int   `json:"batchSize"`
+	OutboundOnly           bool  `json:"outboundOnly"`
+	MaxSessions            int   `json:"maxSessions"`
 }
 
 // MobileProfile returns the exact mobile memory and IVNP resource profile.
@@ -134,13 +134,13 @@ func MobileProfile() MemoryProfile {
 
 // TunnelStatus is serialized by StatusJSON for Android/iOS host apps.
 type TunnelStatus struct {
-	Running         bool          `json:"running"`
-	MeshID          string        `json:"meshId"`
-	TUNName         string        `json:"tunName"`
-	MTU             int           `json:"mtu"`
-	ProtectorWired  bool          `json:"protectorWired"`
-	NetworkChanges  uint64        `json:"networkChanges"`
-	Profile         MemoryProfile `json:"profile"`
+	Running        bool          `json:"running"`
+	MeshID         string        `json:"meshId"`
+	TUNName        string        `json:"tunName"`
+	MTU            int           `json:"mtu"`
+	ProtectorWired bool          `json:"protectorWired"`
+	NetworkChanges uint64        `json:"networkChanges"`
+	Profile        MemoryProfile `json:"profile"`
 }
 
 // Controller manages the lifecycle of one mobile ivmesh tunnel instance.
@@ -287,7 +287,7 @@ func (c *Controller) Stop() error {
 
 	var firstErr error
 	if eng != nil {
-		if err := eng.Close(); err != nil && firstErr == nil {
+		if err := eng.Close(); err != nil {
 			firstErr = err
 		}
 	}

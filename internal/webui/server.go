@@ -187,13 +187,13 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 		w.Header().Set("Pragma", "no-cache")
 
-		// 1. Strict Host validation against exact loopback host:port (blocks DNS rebinding).
+		// Strict Host validation against exact loopback host:port (blocks DNS rebinding).
 		if _, ok := s.allowedHosts[r.Host]; !ok {
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
 		}
 
-		// 2. Strict Sec-Fetch-Site validation.
+		// Strict Sec-Fetch-Site validation.
 		fetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
 		if fetchSite != "" {
 			if r.Method == http.MethodGet || r.Method == http.MethodHead {
@@ -207,7 +207,7 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		// 3. Strict Origin validation (required on non-GET/HEAD if present, and rejects mismatches on all methods).
+		// Strict Origin validation (required on non-GET/HEAD if present, and rejects mismatches on all methods).
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		expectedOrigin := "http://" + r.Host
 		if origin != "" && origin != expectedOrigin {
@@ -267,11 +267,14 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 
+	// Loopback (127.0.0.1 / ::1) is a Secure Context per RFC 6265bis, so Secure cookies
+	// work on local HTTP while ensuring the cookie is never transmitted over non-trustworthy origins.
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    sessID,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   true,
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int(s.cfg.SessionTTL.Seconds()),
 	})
@@ -400,6 +403,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   true,
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   -1,
 	})

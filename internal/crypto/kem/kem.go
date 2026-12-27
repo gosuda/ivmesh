@@ -80,8 +80,8 @@ func (r *EncapResult) Clear() {
 	clear(r.SSPQ)
 }
 
-// Suite defines the common interface for all ivmesh KEM suites.
-type Suite interface {
+// SuiteDescriptor describes the wire identity and combined key/ciphertext sizes of a KEM suite.
+type SuiteDescriptor interface {
 	ID() uint16
 	Name() string
 	IsHybrid() bool
@@ -89,20 +89,32 @@ type Suite interface {
 	PrivateKeySize() int
 	CiphertextSize() int
 	SharedSecretSize() int
+}
+
+// ComponentSizes exposes the classical and post-quantum wire sizes of a KEM suite.
+type ComponentSizes interface {
 	ClassicalPubKeySize() int
 	PQPubKeySize() int
 	ClassicalCTSize() int
 	PQCTSize() int
+}
 
-	GenerateKey(rand io.Reader) (pub []byte, priv []byte, err error)
-	Encapsulate(rand io.Reader, pub []byte) (ct []byte, ss []byte, err error)
-	Decapsulate(priv []byte, ct []byte) (ss []byte, err error)
-
-	// Split helpers expose classical and PQ components separately for
-	// chained HKDF-Extract handshake transcripts.
+// SplitKEM exposes classical and post-quantum components separately for
+// chained HKDF-Extract handshake transcripts.
+type SplitKEM interface {
 	GenerateKeySplit(rand io.Reader) (*KeyPair, error)
 	EncapsulateSplit(rand io.Reader, pubC, pubPQ []byte) (*EncapResult, error)
 	DecapsulateSplit(privC, privPQ, ctC, ctPQ []byte) (ssC, ssPQ []byte, err error)
+}
+
+// Suite defines the common interface for all ivmesh KEM suites.
+type Suite interface {
+	SuiteDescriptor
+	ComponentSizes
+	SplitKEM
+	GenerateKey(rand io.Reader) (pub []byte, priv []byte, err error)
+	Encapsulate(rand io.Reader, pub []byte) (ct []byte, ss []byte, err error)
+	Decapsulate(priv []byte, ct []byte) (ss []byte, err error)
 }
 
 // Lookup returns the KEM suite for id.
@@ -180,7 +192,7 @@ func join2(a, b []byte) []byte {
 	return out
 }
 
-// --- 0x0001: P-521 + ML-KEM-1024 ---
+// 0x0001: P-521 + ML-KEM-1024.
 
 type p521MLKEMSuite struct{}
 
@@ -243,11 +255,11 @@ func (s p521MLKEMSuite) EncapsulateSplit(rand io.Reader, pubC, pubPQ []byte) (*E
 	}
 	peerPub, err := ecdh.P521().NewPublicKey(pubC)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidPublicKey, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidPublicKey, err)
 	}
 	ek, err := mlkem.NewEncapsulationKey1024(pubPQ)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidPublicKey, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidPublicKey, err)
 	}
 	ephPriv, err := ecdh.P521().GenerateKey(rand)
 	if err != nil {
@@ -295,11 +307,11 @@ func (s p521MLKEMSuite) DecapsulateSplit(privC, privPQ, ctC, ctPQ []byte) ([]byt
 	}
 	cPriv, err := ecdh.P521().NewPrivateKey(privC)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", ErrInvalidPrivateKey, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidPrivateKey, err)
 	}
 	ephPub, err := ecdh.P521().NewPublicKey(ctC)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", ErrInvalidCiphertext, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidCiphertext, err)
 	}
 	ssC, err := cPriv.ECDH(ephPub)
 	if err != nil {
@@ -308,12 +320,12 @@ func (s p521MLKEMSuite) DecapsulateSplit(privC, privPQ, ctC, ctPQ []byte) ([]byt
 	dk, err := mlkem.NewDecapsulationKey1024(privPQ)
 	if err != nil {
 		clear(ssC)
-		return nil, nil, fmt.Errorf("%w: %v", ErrInvalidPrivateKey, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidPrivateKey, err)
 	}
 	ssPQ, err := dk.Decapsulate(ctPQ)
 	if err != nil {
 		clear(ssC)
-		return nil, nil, fmt.Errorf("%w: %v", ErrInvalidCiphertext, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidCiphertext, err)
 	}
 	return ssC, ssPQ, nil
 }
@@ -334,7 +346,7 @@ func (s p521MLKEMSuite) Decapsulate(priv, ct []byte) ([]byte, error) {
 	return combineSecrets(s.ID(), ssC, ssPQ)
 }
 
-// --- 0x0002: X448 + sntrup1277 ---
+// 0x0002: X448 + sntrup1277.
 
 type x448SNTRUPSuite struct{}
 
@@ -497,7 +509,7 @@ func (s x448SNTRUPSuite) Decapsulate(priv, ct []byte) ([]byte, error) {
 	return combineSecrets(s.ID(), ssC, ssPQ)
 }
 
-// --- 0x0003: P-521 classical-only (gated) ---
+// 0x0003: P-521 classical-only (gated).
 
 type p521ClassicalSuite struct{}
 
@@ -540,7 +552,7 @@ func (s p521ClassicalSuite) EncapsulateSplit(rand io.Reader, pubC, pubPQ []byte)
 	}
 	peerPub, err := ecdh.P521().NewPublicKey(pubC)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidPublicKey, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidPublicKey, err)
 	}
 	ephPriv, err := ecdh.P521().GenerateKey(rand)
 	if err != nil {
@@ -578,11 +590,11 @@ func (s p521ClassicalSuite) DecapsulateSplit(privC, privPQ, ctC, ctPQ []byte) ([
 	}
 	cPriv, err := ecdh.P521().NewPrivateKey(privC)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", ErrInvalidPrivateKey, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidPrivateKey, err)
 	}
 	ephPub, err := ecdh.P521().NewPublicKey(ctC)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", ErrInvalidCiphertext, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidCiphertext, err)
 	}
 	ssC, err := cPriv.ECDH(ephPub)
 	if err != nil {

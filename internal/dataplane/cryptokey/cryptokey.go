@@ -162,7 +162,15 @@ func (r *Router) ClassifyIngress(peer *PeerCertView, local *LocalContext, ct *ac
 	// packets cannot mutate or promote ConnTrack entries, while still running
 	// static source checks first so spoofed srcIPs increment spoofDrops.
 	dstClass, dstPrincipal := validateDest(r, local, dstIP)
-	srcClass, srcPrincipal, ctOwner, returnMatched, reason := classifySource(r, peer, local, ct, pkt, info, srcIP, dstClass != DstDrop)
+	srcClass, srcPrincipal, ctOwner, returnMatched, reason := r.classifySource(ingressContext{
+		peer:           peer,
+		local:          local,
+		ct:             ct,
+		pkt:            pkt,
+		info:           info,
+		srcIP:          srcIP,
+		allowConnTrack: dstClass != DstDrop,
+	})
 	if srcClass == ClassDrop {
 		r.spoofDrops.Add(1)
 		return Verdict{
@@ -194,84 +202,98 @@ func (r *Router) ClassifyIngress(peer *PeerCertView, local *LocalContext, ct *ac
 	}
 }
 
-func classifySource(r *Router, peer *PeerCertView, local *LocalContext, ct *acl.ConnTrack, pkt []byte, info l3.PacketInfo, srcIP netip.Addr, allowConnTrack bool) (SourceClass, acl.Principal, acl.OwnerBinding, bool, string) {
+type ingressContext struct {
+	peer           *PeerCertView
+	local          *LocalContext
+	ct             *acl.ConnTrack
+	pkt            []byte
+	info           l3.PacketInfo
+	srcIP          netip.Addr
+	allowConnTrack bool
+}
+
+func (r *Router) classifySource(ctx ingressContext) (SourceClass, acl.Principal, acl.OwnerBinding, bool, string) {
+	peer := ctx.peer
 	peerOwner := acl.OwnerBinding{PeerNodeID: peer.NodeID}
 
-	// Rule 1: srcIP matches NodeID's own MeshIPv4 or MeshIPv6.
-	if (peer.MeshIPv4.IsValid() && srcIP == peer.MeshIPv4.Unmap()) ||
-		(peer.MeshIPv6.IsValid() && srcIP == peer.MeshIPv6.Unmap()) {
+	// Match the peer's own MeshIPv4 or MeshIPv6.
+	if matchesPeerMeshIP(peer, ctx.srcIP) {
 		return ClassMeshPeer, acl.Principal{
 			NodeID: r.nodeIDHex(peer.NodeID, peer.NodeIDHex),
-			IP:     srcIP,
+			IP:     ctx.srcIP,
 			Tags:   peer.Tags,
 		}, peerOwner, false, ""
 	}
 
-	// Rule 2: srcIP matches an ApprovedInteropZone CIDR certified for NodeID.
+	// Match an ApprovedInteropZone CIDR certified for NodeID.
 	// Principal becomes zone:<name> (NodeID's own tags are stripped) and
 	// requires allowInteropDowngrade: true in ACL evaluation.
-	if zone, ok := matchLongestInteropZone(peer.ApprovedInteropZones, srcIP); ok {
+	if zone, ok := matchLongestInteropZone(peer.ApprovedInteropZones, ctx.srcIP); ok {
 		return ClassInteropZone, acl.Principal{
-			IP:   srcIP,
+			IP:   ctx.srcIP,
 			Zone: "zone:" + zone.Name,
 		}, peerOwner, false, ""
 	}
 
-	// Rule 3: srcIP matches a non-default (prefixLen > 0) ApprovedSubnetRoute
-	// CIDR certified for NodeID that does not overlap any mounted mesh CIDR.
-	if route, ok := matchLongestSubnetRoute(peer.ApprovedSubnetRoutes, srcIP); ok {
-		if !prefixSliceContains(local.MountedMeshCIDRs, srcIP) {
-			if route.NoSNAT {
-				selector := route.Prefix.Masked().String()
-				return ClassSubnetRouteNoSNAT, acl.Principal{
-					IP:             srcIP,
-					SubnetSelector: selector,
-				}, acl.OwnerBinding{RouteSelector: selector}, false, ""
-			}
-			// noSnat: false -> allow ONLY return packets matching an active
-			// outbound ConnTrack entry bound to (NodeID, 5-tuple).
-			if !allowConnTrack {
-				return ClassSubnetRouteReturn, acl.Principal{
-					IP:             srcIP,
-					SubnetSelector: route.Prefix.Masked().String(),
-				}, peerOwner, false, ""
-			}
-			if ct != nil && ct.MatchReturn(acl.DirOutbound, peerOwner, pkt, info) {
-				return ClassSubnetRouteReturn, acl.Principal{
-					IP:             srcIP,
-					SubnetSelector: route.Prefix.Masked().String(),
-				}, peerOwner, true, ""
-			}
-			return ClassDrop, acl.Principal{}, acl.OwnerBinding{}, false, "subnet-route-unsolicited-inbound"
-		}
+	// Match a non-default (prefixLen > 0) ApprovedSubnetRoute CIDR certified for NodeID.
+	if route, ok := matchLongestSubnetRoute(peer.ApprovedSubnetRoutes, ctx.srcIP); ok {
+		return classifySubnetRoute(ctx, route, peerOwner)
+	}
+
+	// Match Exit Node return traffic from the active certified Exit Node.
+	return classifyExitNodeReturn(ctx, peerOwner)
+}
+
+func matchesPeerMeshIP(peer *PeerCertView, srcIP netip.Addr) bool {
+	return (peer.MeshIPv4.IsValid() && srcIP == peer.MeshIPv4.Unmap()) ||
+		(peer.MeshIPv6.IsValid() && srcIP == peer.MeshIPv6.Unmap())
+}
+
+func classifySubnetRoute(ctx ingressContext, route SubnetRoute, peerOwner acl.OwnerBinding) (SourceClass, acl.Principal, acl.OwnerBinding, bool, string) {
+	if prefixSliceContains(ctx.local.MountedMeshCIDRs, ctx.srcIP) {
 		return ClassDrop, acl.Principal{}, acl.OwnerBinding{}, false, "subnet-route-overlaps-mesh-cidr"
 	}
-
-	// Rule 4: Exit Node return traffic.
-	isExitCertified := (srcIP.Is4() && peer.IsExitNodeV4) || (srcIP.Is6() && peer.IsExitNodeV6)
-	isSelectedExit := local.ActiveExitNodeID != ([16]byte{}) && peer.NodeID == local.ActiveExitNodeID
-	if isExitCertified && isSelectedExit {
-		if isDisallowedExitReturnSrc(srcIP, peer, local) {
-			return ClassDrop, acl.Principal{}, acl.OwnerBinding{}, false, "exit-node-spoofed-private-or-mesh-src"
-		}
-		if !allowConnTrack {
-			return ClassExitNodeReturn, acl.Principal{
-				IP: srcIP,
-			}, peerOwner, false, ""
-		}
-		if ct != nil && ct.MatchReturn(acl.DirOutbound, peerOwner, pkt, info) {
-			return ClassExitNodeReturn, acl.Principal{
-				IP: srcIP,
-			}, peerOwner, true, ""
-		}
-		return ClassDrop, acl.Principal{}, acl.OwnerBinding{}, false, "exit-node-unsolicited-inbound"
+	selector := route.Prefix.Masked().String()
+	principal := acl.Principal{
+		IP:             ctx.srcIP,
+		SubnetSelector: selector,
 	}
+	if route.NoSNAT {
+		return ClassSubnetRouteNoSNAT, principal, acl.OwnerBinding{RouteSelector: selector}, false, ""
+	}
+	// noSnat: false allows only return packets matching an active outbound
+	// ConnTrack entry bound to (NodeID, 5-tuple).
+	if !ctx.allowConnTrack {
+		return ClassSubnetRouteReturn, principal, peerOwner, false, ""
+	}
+	if ctx.ct != nil && ctx.ct.MatchReturn(acl.DirOutbound, peerOwner, ctx.pkt, ctx.info) {
+		return ClassSubnetRouteReturn, principal, peerOwner, true, ""
+	}
+	return ClassDrop, acl.Principal{}, acl.OwnerBinding{}, false, "subnet-route-unsolicited-inbound"
+}
 
-	return ClassDrop, acl.Principal{}, acl.OwnerBinding{}, false, "src-ip-not-certified"
+func classifyExitNodeReturn(ctx ingressContext, peerOwner acl.OwnerBinding) (SourceClass, acl.Principal, acl.OwnerBinding, bool, string) {
+	peer := ctx.peer
+	isExitCertified := (ctx.srcIP.Is4() && peer.IsExitNodeV4) || (ctx.srcIP.Is6() && peer.IsExitNodeV6)
+	isSelectedExit := ctx.local.ActiveExitNodeID != ([16]byte{}) && peer.NodeID == ctx.local.ActiveExitNodeID
+	if !isExitCertified || !isSelectedExit {
+		return ClassDrop, acl.Principal{}, acl.OwnerBinding{}, false, "src-ip-not-certified"
+	}
+	if isDisallowedExitReturnSrc(ctx.srcIP, peer, ctx.local) {
+		return ClassDrop, acl.Principal{}, acl.OwnerBinding{}, false, "exit-node-spoofed-private-or-mesh-src"
+	}
+	principal := acl.Principal{IP: ctx.srcIP}
+	if !ctx.allowConnTrack {
+		return ClassExitNodeReturn, principal, peerOwner, false, ""
+	}
+	if ctx.ct != nil && ctx.ct.MatchReturn(acl.DirOutbound, peerOwner, ctx.pkt, ctx.info) {
+		return ClassExitNodeReturn, principal, peerOwner, true, ""
+	}
+	return ClassDrop, acl.Principal{}, acl.OwnerBinding{}, false, "exit-node-unsolicited-inbound"
 }
 
 func validateDest(r *Router, local *LocalContext, dstIP netip.Addr) (DestClass, acl.Principal) {
-	// 1. Local node's MeshIPv4 or MeshIPv6.
+	// Match the local node's MeshIPv4 or MeshIPv6.
 	if (local.LocalMeshIPv4.IsValid() && dstIP == local.LocalMeshIPv4.Unmap()) ||
 		(local.LocalMeshIPv6.IsValid() && dstIP == local.LocalMeshIPv6.Unmap()) {
 		return DstLocalMesh, acl.Principal{
@@ -281,7 +303,7 @@ func validateDest(r *Router, local *LocalContext, dstIP netip.Addr) (DestClass, 
 		}
 	}
 
-	// 2. Locally hosted approved Interop Zone.
+	// Match a locally hosted approved Interop Zone.
 	if zone, ok := matchLongestInteropZone(local.LocalApprovedInteropZones, dstIP); ok {
 		return DstLocalInteropZone, acl.Principal{
 			IP:   dstIP,
@@ -289,7 +311,7 @@ func validateDest(r *Router, local *LocalContext, dstIP netip.Addr) (DestClass, 
 		}
 	}
 
-	// 3. Locally hosted approved non-default Subnet Route.
+	// Match a locally hosted approved non-default Subnet Route.
 	for _, pfx := range local.LocalApprovedSubnetRoutes {
 		if pfx.IsValid() && pfx.Bits() > 0 && pfx.Contains(dstIP) {
 			return DstLocalSubnetRoute, acl.Principal{
@@ -299,7 +321,7 @@ func validateDest(r *Router, local *LocalContext, dstIP netip.Addr) (DestClass, 
 		}
 	}
 
-	// 4. Exit Node egress when local node is an active approved Exit Node.
+	// Allow Exit Node egress when the local node is an active approved Exit Node.
 	if (dstIP.Is4() && local.LocalIsExitNodeV4) || (dstIP.Is6() && local.LocalIsExitNodeV6) {
 		return DstLocalExitEgress, acl.Principal{
 			IP: dstIP,
@@ -345,24 +367,24 @@ func prefixSliceContains(prefixes []netip.Prefix, ip netip.Addr) bool {
 // Bogon, private, link-local, CGNAT, ULA, NAT64, multicast, and reserved ranges
 // excluded from Exit Node return traffic (Rule 4).
 var disallowedExitRanges = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),         // This network / unspecified
-	netip.MustParsePrefix("10.0.0.0/8"),        // RFC 1918
-	netip.MustParsePrefix("100.64.0.0/10"),     // CGNAT (RFC 6598)
-	netip.MustParsePrefix("127.0.0.0/8"),       // Loopback
-	netip.MustParsePrefix("169.254.0.0/16"),    // Link-local / Cloud IMDS
-	netip.MustParsePrefix("172.16.0.0/12"),     // RFC 1918
-	netip.MustParsePrefix("192.168.0.0/16"),    // RFC 1918
-	netip.MustParsePrefix("224.0.0.0/4"),       // Multicast
-	netip.MustParsePrefix("240.0.0.0/4"),       // Reserved / Broadcast
-	netip.MustParsePrefix("::/128"),            // Unspecified
-	netip.MustParsePrefix("::1/128"),           // Loopback
-	netip.MustParsePrefix("64:ff9b::/96"),      // NAT64 well-known
-	netip.MustParsePrefix("64:ff9b:1::/48"),    // NAT64 local-use
-	netip.MustParsePrefix("100::/64"),          // Discard-only
-	netip.MustParsePrefix("fc00::/7"),          // IPv6 ULA
-	netip.MustParsePrefix("fe80::/10"),         // IPv6 link-local
-	netip.MustParsePrefix("fec0::/10"),         // Deprecated site-local
-	netip.MustParsePrefix("ff00::/8"),          // IPv6 multicast
+	netip.MustParsePrefix("0.0.0.0/8"),      // This network / unspecified
+	netip.MustParsePrefix("10.0.0.0/8"),     // RFC 1918
+	netip.MustParsePrefix("100.64.0.0/10"),  // CGNAT (RFC 6598)
+	netip.MustParsePrefix("127.0.0.0/8"),    // Loopback
+	netip.MustParsePrefix("169.254.0.0/16"), // Link-local / Cloud IMDS
+	netip.MustParsePrefix("172.16.0.0/12"),  // RFC 1918
+	netip.MustParsePrefix("192.168.0.0/16"), // RFC 1918
+	netip.MustParsePrefix("224.0.0.0/4"),    // Multicast
+	netip.MustParsePrefix("240.0.0.0/4"),    // Reserved / Broadcast
+	netip.MustParsePrefix("::/128"),         // Unspecified
+	netip.MustParsePrefix("::1/128"),        // Loopback
+	netip.MustParsePrefix("64:ff9b::/96"),   // NAT64 well-known
+	netip.MustParsePrefix("64:ff9b:1::/48"), // NAT64 local-use
+	netip.MustParsePrefix("100::/64"),       // Discard-only
+	netip.MustParsePrefix("fc00::/7"),       // IPv6 ULA
+	netip.MustParsePrefix("fe80::/10"),      // IPv6 link-local
+	netip.MustParsePrefix("fec0::/10"),      // Deprecated site-local
+	netip.MustParsePrefix("ff00::/8"),       // IPv6 multicast
 }
 
 // IsBogonOrPrivate reports whether addr falls in loopback, unspecified,
@@ -377,33 +399,30 @@ func IsBogonOrPrivate(addr netip.Addr) bool {
 }
 
 func isDisallowedExitReturnSrc(srcIP netip.Addr, peer *PeerCertView, local *LocalContext) bool {
-	if IsBogonOrPrivate(srcIP) {
+	if IsBogonOrPrivate(srcIP) ||
+		prefixSliceContains(local.MountedMeshCIDRs, srcIP) ||
+		prefixSliceContains(local.AllApprovedSubnetRoutes, srcIP) ||
+		prefixSliceContains(local.AllApprovedInteropZones, srcIP) ||
+		prefixSliceContains(local.LocalApprovedSubnetRoutes, srcIP) {
 		return true
 	}
-	if prefixSliceContains(local.MountedMeshCIDRs, srcIP) {
-		return true
-	}
-	if prefixSliceContains(local.AllApprovedSubnetRoutes, srcIP) {
-		return true
-	}
-	if prefixSliceContains(local.AllApprovedInteropZones, srcIP) {
-		return true
-	}
-	if prefixSliceContains(local.LocalApprovedSubnetRoutes, srcIP) {
-		return true
-	}
-	for _, z := range local.LocalApprovedInteropZones {
-		if z.Prefix.IsValid() && z.Prefix.Contains(srcIP) {
+	return interopZonesContain(local.LocalApprovedInteropZones, srcIP, false) ||
+		subnetRoutesContain(peer.ApprovedSubnetRoutes, srcIP) ||
+		interopZonesContain(peer.ApprovedInteropZones, srcIP, true)
+}
+
+func interopZonesContain(zones []InteropZoneRoute, ip netip.Addr, nonDefaultOnly bool) bool {
+	for _, z := range zones {
+		if z.Prefix.IsValid() && (!nonDefaultOnly || z.Prefix.Bits() > 0) && z.Prefix.Contains(ip) {
 			return true
 		}
 	}
-	for _, rt := range peer.ApprovedSubnetRoutes {
-		if rt.Prefix.IsValid() && rt.Prefix.Bits() > 0 && rt.Prefix.Contains(srcIP) {
-			return true
-		}
-	}
-	for _, z := range peer.ApprovedInteropZones {
-		if z.Prefix.IsValid() && z.Prefix.Bits() > 0 && z.Prefix.Contains(srcIP) {
+	return false
+}
+
+func subnetRoutesContain(routes []SubnetRoute, ip netip.Addr) bool {
+	for _, rt := range routes {
+		if rt.Prefix.IsValid() && rt.Prefix.Bits() > 0 && rt.Prefix.Contains(ip) {
 			return true
 		}
 	}

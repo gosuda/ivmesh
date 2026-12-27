@@ -50,124 +50,154 @@ func CompileSelectorClassTable(rev uint64, defaultAllow bool, rules []ACLRuleSpe
 		DefaultAllow:   defaultAllow,
 		Revision:       rev,
 		sigToClass:     make(map[string]SelectorClass, sigHint),
-		singletonNodes: make(map[string]struct{}),
+		singletonNodes: collectSingletonNodes(rules),
 		nextClass:      1,
 	}
 
+	sortedNodes := sortNodeIdentities(nodes)
+	classSels := t.assignNodeClasses(sortedNodes, sigHint)
+	t.visible = buildVisibilityMap(rules, classSels, defaultAllow)
+	return t
+}
+
+func collectSingletonNodes(rules []ACLRuleSpec) map[string]struct{} {
+	singletons := make(map[string]struct{})
 	for _, r := range rules {
 		if r.SingletonNode != "" {
-			t.singletonNodes[r.SingletonNode] = struct{}{}
+			singletons[r.SingletonNode] = struct{}{}
 		}
-		for _, s := range r.SrcSelectors {
-			if len(s) > 5 && s[:5] == "node:" {
-				t.singletonNodes[s[5:]] = struct{}{}
-			}
-		}
-		for _, d := range r.DstSelectors {
-			if len(d) > 5 && d[:5] == "node:" {
-				t.singletonNodes[d[5:]] = struct{}{}
-			}
+		addNodeSelectors(singletons, r.SrcSelectors)
+		addNodeSelectors(singletons, r.DstSelectors)
+	}
+	return singletons
+}
+
+func addNodeSelectors(dst map[string]struct{}, selectors []string) {
+	for _, s := range selectors {
+		if len(s) > 5 && s[:5] == "node:" {
+			dst[s[5:]] = struct{}{}
 		}
 	}
+}
 
-	// Deterministic node class assignment without mutating caller's slice.
-	sortedNodes := nodes
-	if len(nodes) > 1 && !slices.IsSortedFunc(nodes, func(a, b NodeClassIdentity) int { return cmp.Compare(a.NodeID, b.NodeID) }) {
-		sortedNodes = make([]NodeClassIdentity, len(nodes))
-		copy(sortedNodes, nodes)
-		slices.SortFunc(sortedNodes, func(a, b NodeClassIdentity) int { return cmp.Compare(a.NodeID, b.NodeID) })
+func sortNodeIdentities(nodes []NodeClassIdentity) []NodeClassIdentity {
+	cmpNodeID := func(a, b NodeClassIdentity) int { return cmp.Compare(a.NodeID, b.NodeID) }
+	if len(nodes) <= 1 || slices.IsSortedFunc(nodes, cmpNodeID) {
+		return nodes
 	}
+	sortedNodes := make([]NodeClassIdentity, len(nodes))
+	copy(sortedNodes, nodes)
+	slices.SortFunc(sortedNodes, cmpNodeID)
+	return sortedNodes
+}
 
+func (t *SelectorClassTable) assignNodeClasses(sortedNodes []NodeClassIdentity, sigHint int) []map[string]struct{} {
 	classSels := make([]map[string]struct{}, 0, sigHint)
 	for _, n := range sortedNodes {
 		sig := t.nodeSignature(n)
-		if _, ok := t.sigToClass[sig]; !ok {
-			cls := t.nextClass
-			t.nextClass++
-			t.sigToClass[sig] = cls
-			sels := make(map[string]struct{}, len(n.Tags)*2+len(n.Groups)+2)
-			sels["*"] = struct{}{}
-			sels["node:"+n.NodeID] = struct{}{}
-			for _, tag := range n.Tags {
-				sels["tag:"+tag] = struct{}{}
-				sels[tag] = struct{}{}
-			}
-			for _, g := range n.Groups {
-				sels["group:"+g] = struct{}{}
-			}
-			classSels = append(classSels, sels)
+		if _, ok := t.sigToClass[sig]; ok {
+			continue
 		}
+		cls := t.nextClass
+		t.nextClass++
+		t.sigToClass[sig] = cls
+		classSels = append(classSels, buildNodeSelectors(n))
 	}
+	return classSels
+}
 
+func buildNodeSelectors(n NodeClassIdentity) map[string]struct{} {
+	sels := make(map[string]struct{}, len(n.Tags)*2+len(n.Groups)+2)
+	sels["*"] = struct{}{}
+	sels["node:"+n.NodeID] = struct{}{}
+	for _, tag := range n.Tags {
+		sels["tag:"+tag] = struct{}{}
+		sels[tag] = struct{}{}
+	}
+	for _, g := range n.Groups {
+		sels["group:"+g] = struct{}{}
+	}
+	return sels
+}
+
+const (
+	aclPairDefault uint8 = 0
+	aclPairAllow   uint8 = 1
+	aclPairDeny    uint8 = 2
+)
+
+func buildVisibilityMap(rules []ACLRuleSpec, classSels []map[string]struct{}, defaultAllow bool) map[SelectorClass][]SelectorClass {
 	nClasses := len(classSels)
-	t.visible = make(map[SelectorClass][]SelectorClass, nClasses)
+	visible := make(map[SelectorClass][]SelectorClass, nClasses)
 	if nClasses == 0 {
-		return t
+		return visible
 	}
 
-	// Precompute directed pair decisions in O(C*R + C^2) instead of O(C^2*R):
-	// 0 = default (t.DefaultAllow), 1 = explicitly allowed, 2 = explicitly denied.
-	const (
-		pairDefault uint8 = 0
-		pairAllow   uint8 = 1
-		pairDeny    uint8 = 2
-	)
-	pairState := make([]uint8, nClasses*nClasses)
-	srcMatched := make([]int, 0, nClasses)
-	dstMatched := make([]int, 0, nClasses)
-	for _, r := range rules {
-		srcMatched = srcMatched[:0]
-		for i, sels := range classSels {
-			if selectorMatch(r.SrcSelectors, sels) {
-				srcMatched = append(srcMatched, i)
-			}
-		}
-		if len(srcMatched) == 0 {
-			continue
-		}
-		dstMatched = dstMatched[:0]
-		for j, sels := range classSels {
-			if selectorMatch(r.DstSelectors, sels) {
-				dstMatched = append(dstMatched, j)
-			}
-		}
-		if len(dstMatched) == 0 {
-			continue
-		}
-		if !r.Allow {
-			for _, i := range srcMatched {
-				row := i * nClasses
-				for _, j := range dstMatched {
-					pairState[row+j] = pairDeny
-				}
-			}
-		} else {
-			for _, i := range srcMatched {
-				row := i * nClasses
-				for _, j := range dstMatched {
-					if pairState[row+j] == pairDefault {
-						pairState[row+j] = pairAllow
-					}
-				}
-			}
-		}
-	}
-
+	// Precompute directed pair decisions in O(C*R + C^2) instead of O(C^2*R).
+	pairState := computeRulePairStates(rules, classSels)
 	allows := func(i, j int) bool {
 		st := pairState[i*nClasses+j]
-		return st == pairAllow || (st == pairDefault && t.DefaultAllow)
+		return st == aclPairAllow || (st == aclPairDefault && defaultAllow)
 	}
-	for i := 0; i < nClasses; i++ {
+	for i := range nClasses {
 		src := SelectorClass(i + 1)
 		vis := make([]SelectorClass, 0, 4)
-		for j := 0; j < nClasses; j++ {
+		for j := range nClasses {
 			if i == j || allows(i, j) || allows(j, i) {
 				vis = append(vis, SelectorClass(j+1))
 			}
 		}
-		t.visible[src] = vis
+		visible[src] = vis
 	}
-	return t
+	return visible
+}
+
+func computeRulePairStates(rules []ACLRuleSpec, classSels []map[string]struct{}) []uint8 {
+	nClasses := len(classSels)
+	pairState := make([]uint8, nClasses*nClasses)
+	srcMatched := make([]int, 0, nClasses)
+	dstMatched := make([]int, 0, nClasses)
+	for _, r := range rules {
+		srcMatched = matchClassIndices(srcMatched[:0], r.SrcSelectors, classSels)
+		if len(srcMatched) == 0 {
+			continue
+		}
+		dstMatched = matchClassIndices(dstMatched[:0], r.DstSelectors, classSels)
+		if len(dstMatched) == 0 {
+			continue
+		}
+		applyRulePairState(pairState, nClasses, srcMatched, dstMatched, r.Allow)
+	}
+	return pairState
+}
+
+func matchClassIndices(dst []int, ruleSels []string, classSels []map[string]struct{}) []int {
+	for i, sels := range classSels {
+		if selectorMatch(ruleSels, sels) {
+			dst = append(dst, i)
+		}
+	}
+	return dst
+}
+
+func applyRulePairState(pairState []uint8, nClasses int, srcMatched, dstMatched []int, allow bool) {
+	if !allow {
+		for _, i := range srcMatched {
+			row := i * nClasses
+			for _, j := range dstMatched {
+				pairState[row+j] = aclPairDeny
+			}
+		}
+		return
+	}
+	for _, i := range srcMatched {
+		row := i * nClasses
+		for _, j := range dstMatched {
+			if pairState[row+j] == aclPairDefault {
+				pairState[row+j] = aclPairAllow
+			}
+		}
+	}
 }
 
 func (t *SelectorClassTable) nodeSignature(n NodeClassIdentity) string {
@@ -179,30 +209,9 @@ func (t *SelectorClassTable) nodeSignature(n NodeClassIdentity) string {
 	}
 
 	var tagPair [2]string
-	tags := n.Tags
-	if len(tags) == 2 {
-		if tags[0] > tags[1] {
-			tagPair[0], tagPair[1] = tags[1], tags[0]
-			tags = tagPair[:]
-		}
-	} else if len(tags) > 2 && !sort.StringsAreSorted(tags) {
-		tags = make([]string, len(n.Tags))
-		copy(tags, n.Tags)
-		sort.Strings(tags)
-	}
-
+	tags := sortedStringsNoMutate(n.Tags, &tagPair)
 	var groupPair [2]string
-	groups := n.Groups
-	if len(groups) == 2 {
-		if groups[0] > groups[1] {
-			groupPair[0], groupPair[1] = groups[1], groups[0]
-			groups = groupPair[:]
-		}
-	} else if len(groups) > 2 && !sort.StringsAreSorted(groups) {
-		groups = make([]string, len(n.Groups))
-		copy(groups, n.Groups)
-		sort.Strings(groups)
-	}
+	groups := sortedStringsNoMutate(n.Groups, &groupPair)
 
 	size := len("shared:")
 	for _, tg := range tags {
@@ -226,6 +235,23 @@ func (t *SelectorClassTable) nodeSignature(n NodeClassIdentity) string {
 		b.WriteByte(';')
 	}
 	return b.String()
+}
+
+func sortedStringsNoMutate(in []string, pair *[2]string) []string {
+	if len(in) == 2 {
+		if in[0] > in[1] {
+			pair[0], pair[1] = in[1], in[0]
+			return pair[:]
+		}
+		return in
+	}
+	if len(in) > 2 && !sort.StringsAreSorted(in) {
+		cp := make([]string, len(in))
+		copy(cp, in)
+		sort.Strings(cp)
+		return cp
+	}
+	return in
 }
 
 func selectorMatch(ruleSels []string, nodeSels map[string]struct{}) bool {

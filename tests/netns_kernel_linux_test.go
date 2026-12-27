@@ -49,7 +49,7 @@ func hasCapNetAdmin() bool {
 	if err != nil {
 		return false
 	}
-	for _, line := range strings.Split(string(raw), "\n") {
+	for line := range strings.SplitSeq(string(raw), "\n") {
 		if !strings.HasPrefix(line, "CapEff:") {
 			continue
 		}
@@ -114,24 +114,36 @@ func TestLinuxNftablesIsolationSyntax(t *testing.T) {
 	}
 
 	out, runErr := runCheck(nftBin, "-c", "-f", "-")
-	if runErr != nil {
-		low := strings.ToLower(out)
-		if strings.Contains(low, "operation not permitted") || strings.Contains(low, "permission denied") {
-			if sudoBin, serr := exec.LookPath("sudo"); serr == nil {
-				out2, runErr2 := runCheck(sudoBin, "-n", nftBin, "-c", "-f", "-")
-				if runErr2 == nil {
-					return
-				}
-				low2 := strings.ToLower(out2)
-				if strings.Contains(low2, "password") || strings.Contains(low2, "operation not permitted") || strings.Contains(low2, "permission denied") {
-					t.Skipf("nft -c requires CAP_NET_ADMIN: %s", strings.TrimSpace(out))
-				}
-				t.Fatalf("sudo nft -c -f - failed: %v\noutput:\n%s\nruleset:\n%s", runErr2, out2, rendered)
-			}
-			t.Skipf("nft -c requires CAP_NET_ADMIN: %s", strings.TrimSpace(out))
-		}
+	if runErr == nil {
+		return
+	}
+	verifyNftCheckFailure(t, nftBin, rendered, out, runErr, runCheck)
+}
+
+func verifyNftCheckFailure(
+	t *testing.T,
+	nftBin, rendered, out string,
+	runErr error,
+	runCheck func(string, ...string) (string, error),
+) {
+	t.Helper()
+	low := strings.ToLower(out)
+	if !strings.Contains(low, "operation not permitted") && !strings.Contains(low, "permission denied") {
 		t.Fatalf("nft -c -f - syntax check failed: %v\noutput:\n%s\nruleset:\n%s", runErr, out, rendered)
 	}
+	sudoBin, serr := exec.LookPath("sudo")
+	if serr != nil {
+		t.Skipf("nft -c requires CAP_NET_ADMIN: %s", strings.TrimSpace(out))
+	}
+	out2, runErr2 := runCheck(sudoBin, "-n", nftBin, "-c", "-f", "-")
+	if runErr2 == nil {
+		return
+	}
+	low2 := strings.ToLower(out2)
+	if strings.Contains(low2, "password") || strings.Contains(low2, "operation not permitted") || strings.Contains(low2, "permission denied") {
+		t.Skipf("nft -c requires CAP_NET_ADMIN: %s", strings.TrimSpace(out))
+	}
+	t.Fatalf("sudo nft -c -f - failed: %v\noutput:\n%s\nruleset:\n%s", runErr2, out2, rendered)
 }
 
 type netnsWorkerConfig struct {
@@ -189,39 +201,26 @@ func waitForFile(ctx context.Context, path string) error {
 	}
 }
 
-func TestLinuxKernelTUNNetnsEncryptedTraffic(t *testing.T) {
-	if !hasCapNetAdmin() {
-		t.Skip("skipping Linux kernel netns/TUN test: requires root or CAP_NET_ADMIN")
-	}
-	if _, err := os.Stat("/dev/net/tun"); err != nil {
-		t.Skipf("skipping Linux kernel netns/TUN test: /dev/net/tun unavailable: %v", err)
-	}
-	if _, err := exec.LookPath("ip"); err != nil {
-		t.Skip("skipping Linux kernel netns/TUN test: iproute2 ip command not installed")
-	}
-
+func setupNetnsVethTopology(t *testing.T) (nsA, nsB, vethA string) {
+	t.Helper()
 	var rnd [4]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
 		t.Fatal(err)
 	}
 	suffix := hex.EncodeToString(rnd[:])
-	nsA := "ivm-a-" + suffix
-	nsB := "ivm-b-" + suffix
-	vethA := "va" + suffix
+	nsA = "ivm-a-" + suffix
+	nsB = "ivm-b-" + suffix
+	vethA = "va" + suffix
 	vethB := "vb" + suffix
 
 	if out, err := runIPCmd("netns", "add", nsA); err != nil {
 		t.Skipf("skipping Linux kernel netns/TUN test: ip netns add failed: %v (%s)", err, strings.TrimSpace(out))
 	}
-	t.Cleanup(func() {
-		_, _ = runIPCmd("netns", "del", nsA)
-	})
+	t.Cleanup(func() { _, _ = runIPCmd("netns", "del", nsA) })
 	if out, err := runIPCmd("netns", "add", nsB); err != nil {
 		t.Fatalf("ip netns add %s: %v (%s)", nsB, err, strings.TrimSpace(out))
 	}
-	t.Cleanup(func() {
-		_, _ = runIPCmd("netns", "del", nsB)
-	})
+	t.Cleanup(func() { _, _ = runIPCmd("netns", "del", nsB) })
 
 	setupSteps := [][]string{
 		{"link", "add", vethA, "type", "veth", "peer", "name", vethB},
@@ -239,28 +238,63 @@ func TestLinuxKernelTUNNetnsEncryptedTraffic(t *testing.T) {
 			t.Fatalf("ip %v failed: %v (%s)", step, err, strings.TrimSpace(out))
 		}
 	}
+	return nsA, nsB, vethA
+}
 
+func startNetnsWorkerProc(t *testing.T, exe, ns, role, cfgPath string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command("ip", "netns", "exec", ns, exe, "-test.run=^TestLinuxKernelNetnsWorkerHelper$", "-test.v")
+	cmd.Env = append(os.Environ(),
+		"IVMESH_NETNS_WORKER=1",
+		"IVMESH_NETNS_CFG="+cfgPath,
+	)
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start netns worker %s (%s): %v", role, ns, err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Signal(syscall.SIGKILL)
+			_ = cmd.Wait()
+		}
+		if t.Failed() && buf.Len() > 0 {
+			t.Logf("worker %s (%s) output:\n%s", role, ns, buf.String())
+		}
+	})
+	return cmd
+}
+
+func maybeEnableNetnsNetem(t *testing.T, nsA, vethA string) bool {
+	t.Helper()
+	tcBin, err := exec.LookPath("tc")
+	if err != nil {
+		return false
+	}
+	tcCmd := exec.Command("ip", "netns", "exec", nsA, tcBin, "qdisc", "add", "dev", vethA, "root", "netem", "delay", "12ms", "4ms", "loss", "2%")
+	if out, tcErr := tcCmd.CombinedOutput(); tcErr != nil {
+		t.Logf("tc netem unavailable on host kernel (continuing without netem): %v (%s)", tcErr, strings.TrimSpace(string(out)))
+		return false
+	}
+	t.Cleanup(func() {
+		_ = exec.Command("ip", "netns", "exec", nsA, tcBin, "qdisc", "del", "dev", vethA, "root").Run()
+	})
+	return true
+}
+
+func writeNetnsWorkerConfigs(t *testing.T, sharedDir string) (cfgAPath, cfgBPath string) {
+	t.Helper()
 	const meshID = "mesh-kernel-netns"
 	const netID uint32 = 113
-	ca := newSimCA(t, meshID, sign.SuiteMLDSA87Ed448, sign.SuiteMLDSA87Ed448)
+	ca := newSimCA(t, meshID, sign.SuiteMLDSA87Ed448)
 	partSecret := []byte("linux-netns-kernel-tun-partition-secret")
-	sharedDir := t.TempDir()
 
-	cfgA := netnsWorkerConfig{
-		Role:            "client",
+	base := netnsWorkerConfig{
 		SharedDir:       sharedDir,
 		MeshID:          meshID,
 		NetID:           netID,
 		PartitionSecret: partSecret,
-		NodeID:          [16]byte{0xa1, 0x01, 0x02, 0x03},
-		Serial:          1001,
-		BindAddr:        "172.31.250.1:41001",
-		MeshIPv4:        "10.242.0.10",
-		MeshIPv4Prefix:  "10.242.0.10/24",
-		MeshIPv6:        "fd42:9988:7766::10",
-		MeshIPv6Prefix:  "fd42:9988:7766::10/64",
-		PeerMeshIPv4:    "10.242.0.20",
-		PeerMeshIPv6:    "fd42:9988:7766::20",
 		TrustBundle:     *ca.trustBundle,
 		Rep1ID:          ca.repIDs[0],
 		Rep2ID:          ca.repIDs[1],
@@ -268,69 +302,63 @@ func TestLinuxKernelTUNNetnsEncryptedTraffic(t *testing.T) {
 		Rep1Priv:        ca.repPrivs[0],
 		Rep2Priv:        ca.repPrivs[1],
 	}
-	cfgB := netnsWorkerConfig{
-		Role:            "server",
-		SharedDir:       sharedDir,
-		MeshID:          meshID,
-		NetID:           netID,
-		PartitionSecret: partSecret,
-		NodeID:          [16]byte{0xb2, 0x04, 0x05, 0x06},
-		Serial:          1002,
-		BindAddr:        "172.31.250.2:41002",
-		MeshIPv4:        "10.242.0.20",
-		MeshIPv4Prefix:  "10.242.0.20/24",
-		MeshIPv6:        "fd42:9988:7766::20",
-		MeshIPv6Prefix:  "fd42:9988:7766::20/64",
-		PeerMeshIPv4:    "10.242.0.10",
-		PeerMeshIPv6:    "fd42:9988:7766::10",
-		TrustBundle:     *ca.trustBundle,
-		Rep1ID:          ca.repIDs[0],
-		Rep2ID:          ca.repIDs[1],
-		RepSuite:        ca.repSuite,
-		Rep1Priv:        ca.repPrivs[0],
-		Rep2Priv:        ca.repPrivs[1],
-	}
+	cfgA := base
+	cfgA.Role = "client"
+	cfgA.NodeID = [16]byte{0xa1, 0x01, 0x02, 0x03}
+	cfgA.Serial = 1001
+	cfgA.BindAddr = "172.31.250.1:41001"
+	cfgA.MeshIPv4 = "10.242.0.10"
+	cfgA.MeshIPv4Prefix = "10.242.0.10/24"
+	cfgA.MeshIPv6 = "fd42:9988:7766::10"
+	cfgA.MeshIPv6Prefix = "fd42:9988:7766::10/64"
+	cfgA.PeerMeshIPv4 = "10.242.0.20"
+	cfgA.PeerMeshIPv6 = "fd42:9988:7766::20"
 
-	cfgAPath := filepath.Join(sharedDir, "worker_a.json")
-	cfgBPath := filepath.Join(sharedDir, "worker_b.json")
+	cfgB := base
+	cfgB.Role = "server"
+	cfgB.NodeID = [16]byte{0xb2, 0x04, 0x05, 0x06}
+	cfgB.Serial = 1002
+	cfgB.BindAddr = "172.31.250.2:41002"
+	cfgB.MeshIPv4 = "10.242.0.20"
+	cfgB.MeshIPv4Prefix = "10.242.0.20/24"
+	cfgB.MeshIPv6 = "fd42:9988:7766::20"
+	cfgB.MeshIPv6Prefix = "fd42:9988:7766::20/64"
+	cfgB.PeerMeshIPv4 = "10.242.0.10"
+	cfgB.PeerMeshIPv6 = "fd42:9988:7766::10"
+
+	cfgAPath = filepath.Join(sharedDir, "worker_a.json")
+	cfgBPath = filepath.Join(sharedDir, "worker_b.json")
 	if err := writeJSONAtomic(cfgAPath, cfgA); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeJSONAtomic(cfgBPath, cfgB); err != nil {
 		t.Fatal(err)
 	}
+	return cfgAPath, cfgBPath
+}
+
+func TestLinuxKernelTUNNetnsEncryptedTraffic(t *testing.T) {
+	if !hasCapNetAdmin() {
+		t.Skip("skipping Linux kernel netns/TUN test: requires root or CAP_NET_ADMIN")
+	}
+	if _, err := os.Stat("/dev/net/tun"); err != nil {
+		t.Skipf("skipping Linux kernel netns/TUN test: /dev/net/tun unavailable: %v", err)
+	}
+	if _, err := exec.LookPath("ip"); err != nil {
+		t.Skip("skipping Linux kernel netns/TUN test: iproute2 ip command not installed")
+	}
+
+	nsA, nsB, vethA := setupNetnsVethTopology(t)
+	sharedDir := t.TempDir()
+	cfgAPath, cfgBPath := writeNetnsWorkerConfigs(t, sharedDir)
 
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
 
-	startWorker := func(ns, role, cfgPath string) *exec.Cmd {
-		cmd := exec.Command("ip", "netns", "exec", ns, exe, "-test.run=^TestLinuxKernelNetnsWorkerHelper$", "-test.v")
-		cmd.Env = append(os.Environ(),
-			"IVMESH_NETNS_WORKER=1",
-			"IVMESH_NETNS_CFG="+cfgPath,
-		)
-		var buf bytes.Buffer
-		cmd.Stdout = &buf
-		cmd.Stderr = &buf
-		if err := cmd.Start(); err != nil {
-			t.Fatalf("start netns worker %s (%s): %v", role, ns, err)
-		}
-		t.Cleanup(func() {
-			if cmd.Process != nil {
-				_ = cmd.Process.Signal(syscall.SIGKILL)
-				_ = cmd.Wait()
-			}
-			if t.Failed() && buf.Len() > 0 {
-				t.Logf("worker %s (%s) output:\n%s", role, ns, buf.String())
-			}
-		})
-		return cmd
-	}
-
-	cmdB := startWorker(nsB, "server", cfgBPath)
-	cmdA := startWorker(nsA, "client", cfgAPath)
+	cmdB := startNetnsWorkerProc(t, exe, nsB, "server", cfgBPath)
+	cmdA := startNetnsWorkerProc(t, exe, nsA, "client", cfgAPath)
 
 	waitCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
@@ -340,19 +368,7 @@ func TestLinuxKernelTUNNetnsEncryptedTraffic(t *testing.T) {
 		t.Fatalf("round 1 did not complete: %v", err)
 	}
 
-	// Optional tc netem loss/jitter pass when tc and sch_netem are available.
-	netemActive := false
-	if tcBin, err := exec.LookPath("tc"); err == nil {
-		tcCmd := exec.Command("ip", "netns", "exec", nsA, tcBin, "qdisc", "add", "dev", vethA, "root", "netem", "delay", "12ms", "4ms", "loss", "2%")
-		if out, tcErr := tcCmd.CombinedOutput(); tcErr == nil {
-			netemActive = true
-			t.Cleanup(func() {
-				_ = exec.Command("ip", "netns", "exec", nsA, tcBin, "qdisc", "del", "dev", vethA, "root").Run()
-			})
-		} else {
-			t.Logf("tc netem unavailable on host kernel (continuing without netem): %v (%s)", tcErr, strings.TrimSpace(string(out)))
-		}
-	}
+	netemActive := maybeEnableNetnsNetem(t, nsA, vethA)
 	if err := os.WriteFile(filepath.Join(sharedDir, "round2.go"), []byte(strconv.FormatBool(netemActive)), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -374,43 +390,20 @@ func TestLinuxKernelTUNNetnsEncryptedTraffic(t *testing.T) {
 	}
 }
 
-func TestLinuxKernelNetnsWorkerHelper(t *testing.T) {
-	if os.Getenv("IVMESH_NETNS_WORKER") != "1" {
-		t.Skip("helper process for TestLinuxKernelTUNNetnsEncryptedTraffic")
-	}
-
-	cfgPath := os.Getenv("IVMESH_NETNS_CFG")
-	rawCfg, err := os.ReadFile(cfgPath)
-	if err != nil {
-		t.Fatalf("read worker config: %v", err)
-	}
-	var cfg netnsWorkerConfig
-	if err := json.Unmarshal(rawCfg, &cfg); err != nil {
-		t.Fatalf("unmarshal worker config: %v", err)
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
-	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
-	defer cancel()
-
-	// 1. Verify SO_MARK loop-prevention socket control applies DefaultLinuxFwMark on a real kernel socket.
-	sockCtrl := routing.SocketControlFunc(routing.SocketControlConfig{
-		LinuxFwMark: routing.DefaultLinuxFwMark,
-	})
+func verifyKernelSOMark(t *testing.T, ctx context.Context, sockCtrl func(string, string, syscall.RawConn) error) {
+	t.Helper()
 	lc := net.ListenConfig{Control: sockCtrl}
 	probePC, err := lc.ListenPacket(ctx, "udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("SO_MARK probe ListenPacket: %v", err)
 	}
+	defer probePC.Close()
 	udpConn, ok := probePC.(*net.UDPConn)
 	if !ok {
-		probePC.Close()
 		t.Fatal("probe socket is not *net.UDPConn")
 	}
 	rawConn, err := udpConn.SyscallConn()
 	if err != nil {
-		probePC.Close()
 		t.Fatalf("SyscallConn: %v", err)
 	}
 	var gotMark int
@@ -418,24 +411,22 @@ func TestLinuxKernelNetnsWorkerHelper(t *testing.T) {
 	if err := rawConn.Control(func(fd uintptr) {
 		gotMark, markErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK)
 	}); err != nil {
-		probePC.Close()
 		t.Fatalf("rawConn.Control: %v", err)
 	}
-	probePC.Close()
 	if markErr != nil {
 		t.Fatalf("getsockopt(SO_MARK): %v", markErr)
 	}
 	if uint32(gotMark) != routing.DefaultLinuxFwMark {
 		t.Fatalf("kernel SO_MARK = %#x, want %#x", gotMark, routing.DefaultLinuxFwMark)
 	}
+}
 
-	// 2. Create a real Linux kernel TUN interface via device.NewKernelTUN.
+func setupNetnsKernelTUN(t *testing.T, cfg netnsWorkerConfig) *device.KernelTUN {
+	t.Helper()
 	ktun, err := device.NewKernelTUN("ivm0", l3.DefaultTUNMTU)
 	if err != nil {
 		t.Fatalf("NewKernelTUN: %v", err)
 	}
-	defer ktun.Close()
-
 	tunSetup := [][]string{
 		{"addr", "add", cfg.MeshIPv4Prefix, "dev", ktun.Name()},
 		{"-6", "addr", "add", cfg.MeshIPv6Prefix, "dev", ktun.Name(), "nodad"},
@@ -443,23 +434,27 @@ func TestLinuxKernelNetnsWorkerHelper(t *testing.T) {
 	}
 	for _, step := range tunSetup {
 		if out, err := runIPCmd(step...); err != nil {
+			_ = ktun.Close()
 			t.Fatalf("ip %v failed: %v (%s)", step, err, strings.TrimSpace(out))
 		}
 	}
+	return ktun
+}
 
-	// 3. Generate IVNP identity + Cat-5 node certificate inside this netns.
+func buildNetnsNodeIdentityAndCert(t *testing.T, cfg netnsWorkerConfig) (*ivnp.Identity, *cert.NodeCert, []byte) {
+	t.Helper()
 	id, err := ivnp.GenerateIdentity()
 	if err != nil {
 		t.Fatalf("ivnp.GenerateIdentity: %v", err)
 	}
-	defer id.ReleaseSensitive()
-
 	sigSuite, err := sign.Lookup(sign.SuiteMLDSA87Ed448)
 	if err != nil {
+		id.ReleaseSensitive()
 		t.Fatalf("sign.Lookup: %v", err)
 	}
 	nodePub, nodePriv, err := sigSuite.GenerateKey(rand.Reader)
 	if err != nil {
+		id.ReleaseSensitive()
 		t.Fatalf("sign.GenerateKey: %v", err)
 	}
 	now := time.Now().Unix()
@@ -479,13 +474,92 @@ func TestLinuxKernelNetnsWorkerHelper(t *testing.T) {
 	}
 	s1, err := cert.SignNodeCert(rand.Reader, nodeCert, cfg.Rep1ID, cfg.RepSuite, cfg.Rep1Priv)
 	if err != nil {
+		id.ReleaseSensitive()
 		t.Fatalf("SignNodeCert 1: %v", err)
 	}
 	s2, err := cert.SignNodeCert(rand.Reader, nodeCert, cfg.Rep2ID, cfg.RepSuite, cfg.Rep2Priv)
 	if err != nil {
+		id.ReleaseSensitive()
 		t.Fatalf("SignNodeCert 2: %v", err)
 	}
 	nodeCert.QuorumSigs = []cert.QuorumSignature{s1, s2}
+	return id, nodeCert, nodePriv
+}
+
+func exchangeNetnsPeerRecord(t *testing.T, ctx context.Context, cfg netnsWorkerConfig, eng *engine.Engine, nodeCert *cert.NodeCert, nodePriv []byte) netnsPeerRecord {
+	t.Helper()
+	ri, err := eng.ExportLocalRouterInfo()
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo: %v", err)
+	}
+	ep := &cert.NodeEndpoints{
+		MeshID:             cfg.MeshID,
+		NodeID:             cfg.NodeID,
+		Seq:                1,
+		ExpiresAt:          time.Now().Unix() + 3600,
+		IVNPRouterHash:     [32]byte(eng.Router().Hash()),
+		IVNPDestB32:        eng.Destination().B32(),
+		IVNPRouterInfoWire: ri,
+	}
+	if err := cert.SignNodeEndpoints(rand.Reader, ep, sign.SuiteMLDSA87Ed448, nodePriv); err != nil {
+		t.Fatalf("SignNodeEndpoints: %v", err)
+	}
+
+	myFile := filepath.Join(cfg.SharedDir, "peer_"+cfg.Role+".json")
+	peerRole := "server"
+	if cfg.Role == "server" {
+		peerRole = "client"
+	}
+	peerFile := filepath.Join(cfg.SharedDir, "peer_"+peerRole+".json")
+	if err := writeJSONAtomic(myFile, netnsPeerRecord{Cert: *nodeCert, Endpoints: *ep}); err != nil {
+		t.Fatalf("write peer record: %v", err)
+	}
+	if err := waitForFile(ctx, peerFile); err != nil {
+		t.Fatal(err)
+	}
+	rawPeer, err := os.ReadFile(peerFile)
+	if err != nil {
+		t.Fatalf("read peer record: %v", err)
+	}
+	var peerRec netnsPeerRecord
+	if err := json.Unmarshal(rawPeer, &peerRec); err != nil {
+		t.Fatalf("unmarshal peer record: %v", err)
+	}
+	return peerRec
+}
+
+func TestLinuxKernelNetnsWorkerHelper(t *testing.T) {
+	if os.Getenv("IVMESH_NETNS_WORKER") != "1" {
+		t.Skip("helper process for TestLinuxKernelTUNNetnsEncryptedTraffic")
+	}
+
+	rawCfg, err := os.ReadFile(os.Getenv("IVMESH_NETNS_CFG"))
+	if err != nil {
+		t.Fatalf("read worker config: %v", err)
+	}
+	var cfg netnsWorkerConfig
+	if err := json.Unmarshal(rawCfg, &cfg); err != nil {
+		t.Fatalf("unmarshal worker config: %v", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+
+	// 1. Verify SO_MARK loop-prevention socket control applies DefaultLinuxFwMark on a real kernel socket.
+	sockCtrl := routing.SocketControlFunc(routing.SocketControlConfig{
+		LinuxFwMark: routing.DefaultLinuxFwMark,
+	})
+	verifyKernelSOMark(t, ctx, sockCtrl)
+
+	// 2. Create a real Linux kernel TUN interface via device.NewKernelTUN.
+	ktun := setupNetnsKernelTUN(t, cfg)
+	defer ktun.Close()
+
+	// 3. Generate IVNP identity + Cat-5 node certificate inside this netns.
+	id, nodeCert, nodePriv := buildNetnsNodeIdentityAndCert(t, cfg)
+	defer id.ReleaseSensitive()
 
 	policy, err := acl.Compile(acl.PolicySpec{
 		DefaultAction: acl.ActionDeny,
@@ -547,44 +621,7 @@ func TestLinuxKernelNetnsWorkerHelper(t *testing.T) {
 	}
 	defer eng.Close()
 
-	ri, err := eng.ExportLocalRouterInfo()
-	if err != nil {
-		t.Fatalf("ExportLocalRouterInfo: %v", err)
-	}
-	ep := &cert.NodeEndpoints{
-		MeshID:             cfg.MeshID,
-		NodeID:             cfg.NodeID,
-		Seq:                1,
-		ExpiresAt:          time.Now().Unix() + 3600,
-		IVNPRouterHash:     [32]byte(eng.Router().Hash()),
-		IVNPDestB32:        eng.Destination().B32(),
-		IVNPRouterInfoWire: ri,
-	}
-	if err := cert.SignNodeEndpoints(rand.Reader, ep, sign.SuiteMLDSA87Ed448, nodePriv); err != nil {
-		t.Fatalf("SignNodeEndpoints: %v", err)
-	}
-
-	myFile := filepath.Join(cfg.SharedDir, "peer_"+cfg.Role+".json")
-	peerRole := "server"
-	if cfg.Role == "server" {
-		peerRole = "client"
-	}
-	peerFile := filepath.Join(cfg.SharedDir, "peer_"+peerRole+".json")
-	if err := writeJSONAtomic(myFile, netnsPeerRecord{Cert: *nodeCert, Endpoints: *ep}); err != nil {
-		t.Fatalf("write peer record: %v", err)
-	}
-	if err := waitForFile(ctx, peerFile); err != nil {
-		t.Fatal(err)
-	}
-	rawPeer, err := os.ReadFile(peerFile)
-	if err != nil {
-		t.Fatalf("read peer record: %v", err)
-	}
-	var peerRec netnsPeerRecord
-	if err := json.Unmarshal(rawPeer, &peerRec); err != nil {
-		t.Fatalf("unmarshal peer record: %v", err)
-	}
-
+	peerRec := exchangeNetnsPeerRecord(t, ctx, cfg, eng, nodeCert, nodePriv)
 	if err := eng.UpsertPeer(ctx, engine.PeerConfig{Cert: &peerRec.Cert, Endpoints: &peerRec.Endpoints}); err != nil {
 		t.Fatalf("UpsertPeer: %v", err)
 	}
@@ -672,6 +709,61 @@ func runNetnsEchoServer(t *testing.T, ctx context.Context, cfg netnsWorkerConfig
 	}
 }
 
+func verifyNetnsUDPEcho(t *testing.T, tag, network, addr string) {
+	t.Helper()
+	want := []byte(fmt.Sprintf("ivmesh-netns-%s-%s", tag, network))
+	c, err := net.Dial(network, addr)
+	if err != nil {
+		t.Fatalf("%s %s dial %s: %v", tag, network, addr, err)
+	}
+	defer c.Close()
+	buf := make([]byte, 512)
+	for attempt := range 12 {
+		_ = c.SetDeadline(time.Now().Add(1500 * time.Millisecond))
+		if _, err := c.Write(want); err != nil {
+			t.Fatalf("%s %s write: %v", tag, network, err)
+		}
+		n, err := c.Read(buf)
+		if err == nil && bytes.Equal(buf[:n], want) {
+			return
+		}
+		if attempt == 11 {
+			t.Fatalf("%s %s echo failed after retries: err=%v", tag, network, err)
+		}
+	}
+}
+
+func verifyNetnsTCPEcho(t *testing.T, ctx context.Context, tag, network, addr string) {
+	t.Helper()
+	dialer := net.Dialer{Timeout: 8 * time.Second}
+	conn, err := dialer.DialContext(ctx, network, addr)
+	if err != nil {
+		t.Fatalf("%s %s dial %s: %v", tag, network, addr, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	payload := bytes.Repeat([]byte(fmt.Sprintf("ivmesh-tcp-%s-%s|", tag, network)), 160) // ~4 KiB multi-segment
+	errCh := make(chan error, 1)
+	go func() {
+		_, wErr := conn.Write(payload)
+		if tcpConn, ok := conn.(*net.TCPConn); ok {
+			_ = tcpConn.CloseWrite()
+		}
+		errCh <- wErr
+	}()
+	got, rErr := io.ReadAll(conn)
+	wErr := <-errCh
+	if wErr != nil && !errors.Is(wErr, io.EOF) {
+		t.Fatalf("%s %s write: %v", tag, network, wErr)
+	}
+	if rErr != nil {
+		t.Fatalf("%s %s read: %v", tag, network, rErr)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("%s %s echo mismatch: got %d bytes, want %d", tag, network, len(got), len(payload))
+	}
+}
+
 func runNetnsEchoClient(t *testing.T, ctx context.Context, cfg netnsWorkerConfig) {
 	t.Helper()
 	if err := waitForFile(ctx, filepath.Join(cfg.SharedDir, "server.ready")); err != nil {
@@ -680,80 +772,10 @@ func runNetnsEchoClient(t *testing.T, ctx context.Context, cfg netnsWorkerConfig
 
 	verifyTrafficRound := func(tag string) {
 		t.Helper()
-		// Real kernel UDP echo over IPv4 and IPv6 (with retry to handle initial handshake or netem loss).
-		for _, tc := range []struct {
-			name    string
-			network string
-			addr    string
-		}{
-			{"udp4", "udp4", net.JoinHostPort(cfg.PeerMeshIPv4, "19001")},
-			{"udp6", "udp6", net.JoinHostPort(cfg.PeerMeshIPv6, "19002")},
-		} {
-			want := []byte(fmt.Sprintf("ivmesh-netns-%s-%s", tag, tc.name))
-			c, err := net.Dial(tc.network, tc.addr)
-			if err != nil {
-				t.Fatalf("%s %s dial %s: %v", tag, tc.name, tc.addr, err)
-			}
-			buf := make([]byte, 512)
-			var echoed bool
-			for attempt := range 12 {
-				_ = c.SetDeadline(time.Now().Add(1500 * time.Millisecond))
-				if _, err := c.Write(want); err != nil {
-					t.Fatalf("%s %s write: %v", tag, tc.name, err)
-				}
-				n, err := c.Read(buf)
-				if err == nil && bytes.Equal(buf[:n], want) {
-					echoed = true
-					break
-				}
-				if attempt == 11 {
-					c.Close()
-					t.Fatalf("%s %s echo failed after retries: err=%v", tag, tc.name, err)
-				}
-			}
-			c.Close()
-			if !echoed {
-				t.Fatalf("%s %s did not echo", tag, tc.name)
-			}
-		}
-
-		// Real kernel TCP echo over IPv4 and IPv6 (verifying SYN/ACK, MSS clamping, and multi-segment stream).
-		for _, tc := range []struct {
-			name    string
-			network string
-			addr    string
-		}{
-			{"tcp4", "tcp4", net.JoinHostPort(cfg.PeerMeshIPv4, "19003")},
-			{"tcp6", "tcp6", net.JoinHostPort(cfg.PeerMeshIPv6, "19004")},
-		} {
-			dialer := net.Dialer{Timeout: 8 * time.Second}
-			conn, err := dialer.DialContext(ctx, tc.network, tc.addr)
-			if err != nil {
-				t.Fatalf("%s %s dial %s: %v", tag, tc.name, tc.addr, err)
-			}
-			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-			payload := bytes.Repeat([]byte(fmt.Sprintf("ivmesh-tcp-%s-%s|", tag, tc.name)), 160) // ~4 KiB multi-segment
-			errCh := make(chan error, 1)
-			go func() {
-				_, wErr := conn.Write(payload)
-				if tcpConn, ok := conn.(*net.TCPConn); ok {
-					_ = tcpConn.CloseWrite()
-				}
-				errCh <- wErr
-			}()
-			got, rErr := io.ReadAll(conn)
-			wErr := <-errCh
-			conn.Close()
-			if wErr != nil && !errors.Is(wErr, io.EOF) {
-				t.Fatalf("%s %s write: %v", tag, tc.name, wErr)
-			}
-			if rErr != nil {
-				t.Fatalf("%s %s read: %v", tag, tc.name, rErr)
-			}
-			if !bytes.Equal(got, payload) {
-				t.Fatalf("%s %s echo mismatch: got %d bytes, want %d", tag, tc.name, len(got), len(payload))
-			}
-		}
+		verifyNetnsUDPEcho(t, tag, "udp4", net.JoinHostPort(cfg.PeerMeshIPv4, "19001"))
+		verifyNetnsUDPEcho(t, tag, "udp6", net.JoinHostPort(cfg.PeerMeshIPv6, "19002"))
+		verifyNetnsTCPEcho(t, ctx, tag, "tcp4", net.JoinHostPort(cfg.PeerMeshIPv4, "19003"))
+		verifyNetnsTCPEcho(t, ctx, tag, "tcp6", net.JoinHostPort(cfg.PeerMeshIPv6, "19004"))
 	}
 
 	verifyTrafficRound("clean")

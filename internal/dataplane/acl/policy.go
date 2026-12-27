@@ -125,22 +125,19 @@ func compileSelector(raw string) (compiledSelector, error) {
 	if s == "*" || strings.EqualFold(s, "any") {
 		return compiledSelector{kind: selAny}, nil
 	}
-	if strings.HasPrefix(s, "tag:") {
-		name := strings.TrimPrefix(s, "tag:")
+	if name, ok := strings.CutPrefix(s, "tag:"); ok {
 		if name == "" {
 			return compiledSelector{}, fmt.Errorf("acl: empty tag selector %q", raw)
 		}
 		return compiledSelector{kind: selTag, value: "tag:" + name}, nil
 	}
-	if strings.HasPrefix(s, "zone:") {
-		name := strings.TrimPrefix(s, "zone:")
+	if name, ok := strings.CutPrefix(s, "zone:"); ok {
 		if name == "" {
 			return compiledSelector{}, fmt.Errorf("acl: empty zone selector %q", raw)
 		}
 		return compiledSelector{kind: selZone, value: "zone:" + name}, nil
 	}
-	if strings.HasPrefix(s, "node:") {
-		id := strings.TrimPrefix(s, "node:")
+	if id, ok := strings.CutPrefix(s, "node:"); ok {
 		if id == "" {
 			return compiledSelector{}, fmt.Errorf("acl: empty node selector %q", raw)
 		}
@@ -167,34 +164,44 @@ func (s compiledSelector) matches(p Principal) bool {
 	case selAny:
 		return true
 	case selTag:
-		// Interop Zone principals have NodeID tags stripped and cannot match tag selectors.
-		if p.Zone != "" {
-			return false
-		}
-		for _, t := range p.Tags {
-			if normalizeTag(t) == s.value {
-				return true
-			}
-		}
-		return false
+		return s.matchesTag(p)
 	case selZone:
 		return p.Zone != "" && normalizeZone(p.Zone) == s.value
 	case selNode:
 		return p.Zone == "" && p.NodeID != "" && p.NodeID == s.value
 	case selPrefix:
-		if p.IP.IsValid() && s.prefix.Contains(p.IP.Unmap()) {
-			return true
-		}
-		if p.SubnetSelector != "" {
-			if subPfx, err := netip.ParsePrefix(p.SubnetSelector); err == nil {
-				subPfx = subPfx.Masked()
-				return s.prefix.Bits() <= subPfx.Bits() && s.prefix.Contains(subPfx.Addr())
-			}
-		}
-		return false
+		return s.matchesPrefix(p)
 	default:
 		return false
 	}
+}
+
+func (s compiledSelector) matchesTag(p Principal) bool {
+	// Interop Zone principals have NodeID tags stripped and cannot match tag selectors.
+	if p.Zone != "" {
+		return false
+	}
+	for _, t := range p.Tags {
+		if normalizeTag(t) == s.value {
+			return true
+		}
+	}
+	return false
+}
+
+func (s compiledSelector) matchesPrefix(p Principal) bool {
+	if p.IP.IsValid() && s.prefix.Contains(p.IP.Unmap()) {
+		return true
+	}
+	if p.SubnetSelector == "" {
+		return false
+	}
+	subPfx, err := netip.ParsePrefix(p.SubnetSelector)
+	if err != nil {
+		return false
+	}
+	subPfx = subPfx.Masked()
+	return s.prefix.Bits() <= subPfx.Bits() && s.prefix.Contains(subPfx.Addr())
 }
 
 func normalizeTag(t string) string {
@@ -354,45 +361,9 @@ func Compile(spec PolicySpec) (*CompiledPolicy, error) {
 		defaultAction: spec.DefaultAction,
 	}
 	for idx, r := range spec.Rules {
-		if len(r.Src) == 0 {
-			return nil, fmt.Errorf("acl: rule %d (%q) missing src selectors", idx, r.ID)
-		}
-		if len(r.Dst) == 0 {
-			return nil, fmt.Errorf("acl: rule %d (%q) missing dst selectors", idx, r.ID)
-		}
-		pf, err := compileProto(r.Proto)
+		cr, err := compileRule(idx, r)
 		if err != nil {
-			return nil, fmt.Errorf("acl: rule %d (%q): %w", idx, r.ID, err)
-		}
-		cr := compiledRule{
-			id:                    r.ID,
-			proto:                 pf,
-			action:                r.Action,
-			allowInteropDowngrade: r.AllowInteropDowngrade,
-		}
-		if cr.id == "" {
-			cr.id = fmt.Sprintf("rule-%d", idx)
-		}
-		for _, s := range r.Src {
-			cs, err := compileSelector(s)
-			if err != nil {
-				return nil, fmt.Errorf("acl: rule %q src: %w", cr.id, err)
-			}
-			cr.src = append(cr.src, cs)
-		}
-		for _, d := range r.Dst {
-			cd, err := compileSelector(d)
-			if err != nil {
-				return nil, fmt.Errorf("acl: rule %q dst: %w", cr.id, err)
-			}
-			cr.dst = append(cr.dst, cd)
-		}
-		for _, p := range r.Ports {
-			pr, err := compilePortRange(p)
-			if err != nil {
-				return nil, fmt.Errorf("acl: rule %q port: %w", cr.id, err)
-			}
-			cr.ports = append(cr.ports, pr)
+			return nil, err
 		}
 		if r.Action == ActionDeny {
 			cp.denyRules = append(cp.denyRules, cr)
@@ -401,6 +372,71 @@ func Compile(spec PolicySpec) (*CompiledPolicy, error) {
 		}
 	}
 	return cp, nil
+}
+
+func compileRule(idx int, r RuleSpec) (compiledRule, error) {
+	if len(r.Src) == 0 {
+		return compiledRule{}, fmt.Errorf("acl: rule %d (%q) missing src selectors", idx, r.ID)
+	}
+	if len(r.Dst) == 0 {
+		return compiledRule{}, fmt.Errorf("acl: rule %d (%q) missing dst selectors", idx, r.ID)
+	}
+	pf, err := compileProto(r.Proto)
+	if err != nil {
+		return compiledRule{}, fmt.Errorf("acl: rule %d (%q): %w", idx, r.ID, err)
+	}
+	ruleID := r.ID
+	if ruleID == "" {
+		ruleID = fmt.Sprintf("rule-%d", idx)
+	}
+	src, err := compileSelectorList(ruleID, "src", r.Src)
+	if err != nil {
+		return compiledRule{}, err
+	}
+	dst, err := compileSelectorList(ruleID, "dst", r.Dst)
+	if err != nil {
+		return compiledRule{}, err
+	}
+	ports, err := compilePortRangeList(ruleID, r.Ports)
+	if err != nil {
+		return compiledRule{}, err
+	}
+	return compiledRule{
+		id:                    ruleID,
+		src:                   src,
+		dst:                   dst,
+		proto:                 pf,
+		ports:                 ports,
+		action:                r.Action,
+		allowInteropDowngrade: r.AllowInteropDowngrade,
+	}, nil
+}
+
+func compileSelectorList(ruleID, side string, raw []string) ([]compiledSelector, error) {
+	out := make([]compiledSelector, 0, len(raw))
+	for _, s := range raw {
+		cs, err := compileSelector(s)
+		if err != nil {
+			return nil, fmt.Errorf("acl: rule %q %s: %w", ruleID, side, err)
+		}
+		out = append(out, cs)
+	}
+	return out, nil
+}
+
+func compilePortRangeList(ruleID string, raw []string) ([]portRange, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]portRange, 0, len(raw))
+	for _, p := range raw {
+		pr, err := compilePortRange(p)
+		if err != nil {
+			return nil, fmt.Errorf("acl: rule %q port: %w", ruleID, err)
+		}
+		out = append(out, pr)
+	}
+	return out, nil
 }
 
 // DefaultDenyPolicy returns an empty fail-closed policy (defaultAction: deny).
@@ -549,44 +585,58 @@ func parseAssertionTarget(raw string) (Principal, uint16, error) {
 	if s == "" {
 		return Principal{}, 0, fmt.Errorf("empty target")
 	}
-	// Bracketed IPv6 host:port
 	if strings.HasPrefix(s, "[") {
-		if ap, err := netip.ParseAddrPort(s); err == nil {
-			return Principal{IP: ap.Addr().Unmap()}, ap.Port(), nil
+		ap, err := netip.ParseAddrPort(s)
+		if err != nil {
+			return Principal{}, 0, fmt.Errorf("invalid bracketed target %q", raw)
 		}
-		return Principal{}, 0, fmt.Errorf("invalid bracketed target %q", raw)
+		return Principal{IP: ap.Addr().Unmap()}, ap.Port(), nil
 	}
-	// Check tag:/zone:/node: prefixed targets with optional trailing :port.
-	for _, prefix := range []string{"tag:", "zone:", "node:"} {
-		if strings.HasPrefix(s, prefix) {
-			rest := strings.TrimPrefix(s, prefix)
-			if name, portStr, hasPort := strings.Cut(rest, ":"); hasPort {
-				port, err := strconv.ParseUint(portStr, 10, 16)
-				if err != nil {
-					return Principal{}, 0, fmt.Errorf("invalid port in %q: %w", raw, err)
-				}
-				p, err := parseAssertionPrincipal(prefix + name)
-				return p, uint16(port), err
-			}
-			p, err := parseAssertionPrincipal(s)
-			return p, 0, err
-		}
+	if p, port, matched, err := parsePrefixedAssertionTarget(raw, s); matched {
+		return p, port, err
 	}
-	// IPv4:port
 	if ap, err := netip.ParseAddrPort(s); err == nil {
 		return Principal{IP: ap.Addr().Unmap()}, ap.Port(), nil
 	}
-	// CIDR:port (e.g. 10.42.0.0/16:443)
-	if idx := strings.LastIndexByte(s, ':'); idx > 0 && strings.Contains(s[:idx], "/") {
-		if pfx, err := netip.ParsePrefix(s[:idx]); err == nil {
-			port, err := strconv.ParseUint(s[idx+1:], 10, 16)
-			if err != nil {
-				return Principal{}, 0, fmt.Errorf("invalid port in %q: %w", raw, err)
-			}
-			m := pfx.Masked()
-			return Principal{IP: m.Addr(), SubnetSelector: m.String()}, uint16(port), nil
-		}
+	if p, port, matched, err := parseCIDRPortTarget(raw, s); matched {
+		return p, port, err
 	}
 	p, err := parseAssertionPrincipal(s)
 	return p, 0, err
+}
+
+func parsePrefixedAssertionTarget(raw, s string) (Principal, uint16, bool, error) {
+	for _, prefix := range []string{"tag:", "zone:", "node:"} {
+		rest, ok := strings.CutPrefix(s, prefix)
+		if !ok {
+			continue
+		}
+		if name, portStr, hasPort := strings.Cut(rest, ":"); hasPort {
+			port, err := strconv.ParseUint(portStr, 10, 16)
+			if err != nil {
+				return Principal{}, 0, true, fmt.Errorf("invalid port in %q: %w", raw, err)
+			}
+			p, err := parseAssertionPrincipal(prefix + name)
+			return p, uint16(port), true, err
+		}
+		p, err := parseAssertionPrincipal(s)
+		return p, 0, true, err
+	}
+	return Principal{}, 0, false, nil
+}
+
+func parseCIDRPortTarget(raw, s string) (Principal, uint16, bool, error) {
+	idx := strings.LastIndexByte(s, ':')
+	if idx <= 0 || !strings.Contains(s[:idx], "/") {
+		return Principal{}, 0, false, nil
+	}
+	if pfx, err := netip.ParsePrefix(s[:idx]); err == nil {
+		port, err := strconv.ParseUint(s[idx+1:], 10, 16)
+		if err != nil {
+			return Principal{}, 0, true, fmt.Errorf("invalid port in %q: %w", raw, err)
+		}
+		m := pfx.Masked()
+		return Principal{IP: m.Addr(), SubnetSelector: m.String()}, uint16(port), true, nil
+	}
+	return Principal{}, 0, false, nil
 }

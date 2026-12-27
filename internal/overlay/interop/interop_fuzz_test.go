@@ -115,109 +115,110 @@ func FuzzMigrateHuJSONAndProxyParser(f *testing.F) {
 	})
 
 	f.Fuzz(func(t *testing.T, hujson []byte, httpReq []byte, socksStream []byte) {
-		// 1. HuJSON comment/comma stripper and Tailscale/NetBird migrations must never panic
-		// and must fail closed on invalid actions, malformed syntax, or invalid manifests.
-		_, _ = StripHuJSON(hujson)
-
-		if res, err := MigrateTailscale("ops", hujson); err == nil {
-			if res == nil || res.Policy == nil || res.NodeConfig == nil {
-				t.Fatalf("MigrateTailscale returned nil result without error")
-			}
-			if err := config.ValidateMeshPolicy(res.Policy); err != nil {
-				t.Fatalf("MigrateTailscale produced invalid MeshPolicy: %v", err)
-			}
-		}
-
-		if res, err := MigrateNetBird("corp", hujson); err == nil {
-			if res == nil || res.Policy == nil || res.NodeConfig == nil {
-				t.Fatalf("MigrateNetBird returned nil result without error")
-			}
-			if err := config.ValidateMeshPolicy(res.Policy); err != nil {
-				t.Fatalf("MigrateNetBird produced invalid MeshPolicy: %v", err)
-			}
-		}
-
-		// Also fuzz legacy status JSON parsers.
-		_, _, _ = ParseTailscaleStatusJSON(hujson)
-		_, _, _ = ParseNetBirdStatusJSON(hujson)
-
-		// 2. HTTP CONNECT parser and auth/ACL enforcement (fail-closed).
-		dialedHTTP := false
-		carrierHTTP, err := NewProxyCarrier(ProxyCarrierConfig{
-			AuthToken:    authToken,
-			AllowedHosts: map[string]bool{"93.184.216.34": true},
-			EgressFilter: sharedEgressFilter,
-			Resolver: func(_ context.Context, _ string) ([]netip.Addr, error) {
-				// Always resolve non-literal hostnames to cloud IMDS to verify SSRF rejection.
-				return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
-			},
-			DialCarrier: func(_ context.Context, _, _ string) (net.Conn, error) {
-				dialedHTTP = true
-				return nil, errors.New("fuzz-stub-dial")
-			},
-		})
-		if err != nil {
-			t.Fatalf("NewProxyCarrier: %v", err)
-		}
-
-		_ = carrierHTTP.checkHTTPProxyAuth(string(httpReq))
-		if req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(httpReq))); err == nil {
-			rec := httptest.NewRecorder()
-			carrierHTTP.ServeHTTP(rec, req)
-			if dialedHTTP {
-				// DialCarrier may only be reached for authenticated CONNECT to allowlisted public IP.
-				if req.Method != http.MethodConnect {
-					t.Fatalf("HTTP proxy dialed on non-CONNECT method %q", req.Method)
-				}
-				if !carrierHTTP.checkHTTPProxyAuth(req.Header.Get("Proxy-Authorization")) {
-					t.Fatalf("HTTP proxy dialed without valid Proxy-Authorization")
-				}
-			}
-		}
-
-		// 3. SOCKS5 byte-stream parser (fail-closed).
-		dialedSOCKS := false
-		carrierSOCKS, err := NewProxyCarrier(ProxyCarrierConfig{
-			AuthToken:    authToken,
-			AllowedHosts: map[string]bool{"93.184.216.34": true},
-			EgressFilter: sharedEgressFilter,
-			Resolver: func(_ context.Context, _ string) ([]netip.Addr, error) {
-				return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
-			},
-			DialCarrier: func(_ context.Context, _, _ string) (net.Conn, error) {
-				dialedSOCKS = true
-				return nil, errors.New("fuzz-stub-dial")
-			},
-		})
-		if err != nil {
-			t.Fatalf("NewProxyCarrier(socks): %v", err)
-		}
-
-		mc := newFuzzMemConn(socksStream)
-		carrierSOCKS.handleSOCKS5Conn(context.Background(), mc)
-		if dialedSOCKS && !bytes.Contains(socksStream, []byte(authToken)) {
-			t.Fatalf("SOCKS5 proxy dialed without auth token present in stream")
-		}
-
-		// 4. Empty Policy + empty AllowedHosts must ALWAYS fail closed (never dial).
-		dialedClosed := false
-		closedCarrier, err := NewProxyCarrier(ProxyCarrierConfig{
-			AuthToken:    authToken,
-			EgressFilter: sharedEgressFilter,
-			Resolver: func(_ context.Context, _ string) ([]netip.Addr, error) {
-				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
-			},
-			DialCarrier: func(_ context.Context, _, _ string) (net.Conn, error) {
-				dialedClosed = true
-				return nil, errors.New("must-not-dial")
-			},
-		})
-		if err != nil {
-			t.Fatalf("NewProxyCarrier(closed): %v", err)
-		}
-		closedCarrier.handleSOCKS5Conn(context.Background(), newFuzzMemConn(socksStream))
-		if dialedClosed {
-			t.Fatalf("fail-closed ProxyCarrier dialed with neither Policy nor AllowedHosts")
-		}
+		fuzzCheckMigrations(t, hujson)
+		fuzzCheckHTTPProxy(t, authToken, sharedEgressFilter, httpReq)
+		fuzzCheckSOCKS5Proxy(t, authToken, sharedEgressFilter, socksStream)
 	})
+}
+
+func fuzzCheckMigrations(t *testing.T, hujson []byte) {
+	t.Helper()
+	_, _ = StripHuJSON(hujson)
+	if res, err := MigrateTailscale("ops", hujson); err == nil {
+		if res == nil || res.Policy == nil || res.NodeConfig == nil {
+			t.Fatalf("MigrateTailscale returned nil result without error")
+		}
+		if err := config.ValidateMeshPolicy(res.Policy); err != nil {
+			t.Fatalf("MigrateTailscale produced invalid MeshPolicy: %v", err)
+		}
+	}
+	if res, err := MigrateNetBird("corp", hujson); err == nil {
+		if res == nil || res.Policy == nil || res.NodeConfig == nil {
+			t.Fatalf("MigrateNetBird returned nil result without error")
+		}
+		if err := config.ValidateMeshPolicy(res.Policy); err != nil {
+			t.Fatalf("MigrateNetBird produced invalid MeshPolicy: %v", err)
+		}
+	}
+	_, _, _ = ParseTailscaleStatusJSON(hujson)
+	_, _, _ = ParseNetBirdStatusJSON(hujson)
+}
+
+func fuzzCheckHTTPProxy(t *testing.T, authToken string, ef *routing.EgressFilter, httpReq []byte) {
+	t.Helper()
+	dialedHTTP := false
+	carrierHTTP, err := NewProxyCarrier(ProxyCarrierConfig{
+		AuthToken:    authToken,
+		AllowedHosts: map[string]bool{"93.184.216.34": true},
+		EgressFilter: ef,
+		Resolver: func(_ context.Context, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+		},
+		DialCarrier: func(_ context.Context, _, _ string) (net.Conn, error) {
+			dialedHTTP = true
+			return nil, errors.New("fuzz-stub-dial")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewProxyCarrier: %v", err)
+	}
+	_ = carrierHTTP.checkHTTPProxyAuth(string(httpReq))
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(httpReq)))
+	if err != nil {
+		return
+	}
+	carrierHTTP.ServeHTTP(httptest.NewRecorder(), req)
+	if !dialedHTTP {
+		return
+	}
+	if req.Method != http.MethodConnect {
+		t.Fatalf("HTTP proxy dialed on non-CONNECT method %q", req.Method)
+	}
+	if !carrierHTTP.checkHTTPProxyAuth(req.Header.Get("Proxy-Authorization")) {
+		t.Fatalf("HTTP proxy dialed without valid Proxy-Authorization")
+	}
+}
+
+func fuzzCheckSOCKS5Proxy(t *testing.T, authToken string, ef *routing.EgressFilter, socksStream []byte) {
+	t.Helper()
+	dialedSOCKS := false
+	carrierSOCKS, err := NewProxyCarrier(ProxyCarrierConfig{
+		AuthToken:    authToken,
+		AllowedHosts: map[string]bool{"93.184.216.34": true},
+		EgressFilter: ef,
+		Resolver: func(_ context.Context, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+		},
+		DialCarrier: func(_ context.Context, _, _ string) (net.Conn, error) {
+			dialedSOCKS = true
+			return nil, errors.New("fuzz-stub-dial")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewProxyCarrier(socks): %v", err)
+	}
+	carrierSOCKS.handleSOCKS5Conn(context.Background(), newFuzzMemConn(socksStream))
+	if dialedSOCKS && !bytes.Contains(socksStream, []byte(authToken)) {
+		t.Fatalf("SOCKS5 proxy dialed without auth token present in stream")
+	}
+
+	dialedClosed := false
+	closedCarrier, err := NewProxyCarrier(ProxyCarrierConfig{
+		AuthToken:    authToken,
+		EgressFilter: ef,
+		Resolver: func(_ context.Context, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+		DialCarrier: func(_ context.Context, _, _ string) (net.Conn, error) {
+			dialedClosed = true
+			return nil, errors.New("must-not-dial")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewProxyCarrier(closed): %v", err)
+	}
+	closedCarrier.handleSOCKS5Conn(context.Background(), newFuzzMemConn(socksStream))
+	if dialedClosed {
+		t.Fatalf("fail-closed ProxyCarrier dialed with neither Policy nor AllowedHosts")
+	}
 }

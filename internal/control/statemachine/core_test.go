@@ -12,7 +12,7 @@ import (
 func TestCowBTreeOrder32CRUDAndSnapshotIsolation(t *testing.T) {
 	tr := NewCowBTree[ShardKey, int](CompareShardKey)
 	const n = 500
-	for i := 0; i < n; i++ {
+	for i := range n {
 		k := MakeShardKey(DomainNodes, 1, uint16(i))
 		if _, replaced := tr.Set(k, i); replaced {
 			t.Fatalf("unexpected replace for %d", i)
@@ -34,7 +34,7 @@ func TestCowBTreeOrder32CRUDAndSnapshotIsolation(t *testing.T) {
 	if snap.Len() != n {
 		t.Fatalf("snapshot len=%d want %d", snap.Len(), n)
 	}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		k := MakeShardKey(DomainNodes, 1, uint16(i))
 		v, ok := snap.Get(k)
 		if !ok || v != i {
@@ -67,6 +67,13 @@ func TestExtendibleDirSplitAndLUT(t *testing.T) {
 	if dir.LUTSize() != 1 || dir.Lookup(0xFFFF) != 0 {
 		t.Fatalf("bad initial dir")
 	}
+	assertInitialDirSplit(t, dir)
+	assertDirSplitToMaxDepth(t, dir)
+	assertDirRebuildMatches(t, dir)
+}
+
+func assertInitialDirSplit(t *testing.T, dir *ExtendibleDir) {
+	t.Helper()
 	sib, d, err := dir.Split(0)
 	if err != nil || sib != 1 || d != 1 || dir.LUTSize() != 2 {
 		t.Fatalf("split0: sib=%d d=%d lut=%d err=%v", sib, d, dir.LUTSize(), err)
@@ -74,6 +81,10 @@ func TestExtendibleDirSplitAndLUT(t *testing.T) {
 	if dir.Lookup(0) != 0 || dir.Lookup(1) != 1 || dir.Lookup(2) != 0 || dir.Lookup(3) != 1 {
 		t.Fatalf("unexpected LSB-first lookup after depth 1")
 	}
+}
+
+func assertDirSplitToMaxDepth(t *testing.T, dir *ExtendibleDir) {
+	t.Helper()
 	// Split down to maxDepth == 16 along bucket 0 to verify uint32(1)<<16 shift safety.
 	for step := 1; step < MaxExtendibleDepth; step++ {
 		sib, d, err := dir.Split(0)
@@ -91,6 +102,10 @@ func TestExtendibleDirSplitAndLUT(t *testing.T) {
 	if _, _, err := dir.Split(0); err != ErrExtendibleDepthMax {
 		t.Fatalf("expected ErrExtendibleDepthMax, got %v", err)
 	}
+}
+
+func assertDirRebuildMatches(t *testing.T, dir *ExtendibleDir) {
+	t.Helper()
 	depths := dir.SortedDepths()
 	rebuilt, err := NewExtendibleDirFromDepths(depths)
 	if err != nil {
@@ -99,7 +114,7 @@ func TestExtendibleDirSplitAndLUT(t *testing.T) {
 	if rebuilt.LUTSize() != dir.LUTSize() || rebuilt.BucketCount() != dir.BucketCount() {
 		t.Fatalf("rebuilt mismatch")
 	}
-	for i := 0; i < 65536; i++ {
+	for i := range 65536 {
 		if rebuilt.Lookup(uint16(i)) != dir.Lookup(uint16(i)) {
 			t.Fatalf("LUT mismatch at %d", i)
 		}
@@ -188,12 +203,14 @@ func TestDeltaChainEvictionAndReset(t *testing.T) {
 		t.Fatal("expected rev 1 to be evicted")
 	}
 	cur := dc.Cursor()
+	started := make(chan struct{})
 	done := make(chan DeltaResult, 1)
 	go func() {
+		close(started)
 		_, _, s := NextDelta(cur, nil)
 		done <- s
 	}()
-	time.Sleep(10 * time.Millisecond)
+	<-started
 	dc.Reset()
 	if got := <-done; got != DeltaReset {
 		t.Fatalf("expected DeltaReset, got %d", got)

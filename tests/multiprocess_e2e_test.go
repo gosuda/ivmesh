@@ -103,6 +103,11 @@ func startManagedProcess(t *testing.T, name, binPath string, args []string, extr
 			default:
 			}
 		}
+		if err := sc.Err(); err != nil {
+			mp.mu.Lock()
+			fmt.Fprintf(&mp.logs, "scanner error: %v\n", err)
+			mp.mu.Unlock()
+		}
 	}
 	readWG.Add(2)
 	go readStream(stdoutPipe)
@@ -177,6 +182,24 @@ type controlReplicaEndpoints struct {
 	adminAddr string
 }
 
+const e2eClusterAdminSecret = "e2e-cluster-admin-secret-cat5"
+
+func parseControlListenerLine(line string, ep *controlReplicaEndpoints) {
+	var rec struct {
+		Msg  string `json:"msg"`
+		Addr string `json:"addr"`
+	}
+	if err := json.Unmarshal([]byte(line), &rec); err != nil {
+		return
+	}
+	switch rec.Msg {
+	case "starting node control listener":
+		ep.nodeAddr = rec.Addr
+	case "starting admin webui listener":
+		ep.adminAddr = rec.Addr
+	}
+}
+
 func waitControlReplicaReady(t *testing.T, mp *managedProcess, timeout time.Duration) controlReplicaEndpoints {
 	t.Helper()
 	deadline := time.After(timeout)
@@ -184,19 +207,7 @@ func waitControlReplicaReady(t *testing.T, mp *managedProcess, timeout time.Dura
 	for ep.nodeAddr == "" || ep.adminAddr == "" {
 		select {
 		case line := <-mp.lines:
-			var rec struct {
-				Msg  string `json:"msg"`
-				Addr string `json:"addr"`
-			}
-			if err := json.Unmarshal([]byte(line), &rec); err != nil {
-				continue
-			}
-			switch rec.Msg {
-			case "starting node control listener":
-				ep.nodeAddr = rec.Addr
-			case "starting admin webui listener":
-				ep.adminAddr = rec.Addr
-			}
+			parseControlListenerLine(line, &ep)
 		case err := <-mp.done:
 			t.Fatalf("%s exited before listeners were ready: %v\nlogs:\n%s", mp.name, err, mp.logSnapshot())
 		case <-deadline:
@@ -207,22 +218,8 @@ func waitControlReplicaReady(t *testing.T, mp *managedProcess, timeout time.Dura
 	return ep
 }
 
-func verifyControlReplicaHTTPAndRPC(t *testing.T, label string, ep controlReplicaEndpoints, adminSecret string) {
+func verifyControlReplicaAdminPublicHTTP(t *testing.T, label string, client *http.Client, baseURL string) {
 	t.Helper()
-	baseURL := "http://" + ep.adminAddr
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		t.Fatalf("%s cookiejar: %v", label, err)
-	}
-	client := &http.Client{
-		Jar:     jar,
-		Timeout: 5 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-
-	// 1. Health endpoint.
 	resp, err := client.Get(baseURL + "/api/v1/health")
 	if err != nil {
 		t.Fatalf("%s GET /api/v1/health: %v", label, err)
@@ -233,7 +230,6 @@ func verifyControlReplicaHTTPAndRPC(t *testing.T, label string, ep controlReplic
 		t.Fatalf("%s /api/v1/health = %d %q", label, resp.StatusCode, string(body))
 	}
 
-	// 2. Root page headers and favicon 204.
 	rootResp, err := client.Get(baseURL + "/")
 	if err != nil {
 		t.Fatalf("%s GET /: %v", label, err)
@@ -257,27 +253,27 @@ func verifyControlReplicaHTTPAndRPC(t *testing.T, label string, ep controlReplic
 	if favResp.StatusCode != http.StatusNoContent {
 		t.Fatalf("%s GET /favicon.ico = %d, want 204", label, favResp.StatusCode)
 	}
+}
 
-	// 3. Unauthenticated overview and bogus nonce auth must fail closed (401).
-	unauthResp, err := client.Get(baseURL + "/api/v1/overview")
-	if err != nil {
-		t.Fatalf("%s GET /api/v1/overview (unauth): %v", label, err)
-	}
-	unauthResp.Body.Close()
-	if unauthResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("%s unauthenticated /api/v1/overview = %d, want 401", label, unauthResp.StatusCode)
+func verifyControlReplicaUnauthAndBadLogin(t *testing.T, label string, client *http.Client, baseURL string) {
+	t.Helper()
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"unauthenticated /api/v1/overview", "/api/v1/overview"},
+		{"invalid /auth/nonce", "/auth/nonce?nonce=invalid-test-nonce"},
+	} {
+		r, err := client.Get(baseURL + tc.path)
+		if err != nil {
+			t.Fatalf("%s GET %s: %v", label, tc.path, err)
+		}
+		r.Body.Close()
+		if r.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s %s = %d, want 401", label, tc.name, r.StatusCode)
+		}
 	}
 
-	badNonceResp, err := client.Get(baseURL + "/auth/nonce?nonce=invalid-test-nonce")
-	if err != nil {
-		t.Fatalf("%s GET /auth/nonce (invalid): %v", label, err)
-	}
-	badNonceResp.Body.Close()
-	if badNonceResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("%s invalid /auth/nonce = %d, want 401", label, badNonceResp.StatusCode)
-	}
-
-	// 4. Wrong admin secret fails with 401; valid secret issues HttpOnly SameSite=Strict cookie.
 	badLoginReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/login", strings.NewReader("wrong-secret"))
 	badLoginReq.Header.Set("Origin", baseURL)
 	badLoginResp, err := client.Do(badLoginReq)
@@ -288,8 +284,13 @@ func verifyControlReplicaHTTPAndRPC(t *testing.T, label string, ep controlReplic
 	if badLoginResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("%s wrong secret login = %d, want 401", label, badLoginResp.StatusCode)
 	}
+}
 
-	loginReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/login", strings.NewReader(adminSecret))
+func verifyControlReplicaAdminAuthHTTP(t *testing.T, label string, client *http.Client, baseURL string) {
+	t.Helper()
+	verifyControlReplicaUnauthAndBadLogin(t, label, client, baseURL)
+
+	loginReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/login", strings.NewReader(e2eClusterAdminSecret))
 	loginReq.Header.Set("Origin", baseURL)
 	loginResp, err := client.Do(loginReq)
 	if err != nil {
@@ -310,7 +311,6 @@ func verifyControlReplicaHTTPAndRPC(t *testing.T, label string, ep controlReplic
 		t.Fatalf("%s login did not set HttpOnly SameSite=Strict ivmesh_admin_session cookie", label)
 	}
 
-	// 5. Authenticated overview returns valid cluster status JSON.
 	ovResp, err := client.Get(baseURL + "/api/v1/overview")
 	if err != nil {
 		t.Fatalf("%s GET /api/v1/overview (auth): %v", label, err)
@@ -328,8 +328,10 @@ func verifyControlReplicaHTTPAndRPC(t *testing.T, label string, ep controlReplic
 	if err := json.Unmarshal(ovBody, &ov); err != nil || ov.Cluster.Status == "" {
 		t.Fatalf("%s invalid overview JSON: err=%v body=%s", label, err, string(ovBody))
 	}
+}
 
-	// 6. Real Cat-5 ControlAuthService.Handshake (ENROLL mode) over Node Control ConnectRPC listener.
+func verifyControlReplicaHandshakeRPC(t *testing.T, label, nodeAddr string) {
+	t.Helper()
 	suite, err := kem.Lookup(kem.SuiteP521MLKEM1024, false)
 	if err != nil {
 		t.Fatalf("kem.Lookup: %v", err)
@@ -346,7 +348,7 @@ func verifyControlReplicaHTTPAndRPC(t *testing.T, label string, ep controlReplic
 
 	rpcClient := connect.NewClient[v1alpha1.ControlHandshakeRequest, v1alpha1.ControlHandshakeResponse](
 		&http.Client{Timeout: 5 * time.Second},
-		"http://"+ep.nodeAddr+v1alpha1.ProcedureControlAuthHandshake,
+		"http://"+nodeAddr+v1alpha1.ProcedureControlAuthHandshake,
 		connect.WithCodec(v1alpha1.VTProtoCodec{}),
 	)
 	hsResp, err := rpcClient.CallUnary(context.Background(), connect.NewRequest(&v1alpha1.ControlHandshakeRequest{
@@ -371,6 +373,25 @@ func verifyControlReplicaHTTPAndRPC(t *testing.T, label string, ep controlReplic
 	}
 	clear(ssC)
 	clear(ssPQ)
+}
+
+func verifyControlReplicaHTTPAndRPC(t *testing.T, label string, ep controlReplicaEndpoints) {
+	t.Helper()
+	baseURL := "http://" + ep.adminAddr
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("%s cookiejar: %v", label, err)
+	}
+	client := &http.Client{
+		Jar:     jar,
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	verifyControlReplicaAdminPublicHTTP(t, label, client, baseURL)
+	verifyControlReplicaAdminAuthHTTP(t, label, client, baseURL)
+	verifyControlReplicaHandshakeRPC(t, label, ep.nodeAddr)
 }
 
 func verifySQLiteAuditIntegrity(t *testing.T, dbPath string) {
@@ -418,7 +439,6 @@ func TestE2EMultiProcessControlClusterCrashRecovery(t *testing.T) {
 		t.Fatalf("ivmesh-control version = %q, want %q", got, v1alpha1.APIVersion)
 	}
 
-	const adminSecret = "e2e-cluster-admin-secret-cat5"
 	workDir := t.TempDir()
 
 	busAddrs := make([]string, 3)
@@ -502,22 +522,22 @@ func TestE2EMultiProcessControlClusterCrashRecovery(t *testing.T) {
 			fmt.Sprintf("ivmesh-control-%d", i),
 			ctrlBin,
 			[]string{"serve", "--config", cfgPaths[i]},
-			[]string{"IVMESH_ADMIN_SECRET=" + adminSecret},
+			[]string{"IVMESH_ADMIN_SECRET=" + e2eClusterAdminSecret},
 		)
 		eps[i] = waitControlReplicaReady(t, procs[i], 10*time.Second)
 	}
 
 	// Verify all 3 replicas serve health, Admin WebUI auth, and Cat-5 ConnectRPC.
 	for i := range 3 {
-		verifyControlReplicaHTTPAndRPC(t, fmt.Sprintf("replica-%d-initial", i), eps[i], adminSecret)
+		verifyControlReplicaHTTPAndRPC(t, fmt.Sprintf("replica-%d-initial", i), eps[i])
 	}
 
 	// Crash replica 1 with SIGKILL.
 	procs[1].sigkillAndWait(t, 5*time.Second)
 
 	// Surviving replicas 0 and 2 continue serving cleanly.
-	verifyControlReplicaHTTPAndRPC(t, "replica-0-during-outage", eps[0], adminSecret)
-	verifyControlReplicaHTTPAndRPC(t, "replica-2-during-outage", eps[2], adminSecret)
+	verifyControlReplicaHTTPAndRPC(t, "replica-0-during-outage", eps[0])
+	verifyControlReplicaHTTPAndRPC(t, "replica-2-during-outage", eps[2])
 
 	// Restart replica 1 against its existing on-disk config and SQLite audit DB.
 	procs[1] = startManagedProcess(
@@ -525,10 +545,10 @@ func TestE2EMultiProcessControlClusterCrashRecovery(t *testing.T) {
 		"ivmesh-control-1-restarted",
 		ctrlBin,
 		[]string{"serve", "--config", cfgPaths[1]},
-		[]string{"IVMESH_ADMIN_SECRET=" + adminSecret},
+		[]string{"IVMESH_ADMIN_SECRET=" + e2eClusterAdminSecret},
 	)
 	eps[1] = waitControlReplicaReady(t, procs[1], 10*time.Second)
-	verifyControlReplicaHTTPAndRPC(t, "replica-1-restarted", eps[1], adminSecret)
+	verifyControlReplicaHTTPAndRPC(t, "replica-1-restarted", eps[1])
 
 	// Gracefully shut down all 3 processes on SIGTERM (zero orphans).
 	for i := range 3 {
@@ -608,15 +628,8 @@ func waitTrayLaunchURL(t *testing.T, mp *managedProcess, timeout time.Duration) 
 	}
 }
 
-func TestE2EMultiProcessDaemonCLIAndTray(t *testing.T) {
-	bins := buildE2EBinaries(t, "ivmeshd", "ivmesh", "ivmesh-tray")
-	daemonBin := bins["ivmeshd"]
-	cliBin := bins["ivmesh"]
-	trayBin := bins["ivmesh-tray"]
-
-	sockDir := makeShortSocketDir(t)
-	sockPath := filepath.Join(sockDir, "ivmeshd.sock")
-
+func writeE2ENodeConfig(t *testing.T, sockPath string) string {
+	t.Helper()
 	nodeCfg := &v1alpha1.NodeConfig{
 		ApiVersion: v1alpha1.APIVersion,
 		Kind:       v1alpha1.KindNodeConfig,
@@ -656,18 +669,11 @@ func TestE2EMultiProcessDaemonCLIAndTray(t *testing.T) {
 	if err := os.WriteFile(cfgPath, nodeYAML, 0o600); err != nil {
 		t.Fatalf("write NodeConfig: %v", err)
 	}
+	return cfgPath
+}
 
-	// 1. Spawn real ivmeshd in userspace mode on a temp Unix socket inside a 0700 dir.
-	daemonProc := startManagedProcess(
-		t,
-		"ivmeshd",
-		daemonBin,
-		[]string{"-config", cfgPath, "-socket", sockPath, "-userspace"},
-		nil,
-	)
-	waitUnixSocketReady(t, sockPath, daemonProc, 10*time.Second)
-
-	// Verify 0700 parent directory and strict 0600 socket permissions.
+func verifyUnixSocketPerms(t *testing.T, sockDir, sockPath string) {
+	t.Helper()
 	dirInfo, err := os.Stat(sockDir)
 	if err != nil {
 		t.Fatalf("stat socket dir: %v", err)
@@ -685,20 +691,10 @@ func TestE2EMultiProcessDaemonCLIAndTray(t *testing.T) {
 	if perm := sockInfo.Mode().Perm(); perm != 0o600 {
 		t.Fatalf("socket perm = %#o, want 0600", perm)
 	}
+}
 
-	// 2. Run real ivmesh CLI commands against ivmeshd over peercred.
-	runCLI := func(args ...string) string {
-		t.Helper()
-		full := append([]string{"--socket", sockPath}, args...)
-		cmd := exec.Command(cliBin, full...)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("ivmesh %v failed: %v\noutput:\n%s\ndaemon logs:\n%s",
-				args, err, string(out), daemonProc.logSnapshot())
-		}
-		return string(out)
-	}
-
+func verifyE2ECLIStatus(t *testing.T, runCLI func(...string) string) {
+	t.Helper()
 	statusText := runCLI("status")
 	if !strings.Contains(statusText, "ivmeshd 0.1.0 (userspace=true)") || !strings.Contains(statusText, "mesh=e2e") {
 		t.Fatalf("unexpected ivmesh status output:\n%s", statusText)
@@ -729,6 +725,22 @@ func TestE2EMultiProcessDaemonCLIAndTray(t *testing.T) {
 	if m0.Mesh != "e2e" || err4 != nil || !v4Prefix.Contains(v4Addr) || err6 != nil || !v6Prefix.Contains(v6Addr) {
 		t.Fatalf("unexpected mesh allocation in status --json: %+v", m0)
 	}
+}
+
+func verifyE2ECLICommands(t *testing.T, cliBin, sockPath string, daemonProc *managedProcess) {
+	t.Helper()
+	runCLI := func(args ...string) string {
+		t.Helper()
+		full := append([]string{"--socket", sockPath}, args...)
+		out, err := exec.Command(cliBin, full...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ivmesh %v failed: %v\noutput:\n%s\ndaemon logs:\n%s",
+				args, err, string(out), daemonProc.logSnapshot())
+		}
+		return string(out)
+	}
+
+	verifyE2ECLIStatus(t, runCLI)
 
 	netcheckText := runCLI("netcheck")
 	if !strings.Contains(netcheckText, "VQUIC=true VTLS=true") {
@@ -754,57 +766,10 @@ func TestE2EMultiProcessDaemonCLIAndTray(t *testing.T) {
 	if !strings.Contains(pingOut, "seq=1") || !strings.Contains(pingOut, "seq=2") {
 		t.Fatalf("unexpected ivmesh ping output:\n%s", pingOut)
 	}
+}
 
-	// 3. Spawn real ivmesh-tray with -no-browser wired to ivmeshd's Unix socket.
-	trayProc := startManagedProcess(
-		t,
-		"ivmesh-tray",
-		trayBin,
-		[]string{"-listen", "127.0.0.1:0", "-socket", sockPath, "-no-browser"},
-		nil,
-	)
-	launchURL := waitTrayLaunchURL(t, trayProc, 10*time.Second)
-	parsedLaunch, err := url.Parse(launchURL)
-	if err != nil {
-		t.Fatalf("parse tray launchURL %q: %v", launchURL, err)
-	}
-	trayBase := fmt.Sprintf("%s://%s", parsedLaunch.Scheme, parsedLaunch.Host)
-
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		t.Fatalf("cookiejar: %v", err)
-	}
-	client := &http.Client{
-		Jar:     jar,
-		Timeout: 5 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-
-	// /favicon.ico returns 204 No Content.
-	favResp, err := client.Get(trayBase + "/favicon.ico")
-	if err != nil {
-		t.Fatalf("tray GET /favicon.ico: %v", err)
-	}
-	favResp.Body.Close()
-	if favResp.StatusCode != http.StatusNoContent {
-		t.Fatalf("tray GET /favicon.ico = %d, want 204", favResp.StatusCode)
-	}
-
-	// Unauthenticated /api/status and / return 401.
-	for _, p := range []string{"/", "/api/status"} {
-		r, err := client.Get(trayBase + p)
-		if err != nil {
-			t.Fatalf("tray unauth GET %s: %v", p, err)
-		}
-		r.Body.Close()
-		if r.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("tray unauth GET %s = %d, want 401", p, r.StatusCode)
-		}
-	}
-
-	// Exchange single-use launch nonce for HttpOnly SameSite=Strict session cookie.
+func verifyE2ETrayLaunchNonce(t *testing.T, client *http.Client, launchURL string, noRedirect func(*http.Request, []*http.Request) error) {
+	t.Helper()
 	launchResp, err := client.Get(launchURL)
 	if err != nil {
 		t.Fatalf("tray GET launchURL: %v", err)
@@ -823,13 +788,8 @@ func TestE2EMultiProcessDaemonCLIAndTray(t *testing.T) {
 		t.Fatal("tray launch nonce did not set HttpOnly SameSite=Strict ivmesh_session cookie")
 	}
 
-	// Replaying the single-use launch nonce must fail with 401.
-	replayClient := &http.Client{
-		Timeout: 5 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	replayClient := &http.Client{Timeout: 5 * time.Second, CheckRedirect: noRedirect}
+	defer replayClient.CloseIdleConnections()
 	replayResp, err := replayClient.Get(launchURL)
 	if err != nil {
 		t.Fatalf("tray replay GET launchURL: %v", err)
@@ -838,8 +798,50 @@ func TestE2EMultiProcessDaemonCLIAndTray(t *testing.T) {
 	if replayResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("tray replay GET launchURL = %d, want 401", replayResp.StatusCode)
 	}
+}
 
-	// Authenticated / serves HTML with strict CSP.
+func verifyE2ETrayAuthAndStatus(t *testing.T, launchURL string) {
+	t.Helper()
+	parsedLaunch, err := url.Parse(launchURL)
+	if err != nil {
+		t.Fatalf("parse tray launchURL %q: %v", launchURL, err)
+	}
+	trayBase := fmt.Sprintf("%s://%s", parsedLaunch.Scheme, parsedLaunch.Host)
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookiejar: %v", err)
+	}
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client := &http.Client{Jar: jar, Timeout: 5 * time.Second, CheckRedirect: noRedirect}
+	defer client.CloseIdleConnections()
+
+	favResp, err := client.Get(trayBase + "/favicon.ico")
+	if err != nil {
+		t.Fatalf("tray GET /favicon.ico: %v", err)
+	}
+	favResp.Body.Close()
+	if favResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("tray GET /favicon.ico = %d, want 204", favResp.StatusCode)
+	}
+
+	for _, p := range []string{"/", "/api/status"} {
+		r, err := client.Get(trayBase + p)
+		if err != nil {
+			t.Fatalf("tray unauth GET %s: %v", p, err)
+		}
+		r.Body.Close()
+		if r.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("tray unauth GET %s = %d, want 401", p, r.StatusCode)
+		}
+	}
+
+	verifyE2ETrayLaunchNonce(t, client, launchURL, noRedirect)
+	verifyE2ETrayAuthenticatedEndpoints(t, client, trayBase)
+}
+
+func verifyE2ETrayAuthenticatedEndpoints(t *testing.T, client *http.Client, trayBase string) {
+	t.Helper()
 	idxResp, err := client.Get(trayBase + "/")
 	if err != nil {
 		t.Fatalf("tray auth GET /: %v", err)
@@ -854,7 +856,6 @@ func TestE2EMultiProcessDaemonCLIAndTray(t *testing.T) {
 			idxResp.Header.Get("Content-Security-Policy"), idxResp.Header.Get("X-Frame-Options"))
 	}
 
-	// Authenticated /api/status queries ivmeshd over LocalAPI peercred.
 	stResp, err := client.Get(trayBase + "/api/status")
 	if err != nil {
 		t.Fatalf("tray auth GET /api/status: %v", err)
@@ -875,10 +876,44 @@ func TestE2EMultiProcessDaemonCLIAndTray(t *testing.T) {
 	if !trayStatus.Connected || trayStatus.DaemonVersion != "0.1.0" || trayStatus.MeshCount != 1 {
 		t.Fatalf("unexpected tray /api/status payload: %+v", trayStatus)
 	}
+}
+
+func TestE2EMultiProcessDaemonCLIAndTray(t *testing.T) {
+	bins := buildE2EBinaries(t, "ivmeshd", "ivmesh", "ivmesh-tray")
+	daemonBin := bins["ivmeshd"]
+	cliBin := bins["ivmesh"]
+	trayBin := bins["ivmesh-tray"]
+
+	sockDir := makeShortSocketDir(t)
+	sockPath := filepath.Join(sockDir, "ivmeshd.sock")
+	cfgPath := writeE2ENodeConfig(t, sockPath)
+
+	// 1. Spawn real ivmeshd in userspace mode on a temp Unix socket inside a 0700 dir.
+	daemonProc := startManagedProcess(
+		t,
+		"ivmeshd",
+		daemonBin,
+		[]string{"-config", cfgPath, "-socket", sockPath, "-userspace"},
+		nil,
+	)
+	waitUnixSocketReady(t, sockPath, daemonProc, 10*time.Second)
+	verifyUnixSocketPerms(t, sockDir, sockPath)
+
+	// 2. Run real ivmesh CLI commands against ivmeshd over peercred.
+	verifyE2ECLICommands(t, cliBin, sockPath, daemonProc)
+
+	// 3. Spawn real ivmesh-tray with -no-browser wired to ivmeshd's Unix socket.
+	trayProc := startManagedProcess(
+		t,
+		"ivmesh-tray",
+		trayBin,
+		[]string{"-listen", "127.0.0.1:0", "-socket", sockPath, "-no-browser"},
+		nil,
+	)
+	launchURL := waitTrayLaunchURL(t, trayProc, 10*time.Second)
+	verifyE2ETrayAuthAndStatus(t, launchURL)
 
 	// 4. Clean SIGTERM shutdown of ivmesh-tray and ivmeshd (zero orphan processes).
-	client.CloseIdleConnections()
-	replayClient.CloseIdleConnections()
 	trayProc.sigtermAndWait(t, 10*time.Second)
 	daemonProc.sigtermAndWait(t, 10*time.Second)
 
@@ -887,7 +922,6 @@ func TestE2EMultiProcessDaemonCLIAndTray(t *testing.T) {
 		_ = c.Close()
 		t.Fatal("ivmeshd Unix socket still accepting connections after SIGTERM")
 	} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ECONNREFUSED) {
-		// Acceptable closed socket error variants.
 		_ = err
 	}
 }

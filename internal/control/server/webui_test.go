@@ -23,6 +23,15 @@ func TestAdminWebUISecurityAndEndpoints(t *testing.T) {
 	}
 	h := ui.Handler()
 
+	assertAdminRootAndHostChecks(t, h)
+	sessCookie, csrfCookie := exchangeAdminLaunchNonce(t, h, ui.LaunchNonce())
+	sessCookie, csrfCookie = assertAdminLoginAndOriginChecks(t, h, sessCookie, csrfCookie)
+	assertAdminAuthenticatedEndpoints(t, h, sessCookie, csrfCookie)
+	assertAdminLogoutAndStaticAssets(t, h, sessCookie, csrfCookie)
+}
+
+func assertAdminRootAndHostChecks(t *testing.T, h http.Handler) {
+	t.Helper()
 	// Bad Host must be rejected.
 	badHostReq := httptest.NewRequest(http.MethodGet, "http://evil.example/", nil)
 	badHostRec := httptest.NewRecorder()
@@ -54,19 +63,19 @@ func TestAdminWebUISecurityAndEndpoints(t *testing.T) {
 			t.Fatalf("Admin WebUI HTML missing expected field %q", needle)
 		}
 	}
+}
 
-	// Single-use launch nonce exchange.
-	nonce := ui.LaunchNonce()
+func exchangeAdminLaunchNonce(t *testing.T, h http.Handler, nonce string) (*http.Cookie, *http.Cookie) {
+	t.Helper()
 	nReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8443/auth/nonce?nonce="+nonce, nil)
 	nRec := httptest.NewRecorder()
 	h.ServeHTTP(nRec, nReq)
 	if nRec.Code != http.StatusSeeOther {
 		t.Fatalf("expected 303 on valid nonce, got %d", nRec.Code)
 	}
-	cookies := nRec.Result().Cookies()
 	var hasSession bool
 	var sessCookie, csrfCookie *http.Cookie
-	for _, c := range cookies {
+	for _, c := range nRec.Result().Cookies() {
 		if c.Name == sessionCookieName {
 			hasSession = c.HttpOnly && c.SameSite == http.SameSiteStrictMode
 			sessCookie = c
@@ -85,7 +94,11 @@ func TestAdminWebUISecurityAndEndpoints(t *testing.T) {
 	if nRec2.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on replayed nonce, got %d", nRec2.Code)
 	}
+	return sessCookie, csrfCookie
+}
 
+func assertAdminLoginAndOriginChecks(t *testing.T, h http.Handler, sessCookie, csrfCookie *http.Cookie) (*http.Cookie, *http.Cookie) {
+	t.Helper()
 	// Login without CSRF header must fail when session cookie present.
 	loginBad := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8443/api/v1/login", bytes.NewReader([]byte("super-secret")))
 	loginBad.AddCookie(sessCookie)
@@ -142,7 +155,11 @@ func TestAdminWebUISecurityAndEndpoints(t *testing.T) {
 	if xSiteRec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 on cross-site Sec-Fetch-Site, got %d", xSiteRec.Code)
 	}
+	return sessCookie, csrfCookie
+}
 
+func assertAdminAuthenticatedEndpoints(t *testing.T, h http.Handler, sessCookie, csrfCookie *http.Cookie) {
+	t.Helper()
 	// Overview API must reject unauthenticated requests with 401.
 	ovUnauthReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8443/api/v1/overview", nil)
 	ovUnauthRec := httptest.NewRecorder()
@@ -176,38 +193,29 @@ func TestAdminWebUISecurityAndEndpoints(t *testing.T) {
 		t.Fatalf("expected 403 for unauthenticated preauth creation, got %d", unauthPreRec.Code)
 	}
 
-	authPre := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8443/api/v1/preauth", strings.NewReader(`{"meshId":"mesh-prod-core","tags":"tag:web","secret":"s3cr3t"}`))
-	authPre.AddCookie(sessCookie)
-	authPre.Header.Set(csrfHeaderName, csrfCookie.Value)
-	authPre.Header.Set("Origin", "http://127.0.0.1:8443")
-	authPreRec := httptest.NewRecorder()
-	h.ServeHTTP(authPreRec, authPre)
-	if authPreRec.Code != http.StatusOK {
-		t.Fatalf("expected 200 for authenticated preauth creation, got %d", authPreRec.Code)
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{"preauth", "/api/v1/preauth", `{"meshId":"mesh-prod-core","tags":"tag:web","secret":"s3cr3t"}`},
+		{"oidc", "/api/v1/oidc", `{"issuer":"https://idp.example","clientId":"ivmesh-admin","clientSecret":"oidc-secret"}`},
+		{"approvals", "/api/v1/approvals", `{"nodeId":"nd-9f3a8c12e0b4","approve":true}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8443"+tc.path, strings.NewReader(tc.body))
+		req.AddCookie(sessCookie)
+		req.Header.Set(csrfHeaderName, csrfCookie.Value)
+		req.Header.Set("Origin", "http://127.0.0.1:8443")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for authenticated %s, got %d", tc.name, rec.Code)
+		}
 	}
+}
 
-	// OIDC update and node approval succeed with valid session + CSRF.
-	oidcReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8443/api/v1/oidc", strings.NewReader(`{"issuer":"https://idp.example","clientId":"ivmesh-admin","clientSecret":"oidc-secret"}`))
-	oidcReq.AddCookie(sessCookie)
-	oidcReq.Header.Set(csrfHeaderName, csrfCookie.Value)
-	oidcReq.Header.Set("Origin", "http://127.0.0.1:8443")
-	oidcRec := httptest.NewRecorder()
-	h.ServeHTTP(oidcRec, oidcReq)
-	if oidcRec.Code != http.StatusOK {
-		t.Fatalf("expected 200 for authenticated OIDC update, got %d", oidcRec.Code)
-	}
-
-	approveReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8443/api/v1/approvals", strings.NewReader(`{"nodeId":"nd-9f3a8c12e0b4","approve":true}`))
-	approveReq.AddCookie(sessCookie)
-	approveReq.Header.Set(csrfHeaderName, csrfCookie.Value)
-	approveReq.Header.Set("Origin", "http://127.0.0.1:8443")
-	approveRec := httptest.NewRecorder()
-	h.ServeHTTP(approveRec, approveReq)
-	if approveRec.Code != http.StatusOK {
-		t.Fatalf("expected 200 for authenticated node approval, got %d", approveRec.Code)
-	}
-
-	// Session status reports authenticated, then false after logout.
+func assertAdminLogoutAndStaticAssets(t *testing.T, h http.Handler, sessCookie, csrfCookie *http.Cookie) {
+	t.Helper()
 	sessReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8443/api/v1/session", nil)
 	sessReq.AddCookie(sessCookie)
 	sessRec := httptest.NewRecorder()
@@ -291,7 +299,7 @@ func TestAdminWebUIFailClosedNilLoginCheckAndBoundedSessions(t *testing.T) {
 
 	// Bounded session table never exceeds maxAdminSessions.
 	ui.mu.Lock()
-	for i := 0; i < maxAdminSessions+12; i++ {
+	for range maxAdminSessions + 12 {
 		if _, _, err := ui.createSessionLocked(); err != nil {
 			ui.mu.Unlock()
 			t.Fatalf("createSessionLocked: %v", err)

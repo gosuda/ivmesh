@@ -51,14 +51,14 @@ func (mockLocalService) PairConfirm(_ context.Context, _ *v1alpha1.PairConfirmRe
 	return &v1alpha1.PairConfirmResponse{Ok: true, PskEpoch: 1}, nil
 }
 
-func runCLI(t *testing.T, args ...string) (string, string, error) {
+func runCLI(t *testing.T, args ...string) (string, error) {
 	t.Helper()
 	var outBuf, errBuf bytes.Buffer
 	opts := &cliOptions{stdout: &outBuf, stderr: &errBuf}
 	cmd := newRootCmd(opts)
 	cmd.SetArgs(args)
 	err := cmd.ExecuteContext(context.Background())
-	return outBuf.String(), errBuf.String(), err
+	return outBuf.String(), err
 }
 
 func TestCLIPolicyTestAndMigrateCommands(t *testing.T) {
@@ -100,7 +100,7 @@ spec:
 	if err := os.WriteFile(polFile, []byte(policyYAML), 0o600); err != nil {
 		t.Fatalf("write policy: %v", err)
 	}
-	out, _, err := runCLI(t, "policy", "test", polFile)
+	out, err := runCLI(t, "policy", "test", polFile)
 	if err != nil {
 		t.Fatalf("policy test failed: %v\noutput:\n%s", err, out)
 	}
@@ -108,18 +108,18 @@ spec:
 		t.Fatalf("unexpected policy test output:\n%s", out)
 	}
 
-	// 2. `ivmesh migrate tailscale` and `ivmesh migrate netbird`.
+	// Migrate Tailscale and NetBird policies.
 	tsFile := filepath.Join(dir, "ts.hujson")
 	if err := os.WriteFile(tsFile, []byte(`{"acls": [{"action": "accept", "src": ["tag:api"], "dst": ["tag:pg:5432"],}],}`), 0o600); err != nil {
 		t.Fatalf("write ts: %v", err)
 	}
 	outPol := filepath.Join(dir, "migrated-ts-policy.yaml")
 	outNode := filepath.Join(dir, "migrated-ts-node.yaml")
-	if _, _, err := runCLI(t, "migrate", "tailscale", tsFile, "--mesh", "ops", "--out-policy", outPol, "--out-node", outNode); err != nil {
+	if _, err := runCLI(t, "migrate", "tailscale", tsFile, "--mesh", "ops", "--out-policy", outPol, "--out-node", outNode); err != nil {
 		t.Fatalf("migrate tailscale failed: %v", err)
 	}
-	// Run `ivmesh policy test` directly on the migrated policy file!
-	migOut, _, err := runCLI(t, "policy", "test", outPol)
+	// Run `ivmesh policy test` directly on the migrated policy file.
+	migOut, err := runCLI(t, "policy", "test", outPol)
 	if err != nil || !strings.Contains(migOut, "1/1 assertions passed") {
 		t.Fatalf("migrated tailscale policy test failed: err=%v out=%s", err, migOut)
 	}
@@ -128,7 +128,7 @@ spec:
 	if err := os.WriteFile(nbFile, []byte(`{"policies":[{"name":"p","enabled":true,"rules":[{"name":"r1","action":"accept","protocol":"tcp","ports":["443"],"sources":["web"],"destinations":["api"]}]}]}`), 0o600); err != nil {
 		t.Fatalf("write nb: %v", err)
 	}
-	nbOut, _, err := runCLI(t, "migrate", "netbird", nbFile, "--mesh", "corp")
+	nbOut, err := runCLI(t, "migrate", "netbird", nbFile, "--mesh", "corp")
 	if err != nil || !strings.Contains(nbOut, "apiVersion: ivmesh.gosuda.org/v1alpha1") {
 		t.Fatalf("migrate netbird failed: err=%v out=%s", err, nbOut)
 	}
@@ -154,31 +154,25 @@ func TestCLILocalAPICommandsEndToEnd(t *testing.T) {
 	go func() { _ = srv.Serve(ln) }()
 	defer srv.Close()
 
-	// status (text, --json, --yaml)
-	if out, _, err := runCLI(t, "--socket", sock, "status"); err != nil || !strings.Contains(out, "mesh=ops") {
-		t.Fatalf("status failed: err=%v out=%s", err, out)
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"status", []string{"status"}, "mesh=ops"},
+		{"status-json", []string{"status", "--json"}, `"daemonVersion"`},
+		{"status-yaml", []string{"status", "--yaml"}, "daemonVersion:"},
+		{"up", []string{"up", "--mesh", "ops"}, "mesh ops up"},
+		{"ping", []string{"ping", "10.240.0.5", "--mesh", "ops", "--count", "1"}, "path=direct"},
+		{"netcheck", []string{"netcheck", "--mesh", "ops"}, "VQUIC=true"},
+		{"pair", []string{"pair", "--lan", "--mesh", "ops", "--confirm"}, "pskEpoch=1"},
+		{"down", []string{"down", "--mesh", "ops"}, "down"},
 	}
-	if out, _, err := runCLI(t, "--socket", sock, "status", "--json"); err != nil || !strings.Contains(out, `"daemonVersion"`) {
-		t.Fatalf("status --json failed: err=%v out=%s", err, out)
-	}
-	if out, _, err := runCLI(t, "--socket", sock, "status", "--yaml"); err != nil || !strings.Contains(out, "daemonVersion:") {
-		t.Fatalf("status --yaml failed: err=%v out=%s", err, out)
-	}
-
-	// up, down, ping, netcheck, pair
-	if out, _, err := runCLI(t, "--socket", sock, "up", "--mesh", "ops"); err != nil || !strings.Contains(out, "mesh ops up") {
-		t.Fatalf("up failed: err=%v out=%s", err, out)
-	}
-	if out, _, err := runCLI(t, "--socket", sock, "ping", "10.240.0.5", "--mesh", "ops", "--count", "1"); err != nil || !strings.Contains(out, "path=direct") {
-		t.Fatalf("ping failed: err=%v out=%s", err, out)
-	}
-	if out, _, err := runCLI(t, "--socket", sock, "netcheck", "--mesh", "ops"); err != nil || !strings.Contains(out, "VQUIC=true") {
-		t.Fatalf("netcheck failed: err=%v out=%s", err, out)
-	}
-	if out, _, err := runCLI(t, "--socket", sock, "pair", "--lan", "--mesh", "ops", "--confirm"); err != nil || !strings.Contains(out, "pskEpoch=1") {
-		t.Fatalf("pair failed: err=%v out=%s", err, out)
-	}
-	if out, _, err := runCLI(t, "--socket", sock, "down", "--mesh", "ops"); err != nil || !strings.Contains(out, "down") {
-		t.Fatalf("down failed: err=%v out=%s", err, out)
+	for _, tc := range cases {
+		cmdArgs := append([]string{"--socket", sock}, tc.args...)
+		out, err := runCLI(t, cmdArgs...)
+		if err != nil || !strings.Contains(out, tc.want) {
+			t.Fatalf("%s failed: err=%v out=%s", tc.name, err, out)
+		}
 	}
 }

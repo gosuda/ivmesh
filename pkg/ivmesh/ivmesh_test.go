@@ -21,7 +21,7 @@ func pumpDevices(ctx context.Context, src, dst device.PacketDevice) {
 		if err != nil || ctx.Err() != nil {
 			return
 		}
-		for i := 0; i < n; i++ {
+		for i := range n {
 			pkt := bufs[i][:device.Headroom+sizes[i]]
 			_, _ = dst.WriteBatch([][]byte{pkt}, device.Headroom)
 		}

@@ -1,7 +1,6 @@
 package tests
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -17,7 +16,6 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"gosuda.org/ivnp"
 	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
 	ctrlserver "gosuda.org/ivmesh/internal/control/server"
 	"gosuda.org/ivmesh/internal/control/statemachine"
@@ -26,6 +24,7 @@ import (
 	"gosuda.org/ivmesh/internal/crypto/kem"
 	"gosuda.org/ivmesh/internal/crypto/sign"
 	"gosuda.org/ivmesh/internal/dataplane/engine"
+	"gosuda.org/ivnp"
 	"z.gfire.dev/supervsr/replication"
 	"z.gfire.dev/supervsr/replication/protocol"
 	"z.gfire.dev/supervsr/replication/sim"
@@ -64,7 +63,15 @@ func dosEnrollHandshake(t *testing.T, baseURL, meshID string) *controlcrypto.Ses
 	}
 	var sid [controlcrypto.SessionIDSize]byte
 	copy(sid[:], resp.Msg.SessionId)
-	ms := simDeriveCtrlMasterSecret(meshID, sid, k.ID(), uint16(resp.Msg.SelectedAead), nonce, ssC, ssPQ)
+	ms := simDeriveCtrlMasterSecret(simCtrlSecretInput{
+		meshID:      meshID,
+		sessionID:   sid,
+		kemSuiteID:  k.ID(),
+		aeadSuiteID: uint16(resp.Msg.SelectedAead),
+		clientNonce: nonce,
+		ssC:         ssC,
+		ssPQ:        ssPQ,
+	})
 	sess, err := controlcrypto.NewSession(sid, uint16(resp.Msg.SelectedAead), ms, controlcrypto.AuthModeEnroll, false)
 	if err != nil {
 		t.Fatalf("NewSession: %v", err)
@@ -72,17 +79,24 @@ func dosEnrollHandshake(t *testing.T, baseURL, meshID string) *controlcrypto.Ses
 	return sess
 }
 
-func dosSendEnrollRPC(ctx context.Context, baseURL string, sess *controlcrypto.Session, meshID string, nodeID, pakHash []byte, hostname string) (*v1alpha1.ControlCommandBatchReply, error) {
+type dosEnrollRPCReq struct {
+	meshID   string
+	nodeID   []byte
+	pakHash  []byte
+	hostname string
+}
+
+func dosSendEnrollRPC(ctx context.Context, baseURL string, sess *controlcrypto.Session, req dosEnrollRPCReq) (*v1alpha1.ControlCommandBatchReply, error) {
 	batchBytes, err := (&v1alpha1.ControlCommandBatch{
 		Commands: []*v1alpha1.ControlCommand{
 			{
-				ClientRequestId: nodeID,
-				MeshId:          meshID,
+				ClientRequestId: req.nodeID,
+				MeshId:          req.meshID,
 				Body: &v1alpha1.ControlCommand_EnrollNode{
 					EnrollNode: &v1alpha1.EnrollNodeCmd{
-						NodeId:          nodeID,
-						Hostname:        hostname,
-						PreAuthKeyHash:  pakHash,
+						NodeId:          req.nodeID,
+						Hostname:        req.hostname,
+						PreAuthKeyHash:  req.pakHash,
 						LeaseTtlSeconds: 3600,
 					},
 				},
@@ -157,7 +171,7 @@ func TestAdversarialHandshakeFloodAndRateLimit(t *testing.T) {
 	defer cancel()
 
 	meshID := "mesh-dos-hs"
-	ca := newSimCA(t, meshID, sign.SuiteMLDSA87Ed448, sign.SuiteMLDSA87Ed448)
+	ca := newSimCA(t, meshID, sign.SuiteMLDSA87Ed448)
 	policy := simAllowAllPolicy(t)
 	opts := simEngineOpts{
 		meshID:               meshID,
@@ -176,10 +190,10 @@ func TestAdversarialHandshakeFloodAndRateLimit(t *testing.T) {
 		ca:     ca,
 	}
 
-	nodeA := simCreateNodeIdentity(t, ca, [16]byte{0xA1}, netip.MustParseAddr("10.241.0.10"), netip.MustParseAddr("fd21::10"), []string{"tag:mesh"}, 1)
-	nodeB := simCreateNodeIdentity(t, ca, [16]byte{0xA2}, netip.MustParseAddr("10.241.0.20"), netip.MustParseAddr("fd21::20"), []string{"tag:mesh"}, 2)
-	nodeAttacker := simCreateNodeIdentity(t, ca, [16]byte{0xAE}, netip.MustParseAddr("10.241.0.99"), netip.MustParseAddr("fd21::99"), []string{"tag:mesh"}, 3)
-	nodeRogue := simCreateNodeIdentity(t, ca, [16]byte{0xAF}, netip.MustParseAddr("10.241.0.100"), netip.MustParseAddr("fd21::100"), []string{"tag:mesh"}, 4)
+	nodeA := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: [16]byte{0xA1}, ip4: netip.MustParseAddr("10.241.0.10"), ip6: netip.MustParseAddr("fd21::10"), tags: []string{"tag:mesh"}, serial: 1})
+	nodeB := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: [16]byte{0xA2}, ip4: netip.MustParseAddr("10.241.0.20"), ip6: netip.MustParseAddr("fd21::20"), tags: []string{"tag:mesh"}, serial: 2})
+	nodeAttacker := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: [16]byte{0xAE}, ip4: netip.MustParseAddr("10.241.0.99"), ip6: netip.MustParseAddr("fd21::99"), tags: []string{"tag:mesh"}, serial: 3})
+	nodeRogue := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: [16]byte{0xAF}, ip4: netip.MustParseAddr("10.241.0.100"), ip6: netip.MustParseAddr("fd21::100"), tags: []string{"tag:mesh"}, serial: 4})
 
 	simStartNodeEngine(t, ctx, nodeA, opts, 1)
 	defer nodeA.eng.Close()
@@ -227,7 +241,7 @@ func TestAdversarialHandshakeFloodAndRateLimit(t *testing.T) {
 	var peakGoroutines atomic.Int64
 	peakGoroutines.Store(int64(baseGoroutines))
 
-	for i := 0; i < totalAttempts; i++ {
+	for i := range totalAttempts {
 		wg.Add(1)
 		sem <- struct{}{}
 		attacker := nodeAttacker
@@ -270,7 +284,7 @@ func TestAdversarialHandshakeFloodAndRateLimit(t *testing.T) {
 	simWaitPeerSession(t, nodeB.eng, nodeA.id, 8*time.Second)
 
 	pkt := simBuildIPv4UDPDF(nodeB.ip4, nodeA.ip4, 41000, 42000, []byte("legit-during-hs-flood"), false)
-	simSendUntilDelivered(t, ctx, nodeB, nodeA, pkt, 5*time.Second, "B->A during handshake flood")
+	simSendUntilDelivered(t, ctx, simPacketCheck{src: nodeB, dst: nodeA, pkt: pkt, timeout: 5 * time.Second, label: "B->A during handshake flood"})
 
 	wg.Wait()
 
@@ -293,6 +307,55 @@ func TestAdversarialHandshakeFloodAndRateLimit(t *testing.T) {
 	}
 }
 
+type dosHeldStream struct {
+	conn interface {
+		Close() error
+		Read([]byte) (int, error)
+		SetReadDeadline(time.Time) error
+	}
+}
+
+func openSlowlorisStreams(ctx context.Context, addrA string, badNodes []*simPeerNode, streamsPerPeer int) []dosHeldStream {
+	var mu sync.Mutex
+	held := make([]dosHeldStream, 0, len(badNodes)*streamsPerPeer)
+	var wg sync.WaitGroup
+	for _, m := range badNodes {
+		for range streamsPerPeer {
+			wg.Add(1)
+			go func(src *simPeerNode) {
+				defer wg.Done()
+				dctx, dcancel := context.WithTimeout(ctx, 3*time.Second)
+				defer dcancel()
+				c, err := src.eng.Destination().DialContext(dctx, engine.IVNPNetworkHandle, addrA)
+				if err != nil {
+					return
+				}
+				// Partial 2-byte header (slowloris stall).
+				_, _ = c.Write([]byte{0x00, 0x01})
+				mu.Lock()
+				held = append(held, dosHeldStream{conn: c})
+				mu.Unlock()
+			}(m)
+		}
+	}
+	wg.Wait()
+	return held
+}
+
+func countEvictedSlowlorisStreams(held []dosHeldStream) int {
+	var evicted int
+	for _, hs := range held {
+		_ = hs.conn.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+		var b [1]byte
+		if _, err := hs.conn.Read(b[:]); err != nil {
+			if ne, ok := err.(interface{ Timeout() bool }); !ok || !ne.Timeout() {
+				evicted++
+			}
+		}
+	}
+	return evicted
+}
+
 // TestAdversarialPort1SlowlorisCaps opens 60+ idle partial-header port-1 control
 // streams from misbehaving peers and verifies per-peer/global caps keep a
 // legitimate peer healthy without goroutine leaks.
@@ -306,7 +369,7 @@ func TestAdversarialPort1SlowlorisCaps(t *testing.T) {
 	defer cancel()
 
 	meshID := "mesh-dos-slowloris"
-	ca := newSimCA(t, meshID, sign.SuiteMLDSA87Ed448, sign.SuiteMLDSA87Ed448)
+	ca := newSimCA(t, meshID, sign.SuiteMLDSA87Ed448)
 	policy := simAllowAllPolicy(t)
 	opts := simEngineOpts{
 		meshID:               meshID,
@@ -325,19 +388,18 @@ func TestAdversarialPort1SlowlorisCaps(t *testing.T) {
 		ca:     ca,
 	}
 
-	nodeA := simCreateNodeIdentity(t, ca, [16]byte{0xB1}, netip.MustParseAddr("10.242.0.10"), netip.MustParseAddr("fd22::10"), []string{"tag:mesh"}, 1)
-	nodeB := simCreateNodeIdentity(t, ca, [16]byte{0xB2}, netip.MustParseAddr("10.242.0.20"), netip.MustParseAddr("fd22::20"), []string{"tag:mesh"}, 2)
+	nodeA := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: [16]byte{0xB1}, ip4: netip.MustParseAddr("10.242.0.10"), ip6: netip.MustParseAddr("fd22::10"), tags: []string{"tag:mesh"}, serial: 1})
+	nodeB := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: [16]byte{0xB2}, ip4: netip.MustParseAddr("10.242.0.20"), ip6: netip.MustParseAddr("fd22::20"), tags: []string{"tag:mesh"}, serial: 2})
 	const badPeers = 4
 	badNodes := make([]*simPeerNode, badPeers)
 	for i := range badPeers {
-		badNodes[i] = simCreateNodeIdentity(
-			t, ca,
-			[16]byte{0xBA, byte(i + 1)},
-			netip.MustParseAddr(fmt.Sprintf("10.242.0.%d", 50+i)),
-			netip.MustParseAddr(fmt.Sprintf("fd22::%x", 50+i)),
-			[]string{"tag:mesh"},
-			uint64(10+i),
-		)
+		badNodes[i] = simCreateNodeIdentity(t, ca, simNodeSpec{
+			nodeID: [16]byte{0xBA, byte(i + 1)},
+			ip4:    netip.MustParseAddr(fmt.Sprintf("10.242.0.%d", 50+i)),
+			ip6:    netip.MustParseAddr(fmt.Sprintf("fd22::%x", 50+i)),
+			tags:   []string{"tag:mesh"},
+			serial: uint64(10 + i),
+		})
 	}
 
 	simStartNodeEngine(t, ctx, nodeA, opts, 1)
@@ -349,7 +411,7 @@ func TestAdversarialPort1SlowlorisCaps(t *testing.T) {
 	simLinkPeers(t, ctx, nodeA, nodeB)
 	for _, m := range badNodes {
 		simStartNodeEngine(t, ctx, m, peerOpts, 1)
-		defer m.eng.Close()
+		t.Cleanup(func() { _ = m.eng.Close() })
 		simLinkPeers(t, ctx, nodeA, m)
 	}
 	for _, n := range append([]*simPeerNode{nodeA, nodeB}, badNodes...) {
@@ -361,58 +423,15 @@ func TestAdversarialPort1SlowlorisCaps(t *testing.T) {
 	baseGoroutines := runtime.NumGoroutine()
 	addrA := (ivnp.Addr{Hash: nodeA.destID.Hash(), Port: engine.IVNPControlPort}).String()
 
-	// Open 64 idle partial-header control streams (16 per misbehaving peer).
-	// Each writes only 2 bytes of the 5-byte frame header and holds the stream open.
 	const streamsPerPeer = 16
-	const totalSlowloris = badPeers * streamsPerPeer
-	type heldStream struct {
-		conn interface {
-			Close() error
-			Read([]byte) (int, error)
-			SetReadDeadline(time.Time) error
-		}
-	}
-	var mu sync.Mutex
-	held := make([]heldStream, 0, totalSlowloris)
-	var wg sync.WaitGroup
-	for _, m := range badNodes {
-		for j := 0; j < streamsPerPeer; j++ {
-			wg.Add(1)
-			go func(src *simPeerNode) {
-				defer wg.Done()
-				dctx, dcancel := context.WithTimeout(ctx, 3*time.Second)
-				defer dcancel()
-				c, err := src.eng.Destination().DialContext(dctx, engine.IVNPNetworkHandle, addrA)
-				if err != nil {
-					return
-				}
-				// Partial 2-byte header (slowloris stall).
-				_, _ = c.Write([]byte{0x00, 0x01})
-				mu.Lock()
-				held = append(held, heldStream{conn: c})
-				mu.Unlock()
-			}(m)
-		}
-	}
-	wg.Wait()
-
+	held := openSlowlorisStreams(ctx, addrA, badNodes, streamsPerPeer)
 	if len(held) < 40 {
 		t.Fatalf("expected at least 40 slowloris streams attempted/opened, got %d", len(held))
 	}
 
 	// Wait briefly for per-peer cap (MaxControlStreamsPerPeer=2) eviction to close oldest streams.
 	time.Sleep(250 * time.Millisecond)
-	var evicted int
-	for _, hs := range held {
-		_ = hs.conn.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
-		var b [1]byte
-		if _, err := hs.conn.Read(b[:]); err != nil {
-			// Check whether evicted (EOF/closed) rather than still stalled (timeout).
-			if ne, ok := err.(interface{ Timeout() bool }); !ok || !ne.Timeout() {
-				evicted++
-			}
-		}
-	}
+	evicted := countEvictedSlowlorisStreams(held)
 	if evicted == 0 {
 		t.Fatalf("expected MaxControlStreamsPerPeer=%d to evict excess slowloris streams (held=%d, evicted=0)",
 			engine.MaxControlStreamsPerPeer, len(held))
@@ -425,7 +444,7 @@ func TestAdversarialPort1SlowlorisCaps(t *testing.T) {
 	simWaitPeerSession(t, nodeA.eng, nodeB.id, 8*time.Second)
 	simWaitPeerSession(t, nodeB.eng, nodeA.id, 8*time.Second)
 	pkt := simBuildIPv4UDPDF(nodeB.ip4, nodeA.ip4, 43000, 44000, []byte("legit-during-slowloris"), false)
-	simSendUntilDelivered(t, ctx, nodeB, nodeA, pkt, 5*time.Second, "B->A during slowloris")
+	simSendUntilDelivered(t, ctx, simPacketCheck{src: nodeB, dst: nodeA, pkt: pkt, timeout: 5 * time.Second, label: "B->A during slowloris"})
 
 	// Close all remaining slowloris streams and confirm goroutines settle cleanly.
 	for _, hs := range held {
@@ -438,92 +457,82 @@ func TestAdversarialPort1SlowlorisCaps(t *testing.T) {
 	}
 }
 
-// TestAdversarialSlowSyncStreamAndMassCRLRevocation attaches a stalled SyncStream
-// subscriber alongside a healthy subscriber on ControlServer, submits 520 node
-// revocations in batches, and verifies the healthy subscriber receives all
-// revocations promptly without blocking.
-func TestAdversarialSlowSyncStreamAndMassCRLRevocation(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-
-	meshID := "mesh-dos-sync"
-	trust := newSimControlTrust(t, meshID)
-	s := sign.Default()
-
-	nodeFast := newSimPeerNodeForControl(t, meshID, trust, 1, "fast-sub")
-	nodeSlow := newSimPeerNodeForControl(t, meshID, trust, 2, "slow-sub")
-
-	sm, err := statemachine.New(statemachine.Config{
-		Cluster:  replication.DefaultClusterConfig(),
-		SyncMode: true,
+func dosOpenSyncStream(
+	t *testing.T,
+	sctx context.Context,
+	baseURL, meshID string,
+	trust *simControlTrust,
+	n simCtrlNode,
+) (*connect.ServerStreamForClient[v1alpha1.EncryptedEnvelope], *controlcrypto.StreamCipher) {
+	t.Helper()
+	certMsg := trust.signProtoNodeCert(t, meshID, n.id, n.pub, n.serial)
+	sess := simControlHandshakeNode(t, sctx, simCtrlHandshakeInput{
+		baseURL: baseURL, meshID: meshID, signedNodeCert: certMsg, nodePriv: n.priv, repPub: trust.repPubs[0],
 	})
-	if err != nil {
-		t.Fatalf("statemachine.New: %v", err)
-	}
-	defer sm.Close()
-	var opMu sync.Mutex
-	var opCounter uint64
-	replyBuf := make([]byte, sm.Capacities().ReplyBytes)
-	submitFn := func(_ context.Context, op protocol.Operation, body []byte) ([]byte, error) {
-		opMu.Lock()
-		defer opMu.Unlock()
-		opCounter++
-		n, err := sm.Commit(replication.CommitInput{
-			Operation: op,
-			Body:      body,
-			Timestamp: uint64(time.Now().UnixNano()),
-			Op:        protocol.Op(opCounter),
-		}, 0, replyBuf)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]byte, n)
-		copy(out, replyBuf[:n])
-		return out, nil
-	}
-	createBatch, err := (&v1alpha1.ControlCommandBatch{
-		Commands: []*v1alpha1.ControlCommand{
-			{
-				ClientRequestId: bytes.Repeat([]byte{0x01}, 16),
-				MeshId:          meshID,
-				Body: &v1alpha1.ControlCommand_CreateMesh{
-					CreateMesh: &v1alpha1.CreateMeshCmd{
-						Profile:     &v1alpha1.MeshProfileSpec{Ipv4Cidr: "10.240.0.0/16"},
-						TrustBundle: trust.tb.CloneVT(),
-						InitialPolicy: &v1alpha1.MeshPolicySpec{
-							DefaultAction: "deny",
-							Rules: []*v1alpha1.PolicyRule{
-								{Id: "allow-all", Src: []string{"*"}, Dst: []string{"*"}, Action: "allow"},
-							},
-						},
-					},
-				},
-			},
-			{
-				ClientRequestId: bytes.Repeat([]byte{0x02}, 16),
-				MeshId:          meshID,
-				Body: &v1alpha1.ControlCommand_EnrollNode{
-					EnrollNode: &v1alpha1.EnrollNodeCmd{
-						NodeId:              nodeFast.id,
-						Hostname:            "fast-sub",
-						RequestedTags:       []string{"tag:node"},
-						IdentitySignSuiteId: uint32(s.ID()),
-						IdentityPubKey:      nodeFast.pub,
-						LeaseTtlSeconds:     3600,
-					},
-				},
-			},
-		},
-	}).MarshalVT()
+	subReqBytes, err := (&v1alpha1.SyncStreamRequest{MeshId: meshID, NodeId: n.id}).MarshalVT()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := submitFn(ctx, statemachine.OpControlBatch, createBatch); err != nil {
-		t.Fatalf("seed control SM: %v", err)
+	efSub, err := sess.SealC2S(v1alpha1.ProcedureControlSyncStream, subReqBytes)
+	if err != nil {
+		t.Fatal(err)
 	}
+	sc, err := sess.OpenStreamCipher(v1alpha1.ProcedureControlSyncStream, efSub.Seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := connect.NewClient[v1alpha1.EncryptedEnvelope, v1alpha1.EncryptedEnvelope](
+		http.DefaultClient,
+		baseURL+v1alpha1.ProcedureControlSyncStream,
+		connect.WithCodec(v1alpha1.VTProtoCodec{}),
+	)
+	stream, err := client.CallServerStream(sctx, connect.NewRequest(&v1alpha1.EncryptedEnvelope{
+		SessionId:  efSub.SessionID[:],
+		Seq:        efSub.Seq,
+		Ciphertext: efSub.Ciphertext,
+	}))
+	if err != nil {
+		sc.Close()
+		t.Fatalf("CallServerStream: %v", err)
+	}
+	return stream, sc
+}
 
-	// Enroll slow subscriber + 520 target nodes to revoke.
-	const revokeCount = 520
+func dosReadSyncDelta(stream *connect.ServerStreamForClient[v1alpha1.EncryptedEnvelope], sc *controlcrypto.StreamCipher) (*v1alpha1.MeshDelta, error) {
+	if !stream.Receive() {
+		if err := stream.Err(); err != nil {
+			return nil, err
+		}
+		return nil, context.Canceled
+	}
+	msg := stream.Msg()
+	var sid [controlcrypto.SessionIDSize]byte
+	copy(sid[:], msg.SessionId)
+	pt, err := sc.Open(controlcrypto.EncryptedFrame{
+		SessionID:  sid,
+		Seq:        msg.Seq,
+		Ciphertext: msg.Ciphertext,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var delta v1alpha1.MeshDelta
+	if err := delta.UnmarshalVT(pt); err != nil {
+		return nil, err
+	}
+	return &delta, nil
+}
+
+func dosEnrollMassRevocationTargets(
+	t *testing.T,
+	ctx context.Context,
+	submitFn ctrlserver.SubmitFunc,
+	meshID string,
+	nodeSlow simCtrlNode,
+	revokeCount int,
+) [][]byte {
+	t.Helper()
+	s := sign.Default()
 	enrollCmds := []*v1alpha1.ControlCommand{
 		{
 			ClientRequestId: ctlNodeID(50000),
@@ -557,12 +566,8 @@ func TestAdversarialSlowSyncStreamAndMassCRLRevocation(t *testing.T) {
 			},
 		})
 	}
-	// Submit enrollment in batches of 40 so each stays within command batch limits.
 	for start := 0; start < len(enrollCmds); start += 40 {
-		end := start + 40
-		if end > len(enrollCmds) {
-			end = len(enrollCmds)
-		}
+		end := min(start+40, len(enrollCmds))
 		raw, err := (&v1alpha1.ControlCommandBatch{Commands: enrollCmds[start:end]}).MarshalVT()
 		if err != nil {
 			t.Fatal(err)
@@ -571,136 +576,13 @@ func TestAdversarialSlowSyncStreamAndMassCRLRevocation(t *testing.T) {
 			t.Fatalf("enroll batch [%d:%d]: %v", start, end, err)
 		}
 	}
+	return targetIDs
+}
 
-	ctrl, err := ctrlserver.NewControlServer(ctrlserver.Config{
-		StateMachine:       sm,
-		Submit:             submitFn,
-		ReplicaSignSuiteID: s.ID(),
-		ReplicaSignPrivKey: trust.repPrivs[0],
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ctrl.CloseSessions()
-	ts := httptest.NewServer(ctrl.Handler())
-	defer ts.Close()
-
-	// Helper to open SyncStream and return stream + cipher.
-	openStream := func(sctx context.Context, n simCtrlNode) (*connect.ServerStreamForClient[v1alpha1.EncryptedEnvelope], *controlcrypto.StreamCipher) {
-		certMsg := trust.signProtoNodeCert(t, meshID, n.id, n.pub, n.serial)
-		sess := simControlHandshakeNode(t, sctx, ts.URL, meshID, certMsg, n.priv, trust.repPubs[0])
-		subReqBytes, err := (&v1alpha1.SyncStreamRequest{MeshId: meshID, NodeId: n.id}).MarshalVT()
-		if err != nil {
-			t.Fatal(err)
-		}
-		efSub, err := sess.SealC2S(v1alpha1.ProcedureControlSyncStream, subReqBytes)
-		if err != nil {
-			t.Fatal(err)
-		}
-		sc, err := sess.OpenStreamCipher(v1alpha1.ProcedureControlSyncStream, efSub.Seq)
-		if err != nil {
-			t.Fatal(err)
-		}
-		client := connect.NewClient[v1alpha1.EncryptedEnvelope, v1alpha1.EncryptedEnvelope](
-			http.DefaultClient,
-			ts.URL+v1alpha1.ProcedureControlSyncStream,
-			connect.WithCodec(v1alpha1.VTProtoCodec{}),
-		)
-		stream, err := client.CallServerStream(sctx, connect.NewRequest(&v1alpha1.EncryptedEnvelope{
-			SessionId:  efSub.SessionID[:],
-			Seq:        efSub.Seq,
-			Ciphertext: efSub.Ciphertext,
-		}))
-		if err != nil {
-			sc.Close()
-			t.Fatalf("CallServerStream: %v", err)
-		}
-		return stream, sc
-	}
-
-	readDelta := func(stream *connect.ServerStreamForClient[v1alpha1.EncryptedEnvelope], sc *controlcrypto.StreamCipher) (*v1alpha1.MeshDelta, error) {
-		if !stream.Receive() {
-			if err := stream.Err(); err != nil {
-				return nil, err
-			}
-			return nil, context.Canceled
-		}
-		msg := stream.Msg()
-		var sid [controlcrypto.SessionIDSize]byte
-		copy(sid[:], msg.SessionId)
-		pt, err := sc.Open(controlcrypto.EncryptedFrame{
-			SessionID:  sid,
-			Seq:        msg.Seq,
-			Ciphertext: msg.Ciphertext,
-		})
-		if err != nil {
-			return nil, err
-		}
-		var delta v1alpha1.MeshDelta
-		if err := delta.UnmarshalVT(pt); err != nil {
-			return nil, err
-		}
-		return &delta, nil
-	}
-
-	// Open stalled slow subscriber: read initial full resync and then stop reading completely.
-	slowCtx, slowCancel := context.WithCancel(ctx)
-	slowStream, slowSC := openStream(slowCtx, nodeSlow)
-	defer slowSC.Close()
-	defer slowStream.Close()
-	defer slowCancel()
-	if d, err := readDelta(slowStream, slowSC); err != nil || !d.FullResync {
-		t.Fatalf("slow subscriber initial sync failed: err=%v full=%v", err, d != nil && d.FullResync)
-	}
-
-	// Open healthy fast subscriber.
-	fastCtx, fastCancel := context.WithCancel(ctx)
-	fastStream, fastSC := openStream(fastCtx, nodeFast)
-	defer fastSC.Close()
-	defer fastStream.Close()
-	defer fastCancel()
-	initFast, err := readDelta(fastStream, fastSC)
-	if err != nil || !initFast.FullResync {
-		t.Fatalf("fast subscriber initial sync failed: err=%v", err)
-	}
-
-	// Consume fast subscriber deltas in background, tracking revoked nodes.
-	revokedSeen := make(map[string]struct{}, revokeCount)
-	allRevokedCh := make(chan struct{})
-	fastErrCh := make(chan error, 1)
-	go func() {
-		defer close(allRevokedCh)
-		for len(revokedSeen) < revokeCount {
-			d, err := readDelta(fastStream, fastSC)
-			if err != nil {
-				fastErrCh <- err
-				return
-			}
-			for _, rem := range d.NodesRemoved {
-				revokedSeen[string(rem)] = struct{}{}
-			}
-			// Handle FullResync eviction recovery if DeltaChain rotated.
-			if d.FullResync {
-				present := make(map[string]struct{}, len(d.NodesAdded))
-				for _, p := range d.NodesAdded {
-					present[string(p.NodeId)] = struct{}{}
-				}
-				for _, tid := range targetIDs {
-					if _, ok := present[string(tid)]; !ok {
-						revokedSeen[string(tid)] = struct{}{}
-					}
-				}
-			}
-		}
-	}()
-
-	// Submit mass revocation batch (520 revocations in batches of 25).
-	startRevoke := time.Now()
-	for start := 0; start < revokeCount; start += 25 {
-		end := start + 25
-		if end > revokeCount {
-			end = revokeCount
-		}
+func dosSubmitMassRevocations(t *testing.T, ctx context.Context, submitFn ctrlserver.SubmitFunc, meshID string, targetIDs [][]byte) {
+	t.Helper()
+	for start := 0; start < len(targetIDs); start += 25 {
+		end := min(start+25, len(targetIDs))
 		cmds := make([]*v1alpha1.ControlCommand, 0, end-start)
 		for i := start; i < end; i++ {
 			cmds = append(cmds, &v1alpha1.ControlCommand{
@@ -722,11 +604,105 @@ func TestAdversarialSlowSyncStreamAndMassCRLRevocation(t *testing.T) {
 			t.Fatalf("revoke batch [%d:%d]: %v", start, end, err)
 		}
 	}
+}
+
+func dosCollectAllRevocations(
+	stream *connect.ServerStreamForClient[v1alpha1.EncryptedEnvelope],
+	sc *controlcrypto.StreamCipher,
+	targetIDs [][]byte,
+) error {
+	revokedSeen := make(map[string]struct{}, len(targetIDs))
+	for len(revokedSeen) < len(targetIDs) {
+		d, err := dosReadSyncDelta(stream, sc)
+		if err != nil {
+			return err
+		}
+		for _, rem := range d.NodesRemoved {
+			revokedSeen[string(rem)] = struct{}{}
+		}
+		if d.FullResync {
+			present := make(map[string]struct{}, len(d.NodesAdded))
+			for _, p := range d.NodesAdded {
+				present[string(p.NodeId)] = struct{}{}
+			}
+			for _, tid := range targetIDs {
+				if _, ok := present[string(tid)]; !ok {
+					revokedSeen[string(tid)] = struct{}{}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// TestAdversarialSlowSyncStreamAndMassCRLRevocation attaches a stalled SyncStream
+// subscriber alongside a healthy subscriber on ControlServer, submits 520 node
+// revocations in batches, and verifies the healthy subscriber receives all
+// revocations promptly without blocking.
+func TestAdversarialSlowSyncStreamAndMassCRLRevocation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	meshID := "mesh-dos-sync"
+	trust := newSimControlTrust(t, meshID)
+	s := sign.Default()
+
+	nodeFast := newSimPeerNodeForControl(t, meshID, trust, 1, "fast-sub")
+	nodeSlow := newSimPeerNodeForControl(t, meshID, trust, 2, "slow-sub")
+
+	sm, submitFn := simSeedControlSM(t, meshID, trust, nodeFast.id, nodeFast.pub)
+	defer sm.Close()
+
+	const revokeCount = 520
+	targetIDs := dosEnrollMassRevocationTargets(t, ctx, submitFn, meshID, nodeSlow, revokeCount)
+
+	ctrl, err := ctrlserver.NewControlServer(ctrlserver.Config{
+		StateMachine:       sm,
+		Submit:             submitFn,
+		ReplicaSignSuiteID: s.ID(),
+		ReplicaSignPrivKey: trust.repPrivs[0],
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.CloseSessions()
+	ts := httptest.NewServer(ctrl.Handler())
+	defer ts.Close()
+
+	// Open stalled slow subscriber: read initial full resync and then stop reading completely.
+	slowCtx, slowCancel := context.WithCancel(ctx)
+	slowStream, slowSC := dosOpenSyncStream(t, slowCtx, ts.URL, meshID, trust, nodeSlow)
+	defer slowSC.Close()
+	defer slowStream.Close()
+	defer slowCancel()
+	if d, err := dosReadSyncDelta(slowStream, slowSC); err != nil || !d.FullResync {
+		t.Fatalf("slow subscriber initial sync failed: err=%v full=%v", err, d != nil && d.FullResync)
+	}
+
+	// Open healthy fast subscriber.
+	fastCtx, fastCancel := context.WithCancel(ctx)
+	fastStream, fastSC := dosOpenSyncStream(t, fastCtx, ts.URL, meshID, trust, nodeFast)
+	defer fastSC.Close()
+	defer fastStream.Close()
+	defer fastCancel()
+	if initFast, err := dosReadSyncDelta(fastStream, fastSC); err != nil || !initFast.FullResync {
+		t.Fatalf("fast subscriber initial sync failed: err=%v", err)
+	}
+
+	// Consume fast subscriber deltas in background, tracking revoked nodes.
+	fastErrCh := make(chan error, 1)
+	go func() {
+		fastErrCh <- dosCollectAllRevocations(fastStream, fastSC, targetIDs)
+	}()
+
+	startRevoke := time.Now()
+	dosSubmitMassRevocations(t, ctx, submitFn, meshID, targetIDs)
 
 	select {
 	case err := <-fastErrCh:
-		t.Fatalf("fast subscriber failed during mass revocation: %v", err)
-	case <-allRevokedCh:
+		if err != nil {
+			t.Fatalf("fast subscriber failed during mass revocation: %v", err)
+		}
 		t.Logf("fast subscriber received all %d revocations in %v with stalled slow subscriber attached",
 			revokeCount, time.Since(startRevoke))
 	case <-time.After(15 * time.Second):
@@ -755,20 +731,8 @@ func newSimPeerNodeForControl(t *testing.T, _ string, _ *simControlTrust, idx ui
 	}
 }
 
-// TestAdversarialStorageBitFlipAndVSRRecovery verifies fail-closed checksum/format
-// rejection on corrupted blocks and clean VSR cluster recovery after injecting a
-// durable storage bit-flip into one replica of a 3-node quorum.
-func TestAdversarialStorageBitFlipAndVSRRecovery(t *testing.T) {
-	ctx := context.Background()
-	cfg := ctlSimConfig(3, 0)
-	cfg.Cluster.PipelineMax = 2
-	cfg.Cluster.ViewChangeHeadersSuffixMax = 3
-	cfg.Cluster.CompactionOps = 4
-	cfg.Cluster.JournalSlots = 32
-	validator := statemachine.NewBlockValidator(cfg.Cluster.BlockSize, statemachine.WithNoPrune(true))
-	cfg.BlockValidator = validator
-
-	// 1. Direct fail-closed block validation check on single-bit flips.
+func verifyDirectBlockBitFlipRejection(t *testing.T, validator *statemachine.BlockValidator) {
+	t.Helper()
 	meta := statemachine.EncodeBlockIndexMetadata(1, 0, statemachine.BlockFormatVersion)
 	var sampleSum [16]byte
 	for i := range sampleSum {
@@ -812,6 +776,63 @@ func TestAdversarialStorageBitFlipAndVSRRecovery(t *testing.T) {
 	if _, err := validator.ValidateBlock(badBody, out[:]); err == nil {
 		t.Fatal("ValidateBlock accepted bit-flipped body")
 	}
+}
+
+func findNonZeroDurableOffset(t *testing.T, durable []byte) uint64 {
+	t.Helper()
+	for i := len(durable) / 2; i < len(durable); i++ {
+		if durable[i] != 0 {
+			return uint64(i)
+		}
+	}
+	for i := range durable {
+		if durable[i] != 0 {
+			return uint64(i)
+		}
+	}
+	t.Fatal("replica 2 durable storage unexpectedly all zero")
+	return 0
+}
+
+func dosEnrollBitFlipRange(t *testing.T, h *ctlSimHarness, from, to uint64) uint64 {
+	t.Helper()
+	var lastOp uint64
+	for i := from; i <= to; i++ {
+		rep := ctlReply(t, ctlSubmit(t, h.cluster, h.client, h.ev, ctlBatch(t, &v1alpha1.ControlCommand{
+			ClientRequestId: ctlNodeID(100 + i),
+			MeshId:          "bitflip",
+			Body: &v1alpha1.ControlCommand_EnrollNode{
+				EnrollNode: &v1alpha1.EnrollNodeCmd{
+					NodeId:          ctlNodeID(i),
+					Hostname:        fmt.Sprintf("bf-%d", i),
+					LeaseTtlSeconds: 3600,
+				},
+			},
+		})).Body)
+		if rep.Results[0].Status != v1alpha1.CommandStatus_COMMAND_STATUS_OK {
+			t.Fatalf("EnrollNode %d failed: %+v", i, rep.Results[0])
+		}
+		lastOp = rep.ClusterOp
+	}
+	ctlWaitOp(t, h.cluster, h.machines, lastOp)
+	return lastOp
+}
+
+// TestAdversarialStorageBitFlipAndVSRRecovery verifies fail-closed checksum/format
+// rejection on corrupted blocks and clean VSR cluster recovery after injecting a
+// durable storage bit-flip into one replica of a 3-node quorum.
+func TestAdversarialStorageBitFlipAndVSRRecovery(t *testing.T) {
+	ctx := context.Background()
+	cfg := ctlSimConfig(3, 0)
+	cfg.Cluster.PipelineMax = 2
+	cfg.Cluster.ViewChangeHeadersSuffixMax = 3
+	cfg.Cluster.CompactionOps = 4
+	cfg.Cluster.JournalSlots = 32
+	validator := statemachine.NewBlockValidator(cfg.Cluster.BlockSize, statemachine.WithNoPrune(true))
+	cfg.BlockValidator = validator
+
+	// 1. Direct fail-closed block validation check on single-bit flips.
+	verifyDirectBlockBitFlipRejection(t, validator)
 
 	// 2. 3-node VSR cluster durable storage bit-flip injection and recovery.
 	machines := make([]*statemachine.StateMachine, 3)
@@ -842,10 +863,11 @@ func TestAdversarialStorageBitFlipAndVSRRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctlRegister(t, cluster, client, ev)
+	ctlRegister(t, cluster, client)
+	h := &ctlSimHarness{cluster: cluster, client: client, ev: ev, machines: machines}
 
 	tb, _, _ := ctlTrustBundle(t, "bitflip")
-	createRep := ctlReply(t, ctlSubmit(t, cluster, client, ev, statemachine.OpControlBatch, ctlBatch(t, false, &v1alpha1.ControlCommand{
+	createRep := ctlReply(t, ctlSubmit(t, cluster, client, ev, ctlBatch(t, &v1alpha1.ControlCommand{
 		ClientRequestId: ctlNodeID(10),
 		MeshId:          "bitflip",
 		Body: &v1alpha1.ControlCommand_CreateMesh{
@@ -859,49 +881,12 @@ func TestAdversarialStorageBitFlipAndVSRRecovery(t *testing.T) {
 		t.Fatalf("CreateMesh failed: %+v", createRep.Results[0])
 	}
 
-	var lastOp uint64
-	for i := uint64(1); i <= 40; i++ {
-		rep := ctlReply(t, ctlSubmit(t, cluster, client, ev, statemachine.OpControlBatch, ctlBatch(t, false, &v1alpha1.ControlCommand{
-			ClientRequestId: ctlNodeID(100 + i),
-			MeshId:          "bitflip",
-			Body: &v1alpha1.ControlCommand_EnrollNode{
-				EnrollNode: &v1alpha1.EnrollNodeCmd{
-					NodeId:          ctlNodeID(i),
-					Hostname:        fmt.Sprintf("bf-%d", i),
-					LeaseTtlSeconds: 3600,
-				},
-			},
-		})).Body)
-		if rep.Results[0].Status != v1alpha1.CommandStatus_COMMAND_STATUS_OK {
-			t.Fatalf("EnrollNode %d failed: %+v", i, rep.Results[0])
-		}
-		lastOp = rep.ClusterOp
-	}
-	ctlWaitOp(t, cluster, machines, lastOp)
+	dosEnrollBitFlipRange(t, h, 1, 40)
 
-	// Flip a bit inside replica 2's durable storage (scan past superblock header
-	// for a non-zero durable byte in the data/checkpoint/journal region).
+	// Flip a bit inside replica 2's durable storage.
 	st2 := cluster.Storage(2)
 	durable := st2.DurableBytes()
-	var flipOffset uint64
-	searchStart := len(durable) / 2
-	for i := searchStart; i < len(durable); i++ {
-		if durable[i] != 0 {
-			flipOffset = uint64(i)
-			break
-		}
-	}
-	if flipOffset == 0 {
-		for i := 0; i < len(durable); i++ {
-			if durable[i] != 0 {
-				flipOffset = uint64(i)
-				break
-			}
-		}
-	}
-	if flipOffset == 0 {
-		t.Fatal("replica 2 durable storage unexpectedly all zero")
-	}
+	flipOffset := findNonZeroDurableOffset(t, durable)
 	if err := st2.CorruptDurable(flipOffset, 0x01); err != nil {
 		t.Fatalf("CorruptDurable(%d): %v", flipOffset, err)
 	}
@@ -915,32 +900,8 @@ func TestAdversarialStorageBitFlipAndVSRRecovery(t *testing.T) {
 	}
 	machines[2].SetClock(cluster.MemberClock(2))
 
-	// Submit additional enrollments across quorum and verify convergence to identical digest.
-	for i := uint64(41); i <= 55; i++ {
-		rep := ctlReply(t, ctlSubmit(t, cluster, client, ev, statemachine.OpControlBatch, ctlBatch(t, false, &v1alpha1.ControlCommand{
-			ClientRequestId: ctlNodeID(100 + i),
-			MeshId:          "bitflip",
-			Body: &v1alpha1.ControlCommand_EnrollNode{
-				EnrollNode: &v1alpha1.EnrollNodeCmd{
-					NodeId:          ctlNodeID(i),
-					Hostname:        fmt.Sprintf("bf-%d", i),
-					LeaseTtlSeconds: 3600,
-				},
-			},
-		})).Body)
-		if rep.Results[0].Status != v1alpha1.CommandStatus_COMMAND_STATUS_OK {
-			t.Fatalf("post-corrupt EnrollNode %d failed: %+v", i, rep.Results[0])
-		}
-		lastOp = rep.ClusterOp
-	}
-	ctlWaitOp(t, cluster, machines, lastOp)
-
-	wantDigest := machines[0].StateDigest()
-	for i := 1; i < 3; i++ {
-		if machines[i].StateDigest() != wantDigest {
-			t.Fatalf("replica %d digest mismatch after bit-flip recovery (offset=%d)", i, flipOffset)
-		}
-	}
+	lastOp := dosEnrollBitFlipRange(t, h, 41, 55)
+	h.assertDigestsEqual(t, fmt.Sprintf("bit-flip recovery (offset=%d)", flipOffset))
 	if err := cluster.CheckInvariants(); err != nil {
 		t.Fatalf("cluster.CheckInvariants: %v", err)
 	}
@@ -1007,7 +968,9 @@ func TestAdversarialPreAuthKeyBruteForceAndReplay(t *testing.T) {
 	bfSess := dosEnrollHandshake(t, ts.URL, meshID)
 	for i := range 16 {
 		wrong := sha256.Sum256([]byte(fmt.Sprintf("wrong-guess-%d", i)))
-		rep, err := dosSendEnrollRPC(ctx, ts.URL, bfSess, meshID, ctlNodeID(uint64(2000+i)), wrong[:], fmt.Sprintf("bf-%d", i))
+		rep, err := dosSendEnrollRPC(ctx, ts.URL, bfSess, dosEnrollRPCReq{
+			meshID: meshID, nodeID: ctlNodeID(uint64(2000 + i)), pakHash: wrong[:], hostname: fmt.Sprintf("bf-%d", i),
+		})
 		if err == nil && len(rep.Results) > 0 && rep.Results[0].Status == v1alpha1.CommandStatus_COMMAND_STATUS_OK {
 			t.Fatalf("brute-force attempt %d unexpectedly succeeded", i)
 		}
@@ -1029,7 +992,9 @@ func TestAdversarialPreAuthKeyBruteForceAndReplay(t *testing.T) {
 			defer wg.Done()
 			<-start
 			nid := ctlNodeID(uint64(3000 + idx))
-			rep, err := dosSendEnrollRPC(ctx, ts.URL, sessions[idx], meshID, nid, pakHash, fmt.Sprintf("replay-%d", idx))
+			rep, err := dosSendEnrollRPC(ctx, ts.URL, sessions[idx], dosEnrollRPCReq{
+				meshID: meshID, nodeID: nid, pakHash: pakHash, hostname: fmt.Sprintf("replay-%d", idx),
+			})
 			if err == nil && len(rep.Results) == 1 && rep.Results[0].Status == v1alpha1.CommandStatus_COMMAND_STATUS_OK {
 				okCount.Add(1)
 				return
@@ -1046,7 +1011,9 @@ func TestAdversarialPreAuthKeyBruteForceAndReplay(t *testing.T) {
 	}
 	// Verify post-use replay also fails.
 	postSess := dosEnrollHandshake(t, ts.URL, meshID)
-	repPost, err := dosSendEnrollRPC(ctx, ts.URL, postSess, meshID, ctlNodeID(9999), pakHash, "post-replay")
+	repPost, err := dosSendEnrollRPC(ctx, ts.URL, postSess, dosEnrollRPCReq{
+		meshID: meshID, nodeID: ctlNodeID(9999), pakHash: pakHash, hostname: "post-replay",
+	})
 	if err == nil && len(repPost.Results) == 1 && repPost.Results[0].Status == v1alpha1.CommandStatus_COMMAND_STATUS_OK {
 		t.Fatal("post-consumption replay of single-use PreAuthKey succeeded")
 	}

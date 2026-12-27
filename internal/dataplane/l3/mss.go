@@ -76,16 +76,29 @@ func ClampTCPMSS(pkt []byte, info PacketInfo, effectiveBudget, tunMTU int) ([]by
 	}
 
 	targetMSS := TargetTCPMSS(effectiveBudget, info.IPHeaderLen)
-	tcpStart := info.IPHeaderLen
-	optStart := tcpStart + 20
-	optEnd := tcpStart + info.L4HeaderLen
+	optEnd := info.IPHeaderLen + info.L4HeaderLen
 	if optEnd > info.TotalLen || optEnd > len(pkt) {
 		return pkt, false, ErrMalformedL4Header
 	}
 
-	// Scan existing TCP options for Kind=2 (MSS), Len=4.
-	i := optStart
-	for i < optEnd {
+	found, modified, err := clampExistingTCPMSS(pkt, info, targetMSS)
+	if err != nil || found {
+		return pkt, modified, err
+	}
+
+	// No MSS option was present. On IPv6 SYN, insert a 4-byte MSS option when
+	// DataOffset < 15 and len+4 <= tunMTU, preserving any TFO payload.
+	if info.IPVersion != 6 {
+		return pkt, false, nil
+	}
+	out, inserted := insertIPv6TCPMSS(pkt, info, targetMSS, tunMTU)
+	return out, inserted, nil
+}
+
+func clampExistingTCPMSS(pkt []byte, info PacketInfo, targetMSS uint16) (bool, bool, error) {
+	tcpStart := info.IPHeaderLen
+	optEnd := tcpStart + info.L4HeaderLen
+	for i := tcpStart + 20; i < optEnd; {
 		kind := pkt[i]
 		if kind == 0 { // EOL
 			break
@@ -95,61 +108,60 @@ func ClampTCPMSS(pkt []byte, info PacketInfo, effectiveBudget, tunMTU int) ([]by
 			continue
 		}
 		if i+1 >= optEnd {
-			return pkt, false, ErrMalformedL4Header
+			return false, false, ErrMalformedL4Header
 		}
 		optLen := int(pkt[i+1])
 		if optLen < 2 || i+optLen > optEnd {
-			return pkt, false, ErrMalformedL4Header
+			return false, false, ErrMalformedL4Header
 		}
 		if kind == 2 && optLen == 4 {
 			existingMSS := binary.BigEndian.Uint16(pkt[i+2 : i+4])
 			if existingMSS <= targetMSS {
-				return pkt, false, nil
+				return true, false, nil
 			}
-			// Rewrite MSS and apply RFC 1624 incremental checksum update.
-			// Note: Handle both even and odd byte alignment relative to TCP start!
-			relOff := (i + 2) - tcpStart
-			oldCsum := binary.BigEndian.Uint16(pkt[tcpStart+16 : tcpStart+18])
-			if relOff%2 == 0 {
-				binary.BigEndian.PutUint16(pkt[i+2:i+4], targetMSS)
-				newCsum := UpdateChecksum16(oldCsum, existingMSS, targetMSS)
-				binary.BigEndian.PutUint16(pkt[tcpStart+16:tcpStart+18], newCsum)
-			} else {
-				// Odd alignment inside TCP header: update the two overlapping 16-bit words.
-				word1Off := i + 1
-				word2Off := i + 3
-				oldW1 := binary.BigEndian.Uint16(pkt[word1Off : word1Off+2])
-				var oldW2 uint16
-				if word2Off+1 < info.TotalLen {
-					oldW2 = binary.BigEndian.Uint16(pkt[word2Off : word2Off+2])
-				} else {
-					oldW2 = uint16(pkt[word2Off]) << 8
-				}
-				binary.BigEndian.PutUint16(pkt[i+2:i+4], targetMSS)
-				newW1 := binary.BigEndian.Uint16(pkt[word1Off : word1Off+2])
-				var newW2 uint16
-				if word2Off+1 < info.TotalLen {
-					newW2 = binary.BigEndian.Uint16(pkt[word2Off : word2Off+2])
-				} else {
-					newW2 = uint16(pkt[word2Off]) << 8
-				}
-				newCsum := UpdateChecksum16(oldCsum, oldW1, newW1)
-				newCsum = UpdateChecksum16(newCsum, oldW2, newW2)
-				binary.BigEndian.PutUint16(pkt[tcpStart+16:tcpStart+18], newCsum)
-			}
-			return pkt, true, nil
+			rewriteTCPMSSInPlace(pkt, tcpStart, i, info.TotalLen, existingMSS, targetMSS)
+			return true, true, nil
 		}
 		i += optLen
 	}
+	return false, false, nil
+}
 
-	// No MSS option was present. On IPv6 SYN, insert a 4-byte MSS option when
-	// DataOffset < 15 and len+4 <= tunMTU, preserving any TFO payload.
-	if info.IPVersion != 6 {
-		return pkt, false, nil
+func readChecksumWord(pkt []byte, off, totalLen int) uint16 {
+	if off+1 < totalLen {
+		return binary.BigEndian.Uint16(pkt[off : off+2])
 	}
+	return uint16(pkt[off]) << 8
+}
+
+func rewriteTCPMSSInPlace(pkt []byte, tcpStart, optOff, totalLen int, existingMSS, targetMSS uint16) {
+	// Rewrite MSS and apply RFC 1624 incremental checksum update for both even
+	// and odd byte alignment relative to TCP start.
+	oldCsum := binary.BigEndian.Uint16(pkt[tcpStart+16 : tcpStart+18])
+	if ((optOff+2)-tcpStart)%2 == 0 {
+		binary.BigEndian.PutUint16(pkt[optOff+2:optOff+4], targetMSS)
+		newCsum := UpdateChecksum16(oldCsum, existingMSS, targetMSS)
+		binary.BigEndian.PutUint16(pkt[tcpStart+16:tcpStart+18], newCsum)
+		return
+	}
+	word1Off := optOff + 1
+	word2Off := optOff + 3
+	oldW1 := binary.BigEndian.Uint16(pkt[word1Off : word1Off+2])
+	oldW2 := readChecksumWord(pkt, word2Off, totalLen)
+	binary.BigEndian.PutUint16(pkt[optOff+2:optOff+4], targetMSS)
+	newW1 := binary.BigEndian.Uint16(pkt[word1Off : word1Off+2])
+	newW2 := readChecksumWord(pkt, word2Off, totalLen)
+	newCsum := UpdateChecksum16(oldCsum, oldW1, newW1)
+	newCsum = UpdateChecksum16(newCsum, oldW2, newW2)
+	binary.BigEndian.PutUint16(pkt[tcpStart+16:tcpStart+18], newCsum)
+}
+
+func insertIPv6TCPMSS(pkt []byte, info PacketInfo, targetMSS uint16, tunMTU int) ([]byte, bool) {
+	tcpStart := info.IPHeaderLen
+	optStart := tcpStart + 20
 	dataOffset := pkt[tcpStart+12] >> 4
 	if dataOffset >= 15 || info.TotalLen+4 > tunMTU {
-		return pkt, false, nil
+		return pkt, false
 	}
 
 	oldLen := info.TotalLen
@@ -180,5 +192,5 @@ func ClampTCPMSS(pkt []byte, info PacketInfo, effectiveBudget, tunMTU int) ([]by
 	updatedInfo.L4HeaderLen += 4
 	csum := ComputeTCPChecksum(pkt, updatedInfo)
 	binary.BigEndian.PutUint16(pkt[tcpStart+16:tcpStart+18], csum)
-	return pkt, true, nil
+	return pkt, true
 }

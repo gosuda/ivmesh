@@ -46,97 +46,111 @@ func makePair(t *testing.T, suiteID uint16, created time.Time) (*SessionCipher, 
 func TestEnvelopeRoundtripAndFrames(t *testing.T) {
 	base := time.Now()
 	for _, suiteID := range aead.SupportedIDs() {
-		a, b := makePair(t, suiteID, base)
-		defer a.Close()
-		defer b.Close()
+		verifyEnvelopeSuiteRoundtrip(t, suiteID, base)
+	}
+}
 
-		// Data frame.
-		payload := []byte("IPv4-packet-data")
-		pkt, ctr, err := a.SealFrameAt(nil, FrameData, payload, base)
-		if err != nil || ctr != 0 || len(pkt) != len(payload)+Overhead {
-			t.Fatalf("SealFrame Data: len=%d ctr=%d err=%v", len(pkt), ctr, err)
-		}
-		if idx, ok := PeekReceiverIndex(pkt); !ok || idx != 202 {
-			t.Fatalf("PeekReceiverIndex got (%d,%v)", idx, ok)
-		}
-		ft, pt, gotCtr, err := b.OpenFrameAt(nil, pkt, base)
-		if err != nil || ft != FrameData || gotCtr != 0 || !bytes.Equal(pt, payload) {
-			t.Fatalf("OpenFrame Data: ft=%v ctr=%d err=%v", ft, gotCtr, err)
-		}
+func verifyEnvelopeSuiteRoundtrip(t *testing.T, suiteID uint16, base time.Time) {
+	t.Helper()
+	a, b := makePair(t, suiteID, base)
+	defer a.Close()
+	defer b.Close()
 
-		// Replay must fail.
-		if _, _, _, err := b.OpenFrameAt(nil, pkt, base); !errors.Is(err, ErrReplayDetected) {
-			t.Fatalf("expected replay error, got %v", err)
-		}
+	payload := []byte("IPv4-packet-data")
+	verifyEnvelopeDataAndReplay(t, a, b, payload, base)
+	verifyEnvelopeControlFrames(t, a, b, payload, base)
+	verifyEnvelopeRekeyBounds(t, a, payload, base)
+}
 
-		// Keepalive frame (0-byte plaintext).
-		kpkt, _, err := a.SealFrameAt(nil, FrameKeepalive, nil, base)
-		if err != nil || len(kpkt) != Overhead {
-			t.Fatalf("SealFrame Keepalive: len=%d err=%v", len(kpkt), err)
-		}
-		ft, pt, _, err = b.OpenFrameAt(nil, kpkt, base)
-		if err != nil || ft != FrameKeepalive || len(pt) != 0 {
-			t.Fatalf("OpenFrame Keepalive: %v %d %v", ft, len(pt), err)
-		}
+func verifyEnvelopeDataAndReplay(t *testing.T, a, b *SessionCipher, payload []byte, base time.Time) {
+	t.Helper()
+	pkt, ctr, err := a.SealFrameAt(nil, FrameData, payload, base)
+	if err != nil || ctr != 0 || len(pkt) != len(payload)+Overhead {
+		t.Fatalf("SealFrame Data: len=%d ctr=%d err=%v", len(pkt), ctr, err)
+	}
+	if idx, ok := PeekReceiverIndex(pkt); !ok || idx != 202 {
+		t.Fatalf("PeekReceiverIndex got (%d,%v)", idx, ok)
+	}
+	ft, pt, gotCtr, err := b.OpenFrameAt(nil, pkt, base)
+	if err != nil || ft != FrameData || gotCtr != 0 || !bytes.Equal(pt, payload) {
+		t.Fatalf("OpenFrame Data: ft=%v ctr=%d err=%v", ft, gotCtr, err)
+	}
+	if _, _, _, err := b.OpenFrameAt(nil, pkt, base); !errors.Is(err, ErrReplayDetected) {
+		t.Fatalf("expected replay error, got %v", err)
+	}
+}
 
-		// PingProbe 17-byte request.
-		pp, err := (PingProbe{Kind: PingKindRequest, ProbeID: 99, TxMonoNano: 123456}).Marshal()
-		if err != nil {
-			t.Fatal(err)
-		}
-		ppkt, _, err := a.SealFrameAt(nil, FramePingProbe, pp[:], base)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ft, pt, _, err = b.OpenFrameAt(nil, ppkt, base)
-		if err != nil || ft != FramePingProbe {
-			t.Fatalf("OpenFrame PingProbe: %v %v", ft, err)
-		}
-		gotPP, err := UnmarshalPingProbe(pt)
-		if err != nil || gotPP.Kind != PingKindRequest || gotPP.ProbeID != 99 || gotPP.TxMonoNano != 123456 {
-			t.Fatalf("PingProbe mismatch: %+v %v", gotPP, err)
-		}
+func verifyEnvelopeControlFrames(t *testing.T, a, b *SessionCipher, payload []byte, base time.Time) {
+	t.Helper()
+	kpkt, _, err := a.SealFrameAt(nil, FrameKeepalive, nil, base)
+	if err != nil || len(kpkt) != Overhead {
+		t.Fatalf("SealFrame Keepalive: len=%d err=%v", len(kpkt), err)
+	}
+	ft, pt, _, err := b.OpenFrameAt(nil, kpkt, base)
+	if err != nil || ft != FrameKeepalive || len(pt) != 0 {
+		t.Fatalf("OpenFrame Keepalive: %v %d %v", ft, len(pt), err)
+	}
 
-		// Reserved frame rejected.
-		if _, _, err := a.SealFrameAt(nil, FrameReserved, []byte("x"), base); !errors.Is(err, ErrInvalidFrameType) {
-			t.Fatalf("expected ErrInvalidFrameType, got %v", err)
-		}
+	verifyEnvelopePingProbe(t, a, b, base)
 
-		// Tampered packet must fail auth without advancing replay window.
-		pkt2, _, err := a.SealFrameAt(nil, FrameData, payload, base)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tampered := append([]byte(nil), pkt2...)
-		tampered[len(tampered)-1] ^= 0x01
-		if _, _, _, err := b.OpenFrameAt(nil, tampered, base); !errors.Is(err, ErrAuthFailed) {
-			t.Fatalf("expected ErrAuthFailed, got %v", err)
-		}
-		// Original valid packet2 must still decrypt!
-		if _, _, _, err := b.OpenFrameAt(nil, pkt2, base); err != nil {
-			t.Fatalf("tampered packet poisoned replay window: %v", err)
-		}
+	if _, _, err := a.SealFrameAt(nil, FrameReserved, []byte("x"), base); !errors.Is(err, ErrInvalidFrameType) {
+		t.Fatalf("expected ErrInvalidFrameType, got %v", err)
+	}
 
-		// Soft/hard rekey bounds.
-		softAfter := a.SoftRekeyAfter()
-		if softAfter < SoftRekeyMin || softAfter > SoftRekeyMax {
-			t.Fatalf("SoftRekeyAfter=%v outside [%v, %v]", softAfter, SoftRekeyMin, SoftRekeyMax)
-		}
-		if a.NeedsSoftRekey(base.Add(softAfter - time.Second)) {
-			t.Fatalf("premature soft rekey before %v", softAfter)
-		}
-		if !a.NeedsSoftRekey(base.Add(softAfter)) {
-			t.Fatalf("expected soft rekey at %v", softAfter)
-		}
-		if a.IsHardExpired(base.Add(HardRekeyTime - time.Second)) {
-			t.Fatalf("premature hard expiry")
-		}
-		if !a.IsHardExpired(base.Add(HardRekeyTime)) {
-			t.Fatalf("expected hard expiry at 180s")
-		}
-		if _, _, err := a.SealFrameAt(nil, FrameData, payload, base.Add(HardRekeyTime)); !errors.Is(err, ErrSessionExpired) {
-			t.Fatalf("expected ErrSessionExpired, got %v", err)
-		}
+	pkt2, _, err := a.SealFrameAt(nil, FrameData, payload, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := append([]byte(nil), pkt2...)
+	tampered[len(tampered)-1] ^= 0x01
+	if _, _, _, err := b.OpenFrameAt(nil, tampered, base); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("expected ErrAuthFailed, got %v", err)
+	}
+	if _, _, _, err := b.OpenFrameAt(nil, pkt2, base); err != nil {
+		t.Fatalf("tampered packet poisoned replay window: %v", err)
+	}
+}
+
+func verifyEnvelopePingProbe(t *testing.T, a, b *SessionCipher, base time.Time) {
+	t.Helper()
+	pp, err := (PingProbe{Kind: PingKindRequest, ProbeID: 99, TxMonoNano: 123456}).Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ppkt, _, err := a.SealFrameAt(nil, FramePingProbe, pp[:], base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ft, pt, _, err := b.OpenFrameAt(nil, ppkt, base)
+	if err != nil || ft != FramePingProbe {
+		t.Fatalf("OpenFrame PingProbe: %v %v", ft, err)
+	}
+	gotPP, err := UnmarshalPingProbe(pt)
+	if err != nil || gotPP.Kind != PingKindRequest || gotPP.ProbeID != 99 || gotPP.TxMonoNano != 123456 {
+		t.Fatalf("PingProbe mismatch: %+v %v", gotPP, err)
+	}
+}
+
+func verifyEnvelopeRekeyBounds(t *testing.T, a *SessionCipher, payload []byte, base time.Time) {
+	t.Helper()
+	softAfter := a.SoftRekeyAfter()
+	if softAfter < SoftRekeyMin || softAfter > SoftRekeyMax {
+		t.Fatalf("SoftRekeyAfter=%v outside [%v, %v]", softAfter, SoftRekeyMin, SoftRekeyMax)
+	}
+	if a.NeedsSoftRekey(base.Add(softAfter - time.Second)) {
+		t.Fatalf("premature soft rekey before %v", softAfter)
+	}
+	if !a.NeedsSoftRekey(base.Add(softAfter)) {
+		t.Fatalf("expected soft rekey at %v", softAfter)
+	}
+	if a.IsHardExpired(base.Add(HardRekeyTime - time.Second)) {
+		t.Fatalf("premature hard expiry")
+	}
+	if !a.IsHardExpired(base.Add(HardRekeyTime)) {
+		t.Fatalf("expected hard expiry at 180s")
+	}
+	if _, _, err := a.SealFrameAt(nil, FrameData, payload, base.Add(HardRekeyTime)); !errors.Is(err, ErrSessionExpired) {
+		t.Fatalf("expected ErrSessionExpired, got %v", err)
 	}
 }
 
@@ -164,7 +178,7 @@ func TestSoftRekeyJitterDistribution(t *testing.T) {
 	var maxVal time.Duration
 	var sum float64
 
-	for i := 0; i < samples; i++ {
+	for i := range samples {
 		sc, err := NewSessionCipher(SessionKeys{
 			SuiteID: aead.SuiteAES256GCM, LocalRxIndex: 1, RemoteRxIndex: 2,
 			TxKey: key, TxIV: iv, RxKey: key, RxIV: iv, CreatedAt: base,
@@ -276,7 +290,7 @@ func TestReplayWindowNoWordAliasing(t *testing.T) {
 	}
 
 	// Exhaustive sweep across every word-alignment offset for diff = 2047.
-	for base := uint64(0); base < 128; base++ {
+	for base := range uint64(128) {
 		var w3 ReplayWindow
 		if !w3.Accept(base) {
 			t.Fatalf("base=%d initial Accept failed", base)

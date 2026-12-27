@@ -51,10 +51,8 @@ func TestLPMTableConcurrentLockFreeReads(t *testing.T) {
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
 
-	for r := 0; r < 8; r++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 8 {
+		wg.Go(func() {
 			ip := netip.MustParseAddr("10.240.0.42")
 			for {
 				select {
@@ -68,7 +66,7 @@ func TestLPMTableConcurrentLockFreeReads(t *testing.T) {
 					}
 				}
 			}
-		}()
+		})
 	}
 
 	for w := 2; w <= 50; w++ {
@@ -153,9 +151,9 @@ func TestEgressFilterExitNodeBlocklistAndUnmap(t *testing.T) {
 	blocked := []string{
 		"127.0.0.1",
 		"::1",
-		"::ffff:127.0.0.1",          // IPv4-mapped IPv6 loopback bypass
-		"169.254.169.254",           // Cloud IMDS
-		"::ffff:169.254.169.254",    // IPv4-mapped IPv6 IMDS bypass
+		"::ffff:127.0.0.1",       // IPv4-mapped IPv6 loopback bypass
+		"169.254.169.254",        // Cloud IMDS
+		"::ffff:169.254.169.254", // IPv4-mapped IPv6 IMDS bypass
 		"0.0.0.0",
 		"::",
 		"255.255.255.255",
@@ -164,18 +162,18 @@ func TestEgressFilterExitNodeBlocklistAndUnmap(t *testing.T) {
 		"fec0::1",
 		"224.0.0.251",
 		"ff02::1",
-		"100::1",                    // Discard
-		"64:ff9b::1.1.1.1",          // NAT64
-		"64:ff9b:1::1",              // Local NAT64
-		"10.0.0.1",                  // RFC 1918
-		"172.16.5.4",                // RFC 1918
-		"192.168.1.1",               // RFC 1918
-		"100.64.0.5",                // CGNAT
-		"fd12:3456:789a::1",         // ULA
-		"203.0.113.5",               // Mounted VPN CIDR
-		"198.51.100.10",             // Host-local self-reflection IPv4
-		"::ffff:198.51.100.10",      // IPv4-mapped host-local self-reflection
-		"2001:db8:1::10",            // Host-local self-reflection IPv6
+		"100::1",               // Discard
+		"64:ff9b::1.1.1.1",     // NAT64
+		"64:ff9b:1::1",         // Local NAT64
+		"10.0.0.1",             // RFC 1918
+		"172.16.5.4",           // RFC 1918
+		"192.168.1.1",          // RFC 1918
+		"100.64.0.5",           // CGNAT
+		"fd12:3456:789a::1",    // ULA
+		"203.0.113.5",          // Mounted VPN CIDR
+		"198.51.100.10",        // Host-local self-reflection IPv4
+		"::ffff:198.51.100.10", // IPv4-mapped host-local self-reflection
+		"2001:db8:1::10",       // Host-local self-reflection IPv6
 	}
 
 	protos := []EgressProto{EgressProtoTCP, EgressProtoUDP, EgressProtoICMP}
@@ -236,8 +234,26 @@ func TestEgressFilterSubnetAndInteropModes(t *testing.T) {
 	}
 }
 
+func hasExitRoute(routes []RouteSpec, dst string, blackhole bool, dev string) bool {
+	wantDst := netip.MustParsePrefix(dst)
+	for _, r := range routes {
+		if r.Dst == wantDst && r.Table == DefaultLinuxRouteTable && r.Blackhole == blackhole && (dev == "" || r.Device == dev) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSuppressRule(rules []PolicyRule, family int) bool {
+	for _, rule := range rules {
+		if rule.Family == family && rule.SuppressPrefixLen == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func TestBuildLinuxExitNodePlanDualStackAndIPv4OnlyBlackhole(t *testing.T) {
-	// IPv4-only Exit Node on dual-stack host must blackhole ::/0 and keep table 5300 / fwmark 0x40000.
 	plan, err := BuildLinuxExitNodePlan(ExitNodeConfig{
 		TUNName:        "ivm0",
 		HasIPv4:        true,
@@ -254,33 +270,14 @@ func TestBuildLinuxExitNodePlanDualStackAndIPv4OnlyBlackhole(t *testing.T) {
 	if plan.Table != DefaultLinuxRouteTable || plan.FwMark != DefaultLinuxFwMark {
 		t.Fatalf("unexpected table/mark: %d / 0x%x", plan.Table, plan.FwMark)
 	}
-
-	var foundV4Default, foundV6Blackhole, foundV4Suppress, foundV6Suppress, foundMeshInTable bool
-	for _, r := range plan.Routes {
-		if r.Dst == netip.MustParsePrefix("0.0.0.0/0") && !r.Blackhole && r.Device == "ivm0" {
-			foundV4Default = true
-		}
-		if r.Dst == netip.MustParsePrefix("::/0") && r.Blackhole && r.Table == 5300 {
-			foundV6Blackhole = true
-		}
-		if r.Dst == netip.MustParsePrefix("10.240.0.0/16") && r.Table == 5300 {
-			foundMeshInTable = true
-		}
-	}
-	for _, rule := range plan.Rules {
-		if rule.Family == 4 && rule.SuppressPrefixLen == 0 {
-			foundV4Suppress = true
-		}
-		if rule.Family == 6 && rule.SuppressPrefixLen == 0 {
-			foundV6Suppress = true
-		}
-	}
-	if !foundV4Default || !foundV6Blackhole || !foundV4Suppress || !foundV6Suppress || !foundMeshInTable {
-		t.Fatalf("missing expected routes/rules: v4Def=%v v6BH=%v v4Sup=%v v6Sup=%v mesh=%v",
-			foundV4Default, foundV6Blackhole, foundV4Suppress, foundV6Suppress, foundMeshInTable)
+	if !hasExitRoute(plan.Routes, "0.0.0.0/0", false, "ivm0") ||
+		!hasExitRoute(plan.Routes, "::/0", true, "") ||
+		!hasExitRoute(plan.Routes, "10.240.0.0/16", false, "") ||
+		!hasSuppressRule(plan.Rules, 4) ||
+		!hasSuppressRule(plan.Rules, 6) {
+		t.Fatalf("missing expected IPv4-only exit node routes/rules: %+v", plan)
 	}
 
-	// AllowLANAccess=false must omit suppress_prefixlength 0 rules while keeping mesh CIDRs in table 5300.
 	noLAN, err := BuildLinuxExitNodePlan(ExitNodeConfig{
 		TUNName:        "ivm0",
 		HasIPv4:        false,
@@ -290,25 +287,14 @@ func TestBuildLinuxExitNodePlanDualStackAndIPv4OnlyBlackhole(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IPv6-only plan failed: %v", err)
 	}
-	for _, rule := range noLAN.Rules {
-		if rule.SuppressPrefixLen == 0 {
-			t.Fatalf("unexpected suppress_prefixlength 0 rule when AllowLANAccess=false")
-		}
+	if hasSuppressRule(noLAN.Rules, 4) || hasSuppressRule(noLAN.Rules, 6) {
+		t.Fatalf("unexpected suppress_prefixlength 0 rule when AllowLANAccess=false")
 	}
-	foundV4BH := false
-	for _, r := range noLAN.Routes {
-		if r.Dst == netip.MustParsePrefix("0.0.0.0/0") && r.Blackhole {
-			foundV4BH = true
-		}
-	}
-	if !foundV4BH {
+	if !hasExitRoute(noLAN.Routes, "0.0.0.0/0", true, "") {
 		t.Fatalf("expected 0.0.0.0/0 blackhole on IPv6-only Exit Node")
 	}
 
-	// CheckLinuxRPFilter warning check.
-	warns := CheckLinuxRPFilter(func(path string) (string, error) {
-		return "1\n", nil
-	})
+	warns := CheckLinuxRPFilter(func(_ string) (string, error) { return "1\n", nil })
 	if len(warns) != 2 {
 		t.Fatalf("expected 2 rp_filter advisories, got %d", len(warns))
 	}
@@ -349,19 +335,8 @@ func TestEgressFilterRejectsIPv6Zones(t *testing.T) {
 	}
 }
 
-func TestNormalizePrefixAndIPv4MappedIPv6Safety(t *testing.T) {
-	if _, ok := NormalizePrefix(netip.Prefix{}); ok {
-		t.Fatal("expected invalid zero prefix to fail NormalizePrefix")
-	}
-	if _, ok := NormalizePrefix(netip.MustParsePrefix("::ffff:10.0.0.0/64")); ok {
-		t.Fatal("expected ::ffff:10.0.0.0/64 (bits < 96) to fail NormalizePrefix")
-	}
-	got, ok := NormalizePrefix(netip.MustParsePrefix("::ffff:10.1.2.3/104"))
-	if !ok || got != netip.MustParsePrefix("10.0.0.0/8") {
-		t.Fatalf("NormalizePrefix(::ffff:10.1.2.3/104) = (%v, %v), want 10.0.0.0/8", got, ok)
-	}
-
-	// LPMTable must not panic on IPv4-mapped IPv6 prefixes and must match unmapped IPv4 addresses.
+func testLPM4in6Safety(t *testing.T) {
+	t.Helper()
 	tbl := NewLPMTable[string]()
 	tbl.Insert(netip.MustParsePrefix("::ffff:10.0.0.0/104"), "v4-mapped")
 	tbl.Insert(netip.MustParsePrefix("::ffff:10.0.0.0/64"), "invalid-ignored")
@@ -378,8 +353,22 @@ func TestNormalizePrefixAndIPv4MappedIPv6Safety(t *testing.T) {
 	if v, _, found := tbl.Lookup(netip.MustParseAddr("192.0.2.42")); !found || v != "doc" {
 		t.Fatalf("LPM ReplaceAll lookup = (%q, %v), want doc", v, found)
 	}
+}
 
-	// Failover selector rejects invalid prefix and normalizes 4in6 prefix.
+func TestNormalizePrefixAndIPv4MappedIPv6Safety(t *testing.T) {
+	if _, ok := NormalizePrefix(netip.Prefix{}); ok {
+		t.Fatal("expected invalid zero prefix to fail NormalizePrefix")
+	}
+	if _, ok := NormalizePrefix(netip.MustParsePrefix("::ffff:10.0.0.0/64")); ok {
+		t.Fatal("expected ::ffff:10.0.0.0/64 (bits < 96) to fail NormalizePrefix")
+	}
+	got, ok := NormalizePrefix(netip.MustParsePrefix("::ffff:10.1.2.3/104"))
+	if !ok || got != netip.MustParsePrefix("10.0.0.0/8") {
+		t.Fatalf("NormalizePrefix(::ffff:10.1.2.3/104) = (%v, %v), want 10.0.0.0/8", got, ok)
+	}
+
+	testLPM4in6Safety(t)
+
 	sel := NewSubnetRouterSelector()
 	if _, ok := sel.Upsert(SubnetCandidate{NodeID: "bad", Prefix: netip.Prefix{}, RouteInfo: PeerRouteInfo{Alive: true}}); ok {
 		t.Fatal("expected invalid prefix Upsert to be ignored")
@@ -391,7 +380,6 @@ func TestNormalizePrefixAndIPv4MappedIPv6Safety(t *testing.T) {
 		t.Fatalf("Active(10.42.0.0/16) = (%+v, %v), want n1", active, ok)
 	}
 
-	// BuildLinuxExitNodePlan normalizes 4in6 mounted CIDRs.
 	plan, err := BuildLinuxExitNodePlan(ExitNodeConfig{
 		TUNName:          "ivm0",
 		HasIPv4:          true,
@@ -400,13 +388,7 @@ func TestNormalizePrefixAndIPv4MappedIPv6Safety(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildLinuxExitNodePlan: %v", err)
 	}
-	foundNorm := false
-	for _, r := range plan.Routes {
-		if r.Dst == netip.MustParsePrefix("10.240.0.0/16") && r.Family == 4 {
-			foundNorm = true
-		}
-	}
-	if !foundNorm {
+	if !hasExitRoute(plan.Routes, "10.240.0.0/16", false, "") {
 		t.Fatalf("expected normalized 10.240.0.0/16 route in exit node plan, got %+v", plan.Routes)
 	}
 }

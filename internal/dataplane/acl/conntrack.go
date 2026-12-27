@@ -338,17 +338,27 @@ func (ct *ConnTrack) removeLocked(e *ctEntry) {
 	e.next = nil
 }
 
+// PacketCheck bundles the per-packet inputs for CheckOutboundPreFilter and
+// CheckInbound without exceeding parameter-count limits.
+type PacketCheck struct {
+	Owner OwnerBinding
+	Src   Principal
+	Dst   Principal
+	Pkt   []byte
+	Info  l3.PacketInfo
+}
+
 // CheckOutboundPreFilter enforces the bidirectional sender pre-filter:
 // an outbound packet is permitted if EITHER it matches an active inbound
 // ConnTrack entry (return flow or related ICMP error) OR the compiled egress
 // ACL allows it (in which case an outbound ConnTrack entry is recorded).
-func CheckOutboundPreFilter(policy *CompiledPolicy, ct *ConnTrack, owner OwnerBinding, src, dst Principal, pkt []byte, info l3.PacketInfo) Decision {
-	if ct != nil && ct.MatchReturn(DirInbound, owner, pkt, info) {
+func CheckOutboundPreFilter(policy *CompiledPolicy, ct *ConnTrack, check PacketCheck) Decision {
+	if ct != nil && ct.MatchReturn(DirInbound, check.Owner, check.Pkt, check.Info) {
 		return Decision{Allowed: true, MatchedRuleID: "conntrack-inbound-return", FromConnTrack: true}
 	}
-	dec := policy.Evaluate(src, dst, info.Proto, info.DstPort)
+	dec := policy.Evaluate(check.Src, check.Dst, check.Info.Proto, check.Info.DstPort)
 	if dec.Allowed && ct != nil {
-		ct.Record(DirOutbound, owner, info)
+		ct.Record(DirOutbound, check.Owner, check.Info)
 	}
 	return dec
 }
@@ -357,13 +367,13 @@ func CheckOutboundPreFilter(policy *CompiledPolicy, ct *ConnTrack, owner OwnerBi
 // allows immediately if it matches an active outbound ConnTrack entry (return
 // flow or related ICMP error); otherwise evaluates the compiled ACL and records
 // an inbound ConnTrack entry on allow.
-func CheckInbound(policy *CompiledPolicy, ct *ConnTrack, owner OwnerBinding, src, dst Principal, pkt []byte, info l3.PacketInfo) Decision {
-	if ct != nil && ct.MatchReturn(DirOutbound, owner, pkt, info) {
+func CheckInbound(policy *CompiledPolicy, ct *ConnTrack, check PacketCheck) Decision {
+	if ct != nil && ct.MatchReturn(DirOutbound, check.Owner, check.Pkt, check.Info) {
 		return Decision{Allowed: true, MatchedRuleID: "conntrack-outbound-return", FromConnTrack: true}
 	}
-	dec := policy.Evaluate(src, dst, info.Proto, info.DstPort)
+	dec := policy.Evaluate(check.Src, check.Dst, check.Info.Proto, check.Info.DstPort)
 	if dec.Allowed && ct != nil {
-		ct.Record(DirInbound, owner, info)
+		ct.Record(DirInbound, check.Owner, check.Info)
 	}
 	return dec
 }

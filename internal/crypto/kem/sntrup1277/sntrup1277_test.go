@@ -29,7 +29,7 @@ func (d *detReader) Read(p []byte) (int, error) {
 			h := sha512.New()
 			h.Write(d.seed[:])
 			var c [8]byte
-			for i := 0; i < 8; i++ {
+			for i := range 8 {
 				c[i] = byte(d.ctr >> uint(8*i))
 			}
 			d.ctr++
@@ -138,7 +138,7 @@ func TestEncodeDecodeRoundtrip(t *testing.T) {
 	}
 
 	var h [P]int16
-	for i := 0; i < P; i++ {
+	for i := range P {
 		h[i] = fqFreeze(int32(randBuf[i] % Q))
 	}
 	var pk [PublicKeySize]byte
@@ -150,7 +150,7 @@ func TestEncodeDecodeRoundtrip(t *testing.T) {
 	}
 
 	var c, c2 [P]int16
-	for i := 0; i < P; i++ {
+	for i := range P {
 		c[i] = fqRound(h[i])
 	}
 	var cEnc [RoundedBytes]byte
@@ -269,7 +269,7 @@ func TestDecapsulateTimingSanity(t *testing.T) {
 	badCT[RoundedBytes] ^= 0xAA
 
 	// Warm up.
-	for i := 0; i < 6; i++ {
+	for range 6 {
 		_ = Decapsulate(sk, &validCT)
 		_ = Decapsulate(sk, &badCT)
 	}
@@ -277,7 +277,7 @@ func TestDecapsulateTimingSanity(t *testing.T) {
 	// Collect interleaved samples to cancel CPU frequency drift and GC jitter.
 	const n = 40
 	var vTimes, bTimes [n]float64
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if i&1 == 0 {
 			t0 := time.Now()
 			ss := Decapsulate(sk, &validCT)

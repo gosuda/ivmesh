@@ -78,50 +78,59 @@ func FuzzKeyStoreLoadBytes(f *testing.F) {
 	f.Add(append(marshalEntries(singleEntry), 0x00))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		k, err := NewSoftwareKEK("fuzz-kek", masterKey)
-		if err != nil {
-			t.Fatalf("NewSoftwareKEK: %v", err)
-		}
-		defer k.Close()
-
-		fs := &FileKeyStore{
-			sealer:  k,
-			entries: make(map[string][]byte),
-		}
-		if err := fs.loadBytes(data); err == nil {
-			// Every loaded key must be non-empty.
-			for key := range fs.entries {
-				if key == "" {
-					t.Fatalf("loadBytes accepted empty key ID")
-				}
-			}
-			_ = fs.Close()
-		}
-
-		entries, err := unmarshalEntries(data)
-		if err == nil {
-			for key := range entries {
-				if key == "" {
-					t.Fatalf("unmarshalEntries accepted empty key ID")
-				}
-			}
-			// Round-trip valid entries through marshalEntries -> unmarshalEntries.
-			rtBytes := marshalEntries(entries)
-			rtEntries, rtErr := unmarshalEntries(rtBytes)
-			if rtErr != nil {
-				t.Fatalf("unmarshalEntries round-trip failed: %v", rtErr)
-			}
-			if len(rtEntries) != len(entries) {
-				t.Fatalf("round-trip entry count = %d, want %d", len(rtEntries), len(entries))
-			}
-			for key, wantVal := range entries {
-				gotVal, ok := rtEntries[key]
-				if !ok || !bytes.Equal(gotVal, wantVal) {
-					t.Fatalf("round-trip mismatch for key %q", key)
-				}
-				clear(wantVal)
-				clear(gotVal)
-			}
-		}
+		fuzzVerifyLoadBytes(t, masterKey, data)
+		fuzzVerifyUnmarshalRoundTrip(t, data)
 	})
+}
+
+func fuzzVerifyLoadBytes(t *testing.T, masterKey, data []byte) {
+	t.Helper()
+	k, err := NewSoftwareKEK("fuzz-kek", masterKey)
+	if err != nil {
+		t.Fatalf("NewSoftwareKEK: %v", err)
+	}
+	defer k.Close()
+
+	fs := &FileKeyStore{
+		sealer:  k,
+		entries: make(map[string][]byte),
+	}
+	if err := fs.loadBytes(data); err != nil {
+		return
+	}
+	for key := range fs.entries {
+		if key == "" {
+			t.Fatalf("loadBytes accepted empty key ID")
+		}
+	}
+	_ = fs.Close()
+}
+
+func fuzzVerifyUnmarshalRoundTrip(t *testing.T, data []byte) {
+	t.Helper()
+	entries, err := unmarshalEntries(data)
+	if err != nil {
+		return
+	}
+	for key := range entries {
+		if key == "" {
+			t.Fatalf("unmarshalEntries accepted empty key ID")
+		}
+	}
+	rtBytes := marshalEntries(entries)
+	rtEntries, rtErr := unmarshalEntries(rtBytes)
+	if rtErr != nil {
+		t.Fatalf("unmarshalEntries round-trip failed: %v", rtErr)
+	}
+	if len(rtEntries) != len(entries) {
+		t.Fatalf("round-trip entry count = %d, want %d", len(rtEntries), len(entries))
+	}
+	for key, wantVal := range entries {
+		gotVal, ok := rtEntries[key]
+		if !ok || !bytes.Equal(gotVal, wantVal) {
+			t.Fatalf("round-trip mismatch for key %q", key)
+		}
+		clear(wantVal)
+		clear(gotVal)
+	}
 }

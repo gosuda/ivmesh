@@ -511,41 +511,52 @@ func marshalEntries(entries map[string][]byte) []byte {
 	return out
 }
 
+func readEntry(data []byte, pos int) (key string, val []byte, nextPos int, err error) {
+	if len(data)-pos < 4 {
+		return "", nil, 0, ErrInvalidFormat
+	}
+	kLenU32 := binary.BigEndian.Uint32(data[pos : pos+4])
+	pos += 4
+	if kLenU32 == 0 || uint64(kLenU32) > uint64(len(data)-pos) {
+		return "", nil, 0, ErrInvalidFormat
+	}
+	kLen := int(kLenU32)
+	key = string(data[pos : pos+kLen])
+	pos += kLen
+	if len(data)-pos < 4 {
+		return "", nil, 0, ErrInvalidFormat
+	}
+	vLenU32 := binary.BigEndian.Uint32(data[pos : pos+4])
+	pos += 4
+	if uint64(vLenU32) > uint64(len(data)-pos) {
+		return "", nil, 0, ErrInvalidFormat
+	}
+	vLen := int(vLenU32)
+	val = make([]byte, vLen)
+	copy(val, data[pos:pos+vLen])
+	return key, val, pos + vLen, nil
+}
+
 func unmarshalEntries(data []byte) (map[string][]byte, error) {
 	if len(data) < 4 {
 		return nil, ErrInvalidFormat
 	}
 	countU32 := binary.BigEndian.Uint32(data[:4])
-	pos := 4
 	if countU32 > 1<<20 {
 		return nil, ErrInvalidFormat
 	}
+	pos := 4
 	count := int(countU32)
 	entries := make(map[string][]byte, count)
-	for i := 0; i < count; i++ {
-		if len(data)-pos < 4 {
-			return nil, ErrInvalidFormat
+	for range count {
+		key, val, nextPos, err := readEntry(data, pos)
+		if err != nil {
+			for _, v := range entries {
+				clear(v)
+			}
+			return nil, err
 		}
-		kLenU32 := binary.BigEndian.Uint32(data[pos : pos+4])
-		pos += 4
-		if kLenU32 == 0 || uint64(kLenU32) > uint64(len(data)-pos) {
-			return nil, ErrInvalidFormat
-		}
-		kLen := int(kLenU32)
-		key := string(data[pos : pos+kLen])
-		pos += kLen
-		if len(data)-pos < 4 {
-			return nil, ErrInvalidFormat
-		}
-		vLenU32 := binary.BigEndian.Uint32(data[pos : pos+4])
-		pos += 4
-		if uint64(vLenU32) > uint64(len(data)-pos) {
-			return nil, ErrInvalidFormat
-		}
-		vLen := int(vLenU32)
-		val := make([]byte, vLen)
-		copy(val, data[pos:pos+vLen])
-		pos += vLen
+		pos = nextPos
 		entries[key] = val
 	}
 	if pos != len(data) {

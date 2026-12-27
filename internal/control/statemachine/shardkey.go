@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 )
 
 // Domain identifies a logical shard partition in the 64-bit ShardKey.
@@ -155,9 +156,7 @@ func (d *ExtendibleDir) Clone() *ExtendibleDir {
 		return nil
 	}
 	depths := make(map[uint16]uint8, len(d.depths))
-	for k, v := range d.depths {
-		depths[k] = v
-	}
+	maps.Copy(depths, d.depths)
 	lut := make([]uint16, len(d.lut))
 	copy(lut, d.lut)
 	return &ExtendibleDir{

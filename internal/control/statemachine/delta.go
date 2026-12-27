@@ -1,6 +1,7 @@
 package statemachine
 
 import (
+	"maps"
 	"sync"
 	"sync/atomic"
 )
@@ -305,15 +306,11 @@ func (s *MeshReadSnapshot) PublishClone(
 	classes *SelectorClassTable,
 ) *MeshReadSnapshot {
 	nextBuckets := make(map[ShardKey]*BucketSnapshot, len(s.Buckets)+len(dirty))
-	for k, v := range s.Buckets {
-		nextBuckets[k] = v
-	}
+	maps.Copy(nextBuckets, s.Buckets)
 	for _, k := range deleted {
 		delete(nextBuckets, k)
 	}
-	for k, v := range dirty {
-		nextBuckets[k] = v
-	}
+	maps.Copy(nextBuckets, dirty)
 	// Build sorted BucketVersions slice deterministically.
 	keys := make([]ShardKey, 0, len(nextBuckets))
 	for k := range nextBuckets {

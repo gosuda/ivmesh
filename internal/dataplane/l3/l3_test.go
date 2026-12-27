@@ -7,18 +7,29 @@ import (
 	"testing"
 )
 
-func buildIPv4TCPSYN(src, dst netip.Addr, srcPort, dstPort uint16, mss uint16, includeMSS bool, oddPad bool, payload []byte) []byte {
+type ipv4TCPSYNSpec struct {
+	src        netip.Addr
+	dst        netip.Addr
+	srcPort    uint16
+	dstPort    uint16
+	mss        uint16
+	includeMSS bool
+	oddPad     bool
+	payload    []byte
+}
+
+func buildIPv4TCPSYN(spec ipv4TCPSYNSpec) []byte {
 	var opts []byte
-	if oddPad {
+	if spec.oddPad {
 		opts = append(opts, 1) // NOP to force odd alignment
 	}
-	if includeMSS {
-		opts = append(opts, 2, 4, byte(mss>>8), byte(mss))
+	if spec.includeMSS {
+		opts = append(opts, 2, 4, byte(spec.mss>>8), byte(spec.mss))
 	}
 	for len(opts)%4 != 0 {
 		opts = append(opts, 1) // NOP pad to 32-bit boundary
 	}
-	tcpLen := 20 + len(opts) + len(payload)
+	tcpLen := 20 + len(opts) + len(spec.payload)
 	totalLen := 20 + tcpLen
 	pkt := make([]byte, totalLen)
 	pkt[0] = 0x45
@@ -26,21 +37,21 @@ func buildIPv4TCPSYN(src, dst netip.Addr, srcPort, dstPort uint16, mss uint16, i
 	binary.BigEndian.PutUint16(pkt[6:8], 0x4000) // DF
 	pkt[8] = 64
 	pkt[9] = ProtoTCP
-	s4 := src.As4()
-	d4 := dst.As4()
+	s4 := spec.src.As4()
+	d4 := spec.dst.As4()
 	copy(pkt[12:16], s4[:])
 	copy(pkt[16:20], d4[:])
 	binary.BigEndian.PutUint16(pkt[10:12], ComputeChecksum(pkt[:20]))
 
 	tcp := pkt[20:]
-	binary.BigEndian.PutUint16(tcp[0:2], srcPort)
-	binary.BigEndian.PutUint16(tcp[2:4], dstPort)
+	binary.BigEndian.PutUint16(tcp[0:2], spec.srcPort)
+	binary.BigEndian.PutUint16(tcp[2:4], spec.dstPort)
 	dataOff := uint8((20 + len(opts)) / 4)
 	tcp[12] = dataOff << 4
 	tcp[13] = TCPFlagSYN
 	binary.BigEndian.PutUint16(tcp[14:16], 65535)
 	copy(tcp[20:], opts)
-	copy(tcp[20+len(opts):], payload)
+	copy(tcp[20+len(opts):], spec.payload)
 
 	info, err := Parse(pkt)
 	if err != nil {
@@ -50,36 +61,47 @@ func buildIPv4TCPSYN(src, dst netip.Addr, srcPort, dstPort uint16, mss uint16, i
 	return pkt
 }
 
-func buildIPv6TCPSYN(src, dst netip.Addr, srcPort, dstPort uint16, mss uint16, includeMSS bool, extraOpts []byte, tfoPayload []byte) []byte {
+type ipv6TCPSYNSpec struct {
+	src        netip.Addr
+	dst        netip.Addr
+	srcPort    uint16
+	dstPort    uint16
+	mss        uint16
+	includeMSS bool
+	extraOpts  []byte
+	tfoPayload []byte
+}
+
+func buildIPv6TCPSYN(spec ipv6TCPSYNSpec) []byte {
 	var opts []byte
-	if includeMSS {
-		opts = append(opts, 2, 4, byte(mss>>8), byte(mss))
+	if spec.includeMSS {
+		opts = append(opts, 2, 4, byte(spec.mss>>8), byte(spec.mss))
 	}
-	opts = append(opts, extraOpts...)
+	opts = append(opts, spec.extraOpts...)
 	for len(opts)%4 != 0 {
 		opts = append(opts, 1)
 	}
-	tcpLen := 20 + len(opts) + len(tfoPayload)
+	tcpLen := 20 + len(opts) + len(spec.tfoPayload)
 	totalLen := 40 + tcpLen
 	pkt := make([]byte, totalLen, totalLen+16) // include tailroom for in-place insertion
 	pkt[0] = 0x60
 	binary.BigEndian.PutUint16(pkt[4:6], uint16(tcpLen))
 	pkt[6] = ProtoTCP
 	pkt[7] = 64
-	s6 := src.As16()
-	d6 := dst.As16()
+	s6 := spec.src.As16()
+	d6 := spec.dst.As16()
 	copy(pkt[8:24], s6[:])
 	copy(pkt[24:40], d6[:])
 
 	tcp := pkt[40:]
-	binary.BigEndian.PutUint16(tcp[0:2], srcPort)
-	binary.BigEndian.PutUint16(tcp[2:4], dstPort)
+	binary.BigEndian.PutUint16(tcp[0:2], spec.srcPort)
+	binary.BigEndian.PutUint16(tcp[2:4], spec.dstPort)
 	dataOff := uint8((20 + len(opts)) / 4)
 	tcp[12] = dataOff << 4
 	tcp[13] = TCPFlagSYN
 	binary.BigEndian.PutUint16(tcp[14:16], 65535)
 	copy(tcp[20:], opts)
-	copy(tcp[20+len(opts):], tfoPayload)
+	copy(tcp[20+len(opts):], spec.tfoPayload)
 
 	info, err := Parse(pkt)
 	if err != nil {
@@ -167,7 +189,10 @@ func TestClampTCPMSSIPv4EvenAndOddAlignment(t *testing.T) {
 	dst := netip.MustParseAddr("10.240.0.20")
 
 	for _, oddPad := range []bool{false, true} {
-		pkt := buildIPv4TCPSYN(src, dst, 40000, 443, 1460, true, oddPad, nil)
+		pkt := buildIPv4TCPSYN(ipv4TCPSYNSpec{
+			src: src, dst: dst, srcPort: 40000, dstPort: 443,
+			mss: 1460, includeMSS: true, oddPad: oddPad,
+		})
 		info, err := Parse(pkt)
 		if err != nil {
 			t.Fatalf("Parse: %v", err)
@@ -199,7 +224,10 @@ func TestClampTCPMSSIPv6InsertionPreservesTFO(t *testing.T) {
 	tfoData := []byte("GET /hello HTTP/1.1\r\n\r\n")
 	// Build IPv6 SYN without MSS option, with a SACK-Permitted option and TFO payload.
 	extraOpt := []byte{4, 2, 1, 1}
-	pkt := buildIPv6TCPSYN(src, dst, 50000, 443, 0, false, extraOpt, tfoData)
+	pkt := buildIPv6TCPSYN(ipv6TCPSYNSpec{
+		src: src, dst: dst, srcPort: 50000, dstPort: 443,
+		extraOpts: extraOpt, tfoPayload: tfoData,
+	})
 	origLen := len(pkt)
 
 	info, err := Parse(pkt)
@@ -242,7 +270,9 @@ func TestClampTCPMSSIPv6SkipsInsertionWhenDataOffsetFullOrMTUExceeded(t *testing
 
 	// Case 1: DataOffset == 15 (40 bytes of options).
 	fullOpts := bytes.Repeat([]byte{1}, 40)
-	pktFull := buildIPv6TCPSYN(src, dst, 50001, 443, 0, false, fullOpts, nil)
+	pktFull := buildIPv6TCPSYN(ipv6TCPSYNSpec{
+		src: src, dst: dst, srcPort: 50001, dstPort: 443, extraOpts: fullOpts,
+	})
 	infoFull, err := Parse(pktFull)
 	if err != nil {
 		t.Fatal(err)
@@ -254,7 +284,9 @@ func TestClampTCPMSSIPv6SkipsInsertionWhenDataOffsetFullOrMTUExceeded(t *testing
 
 	// Case 2: len(pkt)+4 > tunMTU (1278 bytes + 4 = 1282 > 1280).
 	bigPayload := bytes.Repeat([]byte{'A'}, DefaultTUNMTU-40-20-2)
-	pktBig := buildIPv6TCPSYN(src, dst, 50002, 443, 0, false, nil, bigPayload)
+	pktBig := buildIPv6TCPSYN(ipv6TCPSYNSpec{
+		src: src, dst: dst, srcPort: 50002, dstPort: 443, tfoPayload: bigPayload,
+	})
 	infoBig, err := Parse(pktBig)
 	if err != nil {
 		t.Fatal(err)
@@ -269,7 +301,10 @@ func TestSynthesizeICMPv4FragNeeded(t *testing.T) {
 	src := netip.MustParseAddr("10.240.0.10")
 	dst := netip.MustParseAddr("10.240.0.20")
 	routerIP := netip.MustParseAddr("10.240.0.1")
-	orig := buildIPv4TCPSYN(src, dst, 12345, 443, 1212, true, false, bytes.Repeat([]byte{0xab}, 1100))
+	orig := buildIPv4TCPSYN(ipv4TCPSYNSpec{
+		src: src, dst: dst, srcPort: 12345, dstPort: 443,
+		mss: 1212, includeMSS: true, payload: bytes.Repeat([]byte{0xab}, 1100),
+	})
 	origInfo, err := Parse(orig)
 	if err != nil {
 		t.Fatal(err)
@@ -280,6 +315,27 @@ func TestSynthesizeICMPv4FragNeeded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SynthesizeICMPv4FragNeeded: %v", err)
 	}
+	assertICMPv4FragNeededPacket(t, icmpPkt, icmpv4FragExpect{
+		routerIP: routerIP,
+		src:      src,
+		dst:      dst,
+		srcPort:  12345,
+		dstPort:  443,
+		wantMTU:  ShapedVQUICBudget,
+	})
+}
+
+type icmpv4FragExpect struct {
+	routerIP netip.Addr
+	src      netip.Addr
+	dst      netip.Addr
+	srcPort  uint16
+	dstPort  uint16
+	wantMTU  uint16
+}
+
+func assertICMPv4FragNeededPacket(t *testing.T, icmpPkt []byte, want icmpv4FragExpect) {
+	t.Helper()
 	icmpInfo, err := Parse(icmpPkt)
 	if err != nil {
 		t.Fatalf("Parse(icmpPkt): %v", err)
@@ -287,33 +343,38 @@ func TestSynthesizeICMPv4FragNeeded(t *testing.T) {
 	if icmpInfo.IPVersion != 4 || icmpInfo.Proto != ProtoICMP || icmpInfo.ICMPType != 3 || icmpInfo.ICMPCode != 4 {
 		t.Fatalf("unexpected ICMP info: %+v", icmpInfo)
 	}
-	if icmpInfo.SrcIP != routerIP || icmpInfo.DstIP != src {
-		t.Fatalf("ICMP src/dst = %v -> %v, want %v -> %v", icmpInfo.SrcIP, icmpInfo.DstIP, routerIP, src)
+	if icmpInfo.SrcIP != want.routerIP || icmpInfo.DstIP != want.src {
+		t.Fatalf("ICMP src/dst = %v -> %v, want %v -> %v", icmpInfo.SrcIP, icmpInfo.DstIP, want.routerIP, want.src)
 	}
-	if gotMTU := binary.BigEndian.Uint16(icmpPkt[26:28]); gotMTU != ShapedVQUICBudget {
-		t.Fatalf("Next-Hop MTU = %d, want %d", gotMTU, ShapedVQUICBudget)
+	if gotMTU := binary.BigEndian.Uint16(icmpPkt[26:28]); gotMTU != want.wantMTU {
+		t.Fatalf("Next-Hop MTU = %d, want %d", gotMTU, want.wantMTU)
 	}
-	// Verify IPv4 and ICMP checksums fold to 0.
+	assertValidIPv4ICMPChecksums(t, icmpPkt)
+	emb, ok := ParseICMPErrorEmbedded(icmpPkt, icmpInfo)
+	if !ok {
+		t.Fatal("ParseICMPErrorEmbedded failed")
+	}
+	if emb.SrcIP != want.src || emb.DstIP != want.dst || emb.Proto != ProtoTCP || emb.SrcPort != want.srcPort || emb.DstPort != want.dstPort {
+		t.Fatalf("embedded flow mismatch: %+v", emb)
+	}
+}
+
+func assertValidIPv4ICMPChecksums(t *testing.T, icmpPkt []byte) {
+	t.Helper()
 	if c := ComputeChecksum(icmpPkt[:20]); c != 0 {
 		t.Fatalf("IPv4 header checksum invalid: 0x%04x", c)
 	}
 	if c := ComputeChecksum(icmpPkt[20:]); c != 0 {
 		t.Fatalf("ICMP checksum invalid: 0x%04x", c)
 	}
-	// Verify ParseICMPErrorEmbedded recovers the original 5-tuple.
-	emb, ok := ParseICMPErrorEmbedded(icmpPkt, icmpInfo)
-	if !ok {
-		t.Fatal("ParseICMPErrorEmbedded failed")
-	}
-	if emb.SrcIP != src || emb.DstIP != dst || emb.Proto != ProtoTCP || emb.SrcPort != 12345 || emb.DstPort != 443 {
-		t.Fatalf("embedded flow mismatch: %+v", emb)
-	}
 }
 
 func TestFinalizePartialChecksum(t *testing.T) {
 	src := netip.MustParseAddr("10.240.0.10")
 	dst := netip.MustParseAddr("10.240.0.20")
-	pkt := buildIPv4TCPSYN(src, dst, 40000, 443, 1460, true, false, nil)
+	pkt := buildIPv4TCPSYN(ipv4TCPSYNSpec{
+		src: src, dst: dst, srcPort: 40000, dstPort: 443, mss: 1460, includeMSS: true,
+	})
 	info, err := Parse(pkt)
 	if err != nil {
 		t.Fatal(err)
@@ -339,7 +400,9 @@ func TestFinalizePartialChecksum(t *testing.T) {
 func TestParseZeroAllocs(t *testing.T) {
 	src := netip.MustParseAddr("10.240.0.10")
 	dst := netip.MustParseAddr("10.240.0.20")
-	pkt := buildIPv4TCPSYN(src, dst, 40000, 443, 1460, true, false, nil)
+	pkt := buildIPv4TCPSYN(ipv4TCPSYNSpec{
+		src: src, dst: dst, srcPort: 40000, dstPort: 443, mss: 1460, includeMSS: true,
+	})
 
 	allocs := testing.AllocsPerRun(100, func() {
 		info, err := Parse(pkt)
@@ -413,8 +476,11 @@ func TestSynthesizeICMPv4FragNeededRejectsFragmentsNonEchoAndBroadcastMulticast(
 	dst := netip.MustParseAddr("10.240.0.20")
 	routerIP := netip.MustParseAddr("10.240.0.1")
 
-	// 1. Non-initial IPv4 fragment (FragOffset != 0) must be rejected.
-	fragPkt := buildIPv4TCPSYN(src, dst, 12345, 443, 1212, true, false, bytes.Repeat([]byte{0x11}, 64))
+	// Non-initial IPv4 fragment (FragOffset != 0) must be rejected.
+	fragPkt := buildIPv4TCPSYN(ipv4TCPSYNSpec{
+		src: src, dst: dst, srcPort: 12345, dstPort: 443,
+		mss: 1212, includeMSS: true, payload: bytes.Repeat([]byte{0x11}, 64),
+	})
 	// Set DF + FragOffset=1 (8 bytes).
 	binary.BigEndian.PutUint16(fragPkt[6:8], 0x4000|0x0001)
 	binary.BigEndian.PutUint16(fragPkt[10:12], 0)
@@ -467,14 +533,17 @@ func TestSynthesizeICMPv4FragNeededRejectsFragmentsNonEchoAndBroadcastMulticast(
 		t.Fatalf("ICMP echo request should be eligible: %v", err)
 	}
 
-	// 3. Multicast and limited broadcast DstIP must be rejected.
+	// Multicast and limited broadcast DstIP must be rejected.
 	for _, badDst := range []netip.Addr{
 		netip.MustParseAddr("224.0.0.1"),
 		netip.MustParseAddr("239.255.255.250"),
 		netip.MustParseAddr("255.255.255.255"),
 		netip.MustParseAddr("0.0.0.0"),
 	} {
-		p := buildIPv4TCPSYN(src, badDst, 12345, 443, 1212, true, false, bytes.Repeat([]byte{0x22}, 64))
+		p := buildIPv4TCPSYN(ipv4TCPSYNSpec{
+			src: src, dst: badDst, srcPort: 12345, dstPort: 443,
+			mss: 1212, includeMSS: true, payload: bytes.Repeat([]byte{0x22}, 64),
+		})
 		info, err := Parse(p)
 		if err != nil {
 			t.Fatalf("Parse(badDst %v): %v", badDst, err)

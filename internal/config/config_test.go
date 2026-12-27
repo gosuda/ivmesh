@@ -85,13 +85,15 @@ func TestLoadMeshPolicyAndStripAssertions(t *testing.T) {
 	if len(policy.Spec.Assertions) != 2 {
 		t.Fatalf("original policy assertions were mutated")
 	}
+	assertStrippedPolicyRoundTrip(t, policy.Spec, stripped)
+}
 
-	specOnly := config.StripPolicySpecAssertions(policy.Spec)
+func assertStrippedPolicyRoundTrip(t *testing.T, origSpec *v1alpha1.MeshPolicySpec, stripped *v1alpha1.MeshPolicy) {
+	t.Helper()
+	specOnly := config.StripPolicySpecAssertions(origSpec)
 	if len(specOnly.Assertions) != 0 {
 		t.Fatalf("expected stripped spec assertions to be empty")
 	}
-
-	// MarshalYAML round-trip of stripped policy.
 	outYAML, err := config.MarshalYAML(stripped)
 	if err != nil {
 		t.Fatalf("MarshalYAML: %v", err)
@@ -353,8 +355,8 @@ spec:
 		{"unaligned_storage", func(v *v1alpha1.VsrTuningConfig) { v.StorageSizeLimit = uint64(v.BlockSize) + 1 }},
 	}
 	for _, tc := range invalidVSRSpecs {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			c := &v1alpha1.ControlServerConfig{
 				ApiVersion: v1alpha1.APIVersion,
 				Kind:       v1alpha1.KindControlServerConfig,
@@ -369,10 +371,27 @@ spec:
 	}
 }
 
+func makeValidMeshVeilSpec() *v1alpha1.MeshProfileSpec {
+	s := &v1alpha1.MeshProfileSpec{
+		MeshId: "ops",
+		Veil:   &v1alpha1.VeilTransportSpec{},
+	}
+	config.ApplyMeshProfileSpecDefaults(s)
+	return s
+}
+
 func TestVeilTransportValidationAndControlIVNP(t *testing.T) {
 	t.Parallel()
 
-	// 1. Valid MeshProfile with full VeilTransportSpec and public fallback addresses.
+	assertValidMeshVeilAndDisableFlags(t)
+	assertInvalidMeshVeilCases(t)
+	assertMeshVeilSSRFAndValidEndpoints(t)
+	assertControlServerVeilValidation(t)
+}
+
+func assertValidMeshVeilAndDisableFlags(t *testing.T) {
+	t.Helper()
+
 	validMeshYAML := `
 apiVersion: ivmesh.gosuda.org/v1alpha1
 kind: MeshProfile
@@ -410,7 +429,6 @@ spec:
 		t.Fatalf("expected EffectiveDisableRecordPadding=true when veil.disableRecordPadding=true")
 	}
 
-	// Logical OR across top-level and veil flags.
 	topOnly := &v1alpha1.MeshProfileSpec{DisableVquic: true, DisableRecordPadding: true}
 	if !config.EffectiveDisableVQUIC(topOnly) || !config.EffectiveDisableRecordPadding(topOnly) {
 		t.Fatalf("expected top-level disable flags to be honored")
@@ -419,7 +437,6 @@ spec:
 		t.Fatalf("expected nil spec effective flags to be false")
 	}
 
-	// 2. Reject disabling both VQUIC and VTLS (either via top-level+veil OR both inside veil).
 	bothDisabledTopAndVeil := `
 apiVersion: ivmesh.gosuda.org/v1alpha1
 kind: MeshProfile
@@ -444,16 +461,10 @@ spec:
 	if _, err := config.LoadMeshProfile([]byte(bothDisabledVeil)); err == nil {
 		t.Fatal("expected error when veil disables both VQUIC and VTLS")
 	}
+}
 
-	// 3. Invalid VeilTransportSpec field cases on MeshProfile.
-	makeValidMeshSpec := func() *v1alpha1.MeshProfileSpec {
-		s := &v1alpha1.MeshProfileSpec{
-			MeshId: "ops",
-			Veil:   &v1alpha1.VeilTransportSpec{},
-		}
-		config.ApplyMeshProfileSpecDefaults(s)
-		return s
-	}
+func assertInvalidMeshVeilCases(t *testing.T) {
+	t.Helper()
 
 	tooManySNIs := make([]string, 33)
 	for i := range tooManySNIs {
@@ -515,17 +526,20 @@ spec:
 		{"fallback_ctrl_char", func(v *v1alpha1.VeilTransportSpec) { v.VtlsFallbackAddr = "example.com:443\n" }},
 	}
 	for _, tc := range invalidVeilCases {
-		tc := tc
 		t.Run("veil_"+tc.name, func(t *testing.T) {
-			s := makeValidMeshSpec()
+			t.Parallel()
+			s := makeValidMeshVeilSpec()
 			tc.mutate(s.Veil)
 			if err := config.ValidateMeshProfileSpec(s); err == nil {
 				t.Fatalf("expected ValidateMeshProfileSpec error for %s", tc.name)
 			}
 		})
 	}
+}
 
-	// 4. SSRF guard on MeshProfileSpec.Veil fallback addresses.
+func assertMeshVeilSSRFAndValidEndpoints(t *testing.T) {
+	t.Helper()
+
 	ssrfFallbacks := []string{
 		"localhost:443",
 		"LOCALHOST.:443",
@@ -552,14 +566,14 @@ spec:
 		"[ff02::1]:443",
 	}
 	for _, addr := range ssrfFallbacks {
-		addr := addr
 		t.Run("ssrf_mesh_"+addr, func(t *testing.T) {
-			s := makeValidMeshSpec()
+			t.Parallel()
+			s := makeValidMeshVeilSpec()
 			s.Veil.VtlsFallbackAddr = addr
 			if err := config.ValidateMeshProfileSpec(s); err == nil {
 				t.Fatalf("expected MeshProfileSpec SSRF guard to reject vtlsFallbackAddr=%q", addr)
 			}
-			s2 := makeValidMeshSpec()
+			s2 := makeValidMeshVeilSpec()
 			s2.Veil.VquicFallbackAddr = addr
 			if err := config.ValidateMeshProfileSpec(s2); err == nil {
 				t.Fatalf("expected MeshProfileSpec SSRF guard to reject vquicFallbackAddr=%q", addr)
@@ -567,14 +581,12 @@ spec:
 		})
 	}
 
-	// Public IPv6 fallback is allowed on MeshProfileSpec.
-	sPub6 := makeValidMeshSpec()
+	sPub6 := makeValidMeshVeilSpec()
 	sPub6.Veil.VtlsFallbackAddr = "[2606:4700:4700::1111]:443"
 	if err := config.ValidateMeshProfileSpec(sPub6); err != nil {
 		t.Fatalf("expected public IPv6 fallback to pass on MeshProfileSpec: %v", err)
 	}
 
-	// Valid Advertised endpoint combinations: loopback and ephemeral port-0 matching bind.
 	validEndpointCases := []struct {
 		name   string
 		mutate func(v *v1alpha1.VeilTransportSpec)
@@ -592,18 +604,20 @@ spec:
 		}},
 	}
 	for _, tc := range validEndpointCases {
-		tc := tc
 		t.Run("veil_valid_"+tc.name, func(t *testing.T) {
-			s := makeValidMeshSpec()
+			t.Parallel()
+			s := makeValidMeshVeilSpec()
 			tc.mutate(s.Veil)
 			if err := config.ValidateMeshProfileSpec(s); err != nil {
 				t.Fatalf("expected ValidateMeshProfileSpec to accept %s: %v", tc.name, err)
 			}
 		})
 	}
+}
 
-	// 5. ControlServerSpec: enableIvnpListener requires non-empty ivnpPartitionSecret;
-	//    node-local fallback addresses are permitted; disabling both VQUIC and VTLS is rejected.
+func assertControlServerVeilValidation(t *testing.T) {
+	t.Helper()
+
 	ctrlNoSecret := `
 apiVersion: ivmesh.gosuda.org/v1alpha1
 kind: ControlServerConfig

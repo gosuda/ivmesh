@@ -104,40 +104,59 @@ func TestPolicyDenyOverridesAllowAndInteropDowngrade(t *testing.T) {
 	}
 }
 
+type connTrackTestEnv struct {
+	ct      *ConnTrack
+	now     *time.Time
+	peerA   OwnerBinding
+	peerB   OwnerBinding
+	ipLocal netip.Addr
+	ipPeer  netip.Addr
+}
+
 func TestConnTrackLifecycleLRUExpiryRelatedICMPAndRevocation(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	ct := NewConnTrack(3)
 	ct.SetClock(func() time.Time { return now })
 
-	peerA := OwnerBinding{PeerNodeID: [16]byte{1}}
-	peerB := OwnerBinding{PeerNodeID: [16]byte{2}}
-	ipLocal := netip.MustParseAddr("10.240.0.10")
-	ipPeer := netip.MustParseAddr("10.240.0.20")
+	env := connTrackTestEnv{
+		ct:      ct,
+		now:     &now,
+		peerA:   OwnerBinding{PeerNodeID: [16]byte{1}},
+		peerB:   OwnerBinding{PeerNodeID: [16]byte{2}},
+		ipLocal: netip.MustParseAddr("10.240.0.10"),
+		ipPeer:  netip.MustParseAddr("10.240.0.20"),
+	}
 
-	// 1. Outbound TCP SYN starts half-open (60s timeout).
-	synPkt, synInfo := makeTCPPacket(ipLocal, ipPeer, 40000, 443, l3.TCPFlagSYN)
-	ct.Record(DirOutbound, peerA, synInfo)
+	assertConnTrackTCPAndRelatedICMP(t, env)
+	assertConnTrackLRUAndEvictPeer(t, env)
+}
+
+func assertConnTrackTCPAndRelatedICMP(t *testing.T, env connTrackTestEnv) {
+	t.Helper()
+	// Outbound TCP SYN starts half-open (60s timeout).
+	synPkt, synInfo := makeTCPPacket(env.ipLocal, env.ipPeer, 40000, 443, l3.TCPFlagSYN)
+	env.ct.Record(DirOutbound, env.peerA, synInfo)
 
 	// Wrong peer cannot match peerA's ConnTrack entry.
-	synAckPkt, synAckInfo := makeTCPPacket(ipPeer, ipLocal, 443, 40000, l3.TCPFlagSYN|l3.TCPFlagACK)
-	if ct.MatchReturn(DirOutbound, peerB, synAckPkt, synAckInfo) {
+	synAckPkt, synAckInfo := makeTCPPacket(env.ipPeer, env.ipLocal, 443, 40000, l3.TCPFlagSYN|l3.TCPFlagACK)
+	if env.ct.MatchReturn(DirOutbound, env.peerB, synAckPkt, synAckInfo) {
 		t.Fatal("wrong peer matched peerA ConnTrack entry")
 	}
 
 	// Matching SYN-ACK from peerA transitions entry to established (15m timeout).
-	now = now.Add(30 * time.Second)
-	if !ct.MatchReturn(DirOutbound, peerA, synAckPkt, synAckInfo) {
+	*env.now = env.now.Add(30 * time.Second)
+	if !env.ct.MatchReturn(DirOutbound, env.peerA, synAckPkt, synAckInfo) {
 		t.Fatal("SYN-ACK did not match outbound flow")
 	}
 
 	// After 10 minutes (exceeds 60s half-open, within 15m established), still alive.
-	now = now.Add(10 * time.Minute)
-	if !ct.MatchReturn(DirOutbound, peerA, synAckPkt, synAckInfo) {
+	*env.now = env.now.Add(10 * time.Minute)
+	if !env.ct.MatchReturn(DirOutbound, env.peerA, synAckPkt, synAckInfo) {
 		t.Fatal("established TCP flow expired prematurely")
 	}
 
-	// Related ICMPv4 Fragmentation Needed error from peerA matches outbound flow!
-	icmpErr, err := l3.SynthesizeICMPv4FragNeeded(nil, synPkt, synInfo, ipPeer, 1046)
+	// Related ICMPv4 Fragmentation Needed error from peerA matches outbound flow.
+	icmpErr, err := l3.SynthesizeICMPv4FragNeeded(nil, synPkt, synInfo, env.ipPeer, 1046)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,49 +164,50 @@ func TestConnTrackLifecycleLRUExpiryRelatedICMPAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !ct.MatchReturn(DirOutbound, peerA, icmpErr, icmpInfo) {
+	if !env.ct.MatchReturn(DirOutbound, env.peerA, icmpErr, icmpInfo) {
 		t.Fatal("related ICMPv4 error did not match active outbound flow")
 	}
-	// Related ICMP error from wrong peer must NOT match.
-	if ct.MatchReturn(DirOutbound, peerB, icmpErr, icmpInfo) {
+	if env.ct.MatchReturn(DirOutbound, env.peerB, icmpErr, icmpInfo) {
 		t.Fatal("wrong peer matched related ICMP error")
 	}
 
 	// After 16 minutes idle, flow expires.
-	now = now.Add(16 * time.Minute)
-	if ct.MatchReturn(DirOutbound, peerA, synAckPkt, synAckInfo) {
+	*env.now = env.now.Add(16 * time.Minute)
+	if env.ct.MatchReturn(DirOutbound, env.peerA, synAckPkt, synAckInfo) {
 		t.Fatal("expired flow still matched")
 	}
+}
 
-	// 2. LRU eviction at capacity 3.
+func assertConnTrackLRUAndEvictPeer(t *testing.T, env connTrackTestEnv) {
+	t.Helper()
+	// LRU eviction at capacity 3.
 	for port := uint16(1000); port < 1004; port++ {
-		_, info := makeTCPPacket(ipLocal, ipPeer, port, 80, l3.TCPFlagSYN)
-		ct.Record(DirOutbound, peerA, info)
+		_, info := makeTCPPacket(env.ipLocal, env.ipPeer, port, 80, l3.TCPFlagSYN)
+		env.ct.Record(DirOutbound, env.peerA, info)
 	}
-	if ct.Len() != 3 {
-		t.Fatalf("Len = %d, want 3", ct.Len())
+	if env.ct.Len() != 3 {
+		t.Fatalf("Len = %d, want 3", env.ct.Len())
 	}
-	// Port 1000 was evicted; port 1003 remains.
-	p1000, i1000 := makeTCPPacket(ipPeer, ipLocal, 80, 1000, l3.TCPFlagSYN|l3.TCPFlagACK)
-	if ct.MatchReturn(DirOutbound, peerA, p1000, i1000) {
+	p1000, i1000 := makeTCPPacket(env.ipPeer, env.ipLocal, 80, 1000, l3.TCPFlagSYN|l3.TCPFlagACK)
+	if env.ct.MatchReturn(DirOutbound, env.peerA, p1000, i1000) {
 		t.Fatal("LRU oldest entry (port 1000) should have been evicted")
 	}
-	p1003, i1003 := makeTCPPacket(ipPeer, ipLocal, 80, 1003, l3.TCPFlagSYN|l3.TCPFlagACK)
-	if !ct.MatchReturn(DirOutbound, peerA, p1003, i1003) {
+	p1003, i1003 := makeTCPPacket(env.ipPeer, env.ipLocal, 80, 1003, l3.TCPFlagSYN|l3.TCPFlagACK)
+	if !env.ct.MatchReturn(DirOutbound, env.peerA, p1003, i1003) {
 		t.Fatal("most recent entry (port 1003) should remain")
 	}
 
-	// 3. EvictPeer removes all entries for revoked peer immediately.
-	_, infoB := makeTCPPacket(ipLocal, ipPeer, 2000, 80, l3.TCPFlagSYN)
-	ct.Record(DirOutbound, peerB, infoB)
-	if n := ct.EvictPeer(peerA.PeerNodeID); n == 0 {
+	// EvictPeer removes all entries for revoked peer immediately.
+	_, infoB := makeTCPPacket(env.ipLocal, env.ipPeer, 2000, 80, l3.TCPFlagSYN)
+	env.ct.Record(DirOutbound, env.peerB, infoB)
+	if n := env.ct.EvictPeer(env.peerA.PeerNodeID); n == 0 {
 		t.Fatalf("EvictPeer(peerA) removed %d, want >0", n)
 	}
-	if ct.MatchReturn(DirOutbound, peerA, p1003, i1003) {
+	if env.ct.MatchReturn(DirOutbound, env.peerA, p1003, i1003) {
 		t.Fatal("revoked peerA entry survived EvictPeer")
 	}
-	p2000, i2000 := makeTCPPacket(ipPeer, ipLocal, 80, 2000, l3.TCPFlagSYN|l3.TCPFlagACK)
-	if !ct.MatchReturn(DirOutbound, peerB, p2000, i2000) {
+	p2000, i2000 := makeTCPPacket(env.ipPeer, env.ipLocal, 80, 2000, l3.TCPFlagSYN|l3.TCPFlagACK)
+	if !env.ct.MatchReturn(DirOutbound, env.peerB, p2000, i2000) {
 		t.Fatal("peerB entry was wrongly evicted")
 	}
 }
@@ -220,21 +240,27 @@ func TestBidirectionalSenderPreFilter(t *testing.T) {
 
 	// Unsolicited server -> client packet is denied by sender pre-filter.
 	unsolPkt, unsolInfo := makeTCPPacket(serverIP, clientIP, 443, 55000, l3.TCPFlagSYN)
-	dec := CheckOutboundPreFilter(policy, ct, owner, serverP, clientP, unsolPkt, unsolInfo)
+	dec := CheckOutboundPreFilter(policy, ct, PacketCheck{
+		Owner: owner, Src: serverP, Dst: clientP, Pkt: unsolPkt, Info: unsolInfo,
+	})
 	if dec.Allowed {
 		t.Fatal("unsolicited server->client packet should be denied by sender pre-filter")
 	}
 
 	// Inbound client -> server SYN passes ACL and records DirInbound ConnTrack.
 	inPkt, inInfo := makeTCPPacket(clientIP, serverIP, 55000, 443, l3.TCPFlagSYN)
-	inDec := CheckInbound(policy, ct, owner, clientP, serverP, inPkt, inInfo)
+	inDec := CheckInbound(policy, ct, PacketCheck{
+		Owner: owner, Src: clientP, Dst: serverP, Pkt: inPkt, Info: inInfo,
+	})
 	if !inDec.Allowed {
 		t.Fatalf("inbound client->server SYN should be allowed: %+v", inDec)
 	}
 
 	// Now server -> client SYN-ACK passes sender pre-filter via active inbound ConnTrack!
 	repPkt, repInfo := makeTCPPacket(serverIP, clientIP, 443, 55000, l3.TCPFlagSYN|l3.TCPFlagACK)
-	repDec := CheckOutboundPreFilter(policy, ct, owner, serverP, clientP, repPkt, repInfo)
+	repDec := CheckOutboundPreFilter(policy, ct, PacketCheck{
+		Owner: owner, Src: serverP, Dst: clientP, Pkt: repPkt, Info: repInfo,
+	})
 	if !repDec.Allowed || !repDec.FromConnTrack {
 		t.Fatalf("server->client return packet should be allowed via ConnTrack: %+v", repDec)
 	}

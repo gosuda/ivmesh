@@ -18,7 +18,7 @@ const (
 	DefaultLinuxFwMark     uint32 = 0x40000
 	DefaultLinuxFwMarkMask uint32 = 0x40000
 
-	TailscaleLinuxRouteTable = 52
+	TailscaleLinuxRouteTable        = 52
 	TailscaleLinuxFwMark     uint32 = 0x80000
 )
 
@@ -39,13 +39,13 @@ type ExitNodeConfig struct {
 
 // PolicyRule describes a Linux ip rule / ip -6 rule entry.
 type PolicyRule struct {
-	Family             int // 4 or 6
-	Priority           int
-	Table              string // "main" or numeric table e.g. "5300"
-	SuppressPrefixLen  int    // -1 if unused
-	FwMark             uint32
-	FwMarkMask         uint32
-	InvertFwMark       bool
+	Family            int // 4 or 6
+	Priority          int
+	Table             string // "main" or numeric table e.g. "5300"
+	SuppressPrefixLen int    // -1 if unused
+	FwMark            uint32
+	FwMarkMask        uint32
+	InvertFwMark      bool
 }
 
 // RouteSpec describes a route installed in the Exit Node routing table.
@@ -64,6 +64,83 @@ type LinuxExitNodePlan struct {
 	Mask   uint32
 	Rules  []PolicyRule
 	Routes []RouteSpec
+}
+
+func buildExitNodeRules(table int, mark, mask uint32, allowLAN bool) []PolicyRule {
+	tableStr := fmt.Sprintf("%d", table)
+	rules := make([]PolicyRule, 0, 6)
+	for _, fam := range []int{4, 6} {
+		// Priority 5210: bypass packets marked with ivmesh underlay fwmark (0x40000/0x40000) to main table.
+		rules = append(rules, PolicyRule{
+			Family:            fam,
+			Priority:          5210,
+			Table:             "main",
+			SuppressPrefixLen: -1,
+			FwMark:            mark,
+			FwMarkMask:        mask,
+		})
+		if allowLAN {
+			// Priority 5230: preserve local LAN non-default routes when allow-lan-access is enabled.
+			rules = append(rules, PolicyRule{
+				Family:            fam,
+				Priority:          5230,
+				Table:             "main",
+				SuppressPrefixLen: 0,
+			})
+		}
+		// Priority 5250: route unmarked traffic through ivmesh table 5300.
+		rules = append(rules, PolicyRule{
+			Family:            fam,
+			Priority:          5250,
+			Table:             tableStr,
+			SuppressPrefixLen: -1,
+			FwMark:            mark,
+			FwMarkMask:        mask,
+			InvertFwMark:      true,
+		})
+	}
+	return rules
+}
+
+func buildExitNodeRoutes(cfg ExitNodeConfig, table int) []RouteSpec {
+	var routes []RouteSpec
+	seen := make(map[netip.Prefix]struct{})
+	addRoute := func(p netip.Prefix) {
+		p, ok := NormalizePrefix(p)
+		if !ok || p.Bits() == 0 {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		fam := 6
+		if p.Addr().Is4() {
+			fam = 4
+		}
+		routes = append(routes, RouteSpec{
+			Family: fam,
+			Table:  table,
+			Dst:    p,
+			Device: cfg.TUNName,
+		})
+	}
+	for _, p := range cfg.MountedMeshCIDRs {
+		addRoute(p)
+	}
+	for _, p := range cfg.ApprovedSubnetRoutes {
+		addRoute(p)
+	}
+	routes = append(routes, defaultExitRoute(4, table, netip.MustParsePrefix("0.0.0.0/0"), cfg.TUNName, cfg.HasIPv4))
+	routes = append(routes, defaultExitRoute(6, table, netip.MustParsePrefix("::/0"), cfg.TUNName, cfg.HasIPv6))
+	return routes
+}
+
+func defaultExitRoute(fam, table int, dst netip.Prefix, tunName string, enabled bool) RouteSpec {
+	if enabled {
+		return RouteSpec{Family: fam, Table: table, Dst: dst, Device: tunName}
+	}
+	return RouteSpec{Family: fam, Table: table, Dst: dst, Blackhole: true}
 }
 
 // BuildLinuxExitNodePlan builds the exact Linux policy-routing rules and routes for an Exit Node:
@@ -93,114 +170,13 @@ func BuildLinuxExitNodePlan(cfg ExitNodeConfig) (LinuxExitNodePlan, error) {
 		mask = DefaultLinuxFwMarkMask
 	}
 
-	plan := LinuxExitNodePlan{
+	return LinuxExitNodePlan{
 		Table:  table,
 		FwMark: mark,
 		Mask:   mask,
-	}
-
-	tableStr := fmt.Sprintf("%d", table)
-	for _, fam := range []int{4, 6} {
-		// Priority 5210: bypass packets marked with ivmesh underlay fwmark (0x40000/0x40000) to main table.
-		plan.Rules = append(plan.Rules, PolicyRule{
-			Family:            fam,
-			Priority:          5210,
-			Table:             "main",
-			SuppressPrefixLen: -1,
-			FwMark:            mark,
-			FwMarkMask:        mask,
-		})
-		if cfg.AllowLANAccess {
-			// Priority 5230: preserve local LAN non-default routes when allow-lan-access is enabled.
-			plan.Rules = append(plan.Rules, PolicyRule{
-				Family:            fam,
-				Priority:          5230,
-				Table:             "main",
-				SuppressPrefixLen: 0,
-			})
-		}
-		// Priority 5250: route unmarked traffic through ivmesh table 5300.
-		plan.Rules = append(plan.Rules, PolicyRule{
-			Family:            fam,
-			Priority:          5250,
-			Table:             tableStr,
-			SuppressPrefixLen: -1,
-			FwMark:            mark,
-			FwMarkMask:        mask,
-			InvertFwMark:      true,
-		})
-	}
-
-	// Ensure all mounted mesh CIDRs and approved Subnet Routes stay reachable inside table 5300.
-	seen := make(map[netip.Prefix]struct{})
-	addRoute := func(p netip.Prefix) {
-		p, ok := NormalizePrefix(p)
-		if !ok {
-			return
-		}
-		if p.Bits() == 0 {
-			return
-		}
-		if _, dup := seen[p]; dup {
-			return
-		}
-		seen[p] = struct{}{}
-		fam := 6
-		if p.Addr().Is4() {
-			fam = 4
-		}
-		plan.Routes = append(plan.Routes, RouteSpec{
-			Family: fam,
-			Table:  table,
-			Dst:    p,
-			Device: cfg.TUNName,
-		})
-	}
-	for _, p := range cfg.MountedMeshCIDRs {
-		addRoute(p)
-	}
-	for _, p := range cfg.ApprovedSubnetRoutes {
-		addRoute(p)
-	}
-
-	v4Default := netip.MustParsePrefix("0.0.0.0/0")
-	v6Default := netip.MustParsePrefix("::/0")
-
-	if cfg.HasIPv4 {
-		plan.Routes = append(plan.Routes, RouteSpec{
-			Family: 4,
-			Table:  table,
-			Dst:    v4Default,
-			Device: cfg.TUNName,
-		})
-	} else {
-		// IPv6-only Exit Node: blackhole 0.0.0.0/0 so IPv4 traffic cannot leak natively.
-		plan.Routes = append(plan.Routes, RouteSpec{
-			Family:    4,
-			Table:     table,
-			Dst:       v4Default,
-			Blackhole: true,
-		})
-	}
-
-	if cfg.HasIPv6 {
-		plan.Routes = append(plan.Routes, RouteSpec{
-			Family: 6,
-			Table:  table,
-			Dst:    v6Default,
-			Device: cfg.TUNName,
-		})
-	} else {
-		// IPv4-only Exit Node: blackhole ::/0 so IPv6 traffic cannot leak natively.
-		plan.Routes = append(plan.Routes, RouteSpec{
-			Family:    6,
-			Table:     table,
-			Dst:       v6Default,
-			Blackhole: true,
-		})
-	}
-
-	return plan, nil
+		Rules:  buildExitNodeRules(table, mark, mask, cfg.AllowLANAccess),
+		Routes: buildExitNodeRoutes(cfg, table),
+	}, nil
 }
 
 // CheckLinuxRPFilter inspects sysctl rp_filter values and returns operator advisories

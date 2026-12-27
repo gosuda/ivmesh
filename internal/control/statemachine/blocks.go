@@ -120,10 +120,12 @@ func EncodeBlockIndexBody(entries []DirectoryEntry) ([]byte, error) {
 		return nil, fmt.Errorf("%w: entry count %d out of [1,%d]", ErrInvalidBlockFormat, len(entries), BlockIndexFanout)
 	}
 	buf := make([]byte, len(entries)*DirectoryEntrySize)
+	var prevKey ShardKey
 	for i, e := range entries {
-		if i > 0 && CompareShardKey(entries[i-1].FirstShardKey, e.FirstShardKey) >= 0 {
+		if i > 0 && CompareShardKey(prevKey, e.FirstShardKey) >= 0 {
 			return nil, fmt.Errorf("%w: BlockIndex entries not strictly sorted at %d", ErrInvalidBlockFormat, i)
 		}
+		prevKey = e.FirstShardKey
 		off := i * DirectoryEntrySize
 		copy(buf[off:off+8], e.FirstShardKey[:])
 		buf[off+8] = byte(e.ChildType)
@@ -365,8 +367,8 @@ func (v *BlockValidator) pinRootLocked(root replication.BlockReference) {
 
 func (v *BlockValidator) pruneUnreachableLocked() {
 	keep := make(map[replication.BlockReference]struct{}, len(v.childrenByRef))
-	stack := make([]replication.BlockReference, len(v.retainedRoots))
-	copy(stack, v.retainedRoots)
+	stack := make([]replication.BlockReference, 0, len(v.retainedRoots))
+	stack = append(stack, v.retainedRoots...)
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -419,8 +421,8 @@ func (v *BlockValidator) CheckpointRoot(checkpoint replication.CheckpointState) 
 	}, nil
 }
 
-// ResolveBlock resolves (1) the Root BlockIndex, (2) any reachable internal or
-// leaf block via childrenByRef, and (3) single-block trailer last addresses.
+// ResolveBlock resolves the Root BlockIndex, any reachable internal or leaf
+// block via childrenByRef, or single-block trailer last addresses.
 func (v *BlockValidator) ResolveBlock(checkpoint replication.CheckpointState, address uint64) (replication.BlockRequirement, bool, error) {
 	if address == 0 {
 		return replication.BlockRequirement{}, false, nil
@@ -429,11 +431,24 @@ func (v *BlockValidator) ResolveBlock(checkpoint replication.CheckpointState, ad
 	if err != nil {
 		return replication.BlockRequirement{}, false, err
 	}
-	// Case 1: Root BlockIndex.
 	if rootReq.Reference.Address != 0 && address == rootReq.Reference.Address {
 		return rootReq, true, nil
 	}
-	// Case 3: Single-block trailer last addresses.
+	if req, found, err := resolveTrailerBlock(checkpoint, address); found || err != nil {
+		return req, found, err
+	}
+	if rootReq.Reference.Address == 0 {
+		return replication.BlockRequirement{}, false, nil
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.pinRootLocked(rootReq.Reference)
+	m := v.getOrBuildAddrMapLocked(rootReq.Reference)
+	req, found := m[address]
+	return req, found, nil
+}
+
+func resolveTrailerBlock(checkpoint replication.CheckpointState, address uint64) (replication.BlockRequirement, bool, error) {
 	trailers := [...]struct {
 		addr uint64
 		sum  protocol.Checksum
@@ -444,48 +459,45 @@ func (v *BlockValidator) ResolveBlock(checkpoint replication.CheckpointState, ad
 		{checkpoint.SessionTrailerLastAddress, checkpoint.SessionTrailerLastChecksum, protocol.BlockClientSessions},
 	}
 	for _, tr := range trailers {
-		if tr.addr != 0 && tr.addr == address {
-			if tr.sum.IsZero() {
-				return replication.BlockRequirement{}, false, ErrInvalidBlockFormat
+		if tr.addr == 0 || tr.addr != address {
+			continue
+		}
+		if tr.sum.IsZero() {
+			return replication.BlockRequirement{}, false, ErrInvalidBlockFormat
+		}
+		return replication.BlockRequirement{
+			Reference: replication.BlockReference{Address: tr.addr, Checksum: tr.sum},
+			Type:      tr.typ,
+			Snapshot:  uint64(checkpoint.PrepareOp()),
+			BodySize:  0,
+		}, true, nil
+	}
+	return replication.BlockRequirement{}, false, nil
+}
+
+func (v *BlockValidator) getOrBuildAddrMapLocked(root replication.BlockReference) map[uint64]replication.BlockRequirement {
+	if m, ok := v.addrMaps[root]; ok {
+		return m
+	}
+	m := make(map[uint64]replication.BlockRequirement)
+	stack := []replication.BlockReference{root}
+	visited := make(map[replication.BlockReference]struct{})
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if _, seen := visited[cur]; seen {
+			continue
+		}
+		visited[cur] = struct{}{}
+		for _, child := range v.childrenByRef[cur] {
+			m[child.Reference.Address] = child
+			if child.Type == protocol.BlockIndex {
+				stack = append(stack, child.Reference)
 			}
-			return replication.BlockRequirement{
-				Reference: replication.BlockReference{Address: tr.addr, Checksum: tr.sum},
-				Type:      tr.typ,
-				Snapshot:  uint64(checkpoint.PrepareOp()),
-				BodySize:  0,
-			}, true, nil
 		}
 	}
-	// Case 2: Descendant internal/leaf block from lazily built per-root map.
-	if rootReq.Reference.Address == 0 {
-		return replication.BlockRequirement{}, false, nil
-	}
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	v.pinRootLocked(rootReq.Reference)
-	m, ok := v.addrMaps[rootReq.Reference]
-	if !ok {
-		m = make(map[uint64]replication.BlockRequirement)
-		stack := []replication.BlockReference{rootReq.Reference}
-		visited := make(map[replication.BlockReference]struct{})
-		for len(stack) > 0 {
-			cur := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if _, seen := visited[cur]; seen {
-				continue
-			}
-			visited[cur] = struct{}{}
-			for _, child := range v.childrenByRef[cur] {
-				m[child.Reference.Address] = child
-				if child.Type == protocol.BlockIndex {
-					stack = append(stack, child.Reference)
-				}
-			}
-		}
-		v.addrMaps[rootReq.Reference] = m
-	}
-	req, found := m[address]
-	return req, found, nil
+	v.addrMaps[root] = m
+	return m
 }
 
 // ValidateBlock validates BlockIndex or BlockValue blocks, records BlockIndex

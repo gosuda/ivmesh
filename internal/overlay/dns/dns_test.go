@@ -11,31 +11,10 @@ import (
 	mdns "github.com/miekg/dns"
 )
 
-func TestMagicDNSAndWireQueryHandling(t *testing.T) {
-	r := NewResponder(Config{
-		MeshSlug:    "ops",
-		ServiceIPv4: netip.MustParseAddr("10.240.0.1"),
-		ServiceIPv6: netip.MustParseAddr("fd11:2233:4455::1"),
-		Detector:    StaticDetector{},
-	})
-	r.SetPeers([]PeerRecord{
-		{
-			Hostname: "pg-primary",
-			IPv4:     netip.MustParseAddr("10.240.0.10"),
-			IPv6:     netip.MustParseAddr("fd11:2233:4455::10"),
-		},
-	})
-
-	if !r.IsServiceIP(netip.MustParseAddr("10.240.0.1")) {
-		t.Fatalf("expected 10.240.0.1 to be recognized as service IP")
-	}
-	if !r.IsServiceIP(netip.MustParseAddr("fd11:2233:4455::1")) {
-		t.Fatalf("expected fd11:2233:4455::1 to be recognized as service IP")
-	}
-
-	// A query over raw wire format.
+func assertWireAQuery(t *testing.T, r *Responder, qname, wantIP string) {
+	t.Helper()
 	qA := new(mdns.Msg)
-	qA.SetQuestion("pg-primary.ops.ivmesh.internal.", mdns.TypeA)
+	qA.SetQuestion(qname, mdns.TypeA)
 	rawReq, err := qA.Pack()
 	if err != nil {
 		t.Fatalf("pack query: %v", err)
@@ -51,11 +30,32 @@ func TestMagicDNSAndWireQueryHandling(t *testing.T) {
 	if resp.Rcode != mdns.RcodeSuccess || len(resp.Answer) != 1 {
 		t.Fatalf("expected 1 A answer, got rcode=%d answers=%d", resp.Rcode, len(resp.Answer))
 	}
-	if aRec := resp.Answer[0].(*mdns.A); aRec.A.String() != "10.240.0.10" {
-		t.Fatalf("got A=%s want 10.240.0.10", aRec.A.String())
+	if aRec := resp.Answer[0].(*mdns.A); aRec.A.String() != wantIP {
+		t.Fatalf("got A=%s want %s", aRec.A.String(), wantIP)
+	}
+}
+
+func TestMagicDNSAndWireQueryHandling(t *testing.T) {
+	r := NewResponder(Config{
+		MeshSlug:    "ops",
+		ServiceIPv4: netip.MustParseAddr("10.240.0.1"),
+		ServiceIPv6: netip.MustParseAddr("fd11:2233:4455::1"),
+		Detector:    StaticDetector{},
+	})
+	r.SetPeers([]PeerRecord{
+		{
+			Hostname: "pg-primary",
+			IPv4:     netip.MustParseAddr("10.240.0.10"),
+			IPv6:     netip.MustParseAddr("fd11:2233:4455::10"),
+		},
+	})
+
+	if !r.IsServiceIP(netip.MustParseAddr("10.240.0.1")) || !r.IsServiceIP(netip.MustParseAddr("fd11:2233:4455::1")) {
+		t.Fatalf("expected 10.240.0.1 and fd11:2233:4455::1 to be recognized as service IPs")
 	}
 
-	// AAAA query.
+	assertWireAQuery(t, r, "pg-primary.ops.ivmesh.internal.", "10.240.0.10")
+
 	qAAAA := new(mdns.Msg)
 	qAAAA.SetQuestion("pg-primary.ops.ivmesh.internal.", mdns.TypeAAAA)
 	resp6 := r.Resolve(context.Background(), qAAAA)
@@ -63,7 +63,6 @@ func TestMagicDNSAndWireQueryHandling(t *testing.T) {
 		t.Fatalf("unexpected AAAA response: %+v", resp6.Answer)
 	}
 
-	// Reverse PTR query.
 	qPTR := new(mdns.Msg)
 	qPTR.SetQuestion("10.0.240.10.in-addr.arpa.", mdns.TypePTR)
 	respPTR := r.Resolve(context.Background(), qPTR)
@@ -71,15 +70,12 @@ func TestMagicDNSAndWireQueryHandling(t *testing.T) {
 		t.Fatalf("unexpected PTR response: %+v", respPTR.Answer)
 	}
 
-	// Unknown name inside .ivmesh.internal returns NXDOMAIN.
 	qUnknown := new(mdns.Msg)
 	qUnknown.SetQuestion("missing.ops.ivmesh.internal.", mdns.TypeA)
-	respNX := r.Resolve(context.Background(), qUnknown)
-	if respNX.Rcode != mdns.RcodeNameError {
+	if respNX := r.Resolve(context.Background(), qUnknown); respNX.Rcode != mdns.RcodeNameError {
 		t.Fatalf("expected NXDOMAIN, got rcode=%d", respNX.Rcode)
 	}
 
-	// Unrelated lookalike domain without a dot boundary must NOT be answered with authoritative NXDOMAIN.
 	qLookalike := new(mdns.Msg)
 	qLookalike.SetQuestion("evilivmesh.internal.", mdns.TypeA)
 	respLook := r.Resolve(context.Background(), qLookalike)
@@ -300,7 +296,7 @@ func TestDNSContainmentNsExtraExitNodeLabelsAndReservedSlugs(t *testing.T) {
 		rr := NewResponder(Config{MeshSlug: reserved, Detector: StaticDetector{}})
 		rr.SetPeers([]PeerRecord{{Hostname: "db", IPv4: netip.MustParseAddr("10.240.0.10")}})
 		qRes := new(mdns.Msg)
-		qRes.SetQuestion("db." + reserved + ".ivmesh.internal.", mdns.TypeA)
+		qRes.SetQuestion("db."+reserved+".ivmesh.internal.", mdns.TypeA)
 		if res := rr.Resolve(context.Background(), qRes); len(res.Answer) != 0 {
 			t.Fatalf("expected reserved slug %q peer rejected, got %+v", reserved, res.Answer)
 		}

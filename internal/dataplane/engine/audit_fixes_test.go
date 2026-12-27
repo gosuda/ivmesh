@@ -30,7 +30,16 @@ import (
 	"gosuda.org/ivmesh/internal/dataplane/l3"
 )
 
-func makeTestSessionState(t *testing.T, localIdx, remoteIdx uint32, createdAt time.Time, localCert, peerCert *cert.NodeCert, epoch uint64) *handshake.SessionState {
+type testSessionSpec struct {
+	localIdx  uint32
+	remoteIdx uint32
+	createdAt time.Time
+	localCert *cert.NodeCert
+	peerCert  *cert.NodeCert
+	epoch     uint64
+}
+
+func makeTestSessionState(t *testing.T, spec testSessionSpec) *handshake.SessionState {
 	t.Helper()
 	txKey := bytes.Repeat([]byte{0x11}, 32)
 	rxKey := bytes.Repeat([]byte{0x22}, 32)
@@ -38,43 +47,53 @@ func makeTestSessionState(t *testing.T, localIdx, remoteIdx uint32, createdAt ti
 	rxIV := bytes.Repeat([]byte{0x44}, 12)
 	sc, err := envelope.NewSessionCipher(envelope.SessionKeys{
 		SuiteID:       aead.SuiteAES256GCM,
-		LocalRxIndex:  localIdx,
-		RemoteRxIndex: remoteIdx,
+		LocalRxIndex:  spec.localIdx,
+		RemoteRxIndex: spec.remoteIdx,
 		TxKey:         txKey,
 		TxIV:          txIV,
 		RxKey:         rxKey,
 		RxIV:          rxIV,
-		CreatedAt:     createdAt,
+		CreatedAt:     spec.createdAt,
 	})
 	if err != nil {
 		t.Fatalf("NewSessionCipher: %v", err)
 	}
 	return &handshake.SessionState{
 		Cipher:       sc,
-		LocalCert:    localCert,
-		PeerCert:     peerCert,
+		LocalCert:    spec.localCert,
+		PeerCert:     spec.peerCert,
 		SelectedAEAD: aead.SuiteAES256GCM,
 		KEMSuiteID:   kem.SuiteP521MLKEM1024,
-		RekeyEpoch:   epoch,
+		RekeyEpoch:   spec.epoch,
 	}
 }
 
 type singleEngineFixture struct {
-	ca       *testCA
-	eng      *Engine
-	dev      *device.ChannelPacketDevice
-	id       *ivnp.Identity
-	nodeID   [16]byte
-	cert     *cert.NodeCert
-	priv     []byte
-	nowMu    sync.Mutex
-	curTime  time.Time
+	ca      *testCA
+	eng     *Engine
+	dev     *device.ChannelPacketDevice
+	id      *ivnp.Identity
+	nodeID  [16]byte
+	cert    *cert.NodeCert
+	priv    []byte
+	nowMu   sync.Mutex
+	curTime time.Time
 }
 
-func newSingleEngineFixture(t *testing.T, meshID string, netID uint32, nodeID [16]byte, ipv4, ipv6 string, ca *testCA) *singleEngineFixture {
+type singleEngineSpec struct {
+	meshID string
+	netID  uint32
+	nodeID [16]byte
+	ipv4   string
+	ipv6   string
+	ca     *testCA
+}
+
+func newSingleEngineFixture(t *testing.T, spec singleEngineSpec) *singleEngineFixture {
 	t.Helper()
+	ca := spec.ca
 	if ca == nil {
-		ca = newTestCA(t, meshID)
+		ca = newTestCA(t, spec.meshID)
 	}
 	id, err := ivnp.GenerateIdentity()
 	if err != nil {
@@ -82,7 +101,14 @@ func newSingleEngineFixture(t *testing.T, meshID string, netID uint32, nodeID [1
 	}
 	t.Cleanup(id.ReleaseSensitive)
 
-	nc, priv := ca.issueNodeCert(t, nodeID, ivnp.Hash(id.Hash()), ipv4, ipv6, []string{"tag:node"}, uint64(nodeID[0])+100)
+	nc, priv := ca.issueNodeCert(t, testNodeCertSpec{
+		nodeID:   spec.nodeID,
+		destHash: ivnp.Hash(id.Hash()),
+		ipv4:     spec.ipv4,
+		ipv6:     spec.ipv6,
+		tags:     []string{"tag:node"},
+		serial:   uint64(spec.nodeID[0]) + 100,
+	})
 	policy, err := acl.Compile(acl.PolicySpec{
 		DefaultAction: acl.ActionDeny,
 		Rules: []acl.RuleSpec{
@@ -102,7 +128,7 @@ func newSingleEngineFixture(t *testing.T, meshID string, netID uint32, nodeID [1
 	fx := &singleEngineFixture{
 		ca:      ca,
 		id:      id,
-		nodeID:  nodeID,
+		nodeID:  spec.nodeID,
 		cert:    nc,
 		priv:    priv,
 		curTime: time.Now(),
@@ -118,8 +144,8 @@ func newSingleEngineFixture(t *testing.T, meshID string, netID uint32, nodeID [1
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	eng, err := New(t.Context(), EngineConfig{
 		IVNP: IVNPOptions{
-			MeshID:          meshID,
-			NetID:           netID,
+			MeshID:          spec.meshID,
+			NetID:           spec.netID,
 			PartitionSecret: []byte("unit-audit-partition-secret"),
 			Mode:            ModeDirectZeroHop,
 			Profile:         ProfileDesktop,
@@ -134,7 +160,7 @@ func newSingleEngineFixture(t *testing.T, meshID string, netID uint32, nodeID [1
 		},
 		Device: dev,
 		Handshake: handshake.Config{
-			MeshID:         meshID,
+			MeshID:         spec.meshID,
 			KEMSuiteID:     kem.SuiteP521MLKEM1024,
 			OfferedAEADs:   []uint16{aead.SuiteAES256GCM, aead.SuiteXChaCha20Poly1305},
 			PreferredAEADs: []uint16{aead.SuiteAES256GCM},
@@ -199,8 +225,8 @@ func (fx *singleEngineFixture) makeSignedEndpoints(t *testing.T, seq uint64, rou
 }
 
 func TestEngineHardExpiryRetiresSessionAndIdleReaperWipesKeys(t *testing.T) {
-	fxA := newSingleEngineFixture(t, "mesh-expiry", 110, [16]byte{0x01}, "10.240.0.10", "fd11:2233:4455::10", nil)
-	fxB := newSingleEngineFixture(t, "mesh-expiry", 110, [16]byte{0x02}, "10.240.0.20", "fd11:2233:4455::20", fxA.ca)
+	fxA := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-expiry", netID: 110, nodeID: [16]byte{0x01}, ipv4: "10.240.0.10", ipv6: "fd11:2233:4455::10"})
+	fxB := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-expiry", netID: 110, nodeID: [16]byte{0x02}, ipv4: "10.240.0.20", ipv6: "fd11:2233:4455::20", ca: fxA.ca})
 
 	if err := fxA.eng.UpsertPeer(t.Context(), PeerConfig{Cert: fxB.cert, Endpoints: fxB.makeSignedEndpoints(t, 1, nil)}); err != nil {
 		t.Fatal(err)
@@ -210,10 +236,10 @@ func TestEngineHardExpiryRetiresSessionAndIdleReaperWipesKeys(t *testing.T) {
 	peerB := fxA.eng.peersByID[fxB.nodeID]
 	fxA.eng.peersMu.RUnlock()
 
-	// 1. Install active + prev sessions and verify idle reaper does not wipe before 180s.
+	// Install active + prev sessions and verify idle reaper does not wipe before 180s.
 	t0 := fxA.now()
-	prevState := makeTestSessionState(t, 100, 101, t0, fxA.cert, fxB.cert, 0)
-	activeState := makeTestSessionState(t, 200, 201, t0, fxA.cert, fxB.cert, 1)
+	prevState := makeTestSessionState(t, testSessionSpec{localIdx: 100, remoteIdx: 101, createdAt: t0, localCert: fxA.cert, peerCert: fxB.cert, epoch: 0})
+	activeState := makeTestSessionState(t, testSessionSpec{localIdx: 200, remoteIdx: 201, createdAt: t0, localCert: fxA.cert, peerCert: fxB.cert, epoch: 1})
 	if !fxA.eng.installSession(peerB, prevState, nil, false, nil) {
 		t.Fatal("installSession(prevState) failed")
 	}
@@ -255,9 +281,9 @@ func TestEngineHardExpiryRetiresSessionAndIdleReaperWipesKeys(t *testing.T) {
 		t.Fatalf("prev cipher after idle reap err = %v, want ErrSessionClosed", err)
 	}
 
-	// 2. Hard-expired active session: maybeStartHandshake must allow fresh handshake
+	// Hard-expired active session: maybeStartHandshake must allow fresh handshake
 	// and retire/clear the expired active session.
-	hardExpired := makeTestSessionState(t, 300, 301, fxA.now().Add(-envelope.HardRekeyTime-time.Second), fxA.cert, fxB.cert, 2)
+	hardExpired := makeTestSessionState(t, testSessionSpec{localIdx: 300, remoteIdx: 301, createdAt: fxA.now().Add(-envelope.HardRekeyTime - time.Second), localCert: fxA.cert, peerCert: fxB.cert, epoch: 2})
 	if !fxA.eng.installSession(peerB, hardExpired, nil, false, nil) {
 		t.Fatal("installSession(hardExpired) failed")
 	}
@@ -277,8 +303,8 @@ func TestEngineHardExpiryRetiresSessionAndIdleReaperWipesKeys(t *testing.T) {
 
 func TestEngineSoftRekeyGlareResolutionAndStalePrevGuard(t *testing.T) {
 	// Node A has smaller NodeID (0x01), Node B has greater NodeID (0x09).
-	fxA := newSingleEngineFixture(t, "mesh-glare", 111, [16]byte{0x01}, "10.240.0.10", "fd11:2233:4455::10", nil)
-	fxB := newSingleEngineFixture(t, "mesh-glare", 111, [16]byte{0x09}, "10.240.0.20", "fd11:2233:4455::20", fxA.ca)
+	fxA := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-glare", netID: 111, nodeID: [16]byte{0x01}, ipv4: "10.240.0.10", ipv6: "fd11:2233:4455::10"})
+	fxB := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-glare", netID: 111, nodeID: [16]byte{0x09}, ipv4: "10.240.0.20", ipv6: "fd11:2233:4455::20", ca: fxA.ca})
 
 	if err := fxA.eng.UpsertPeer(t.Context(), PeerConfig{Cert: fxB.cert, Endpoints: fxB.makeSignedEndpoints(t, 1, nil)}); err != nil {
 		t.Fatal(err)
@@ -287,13 +313,13 @@ func TestEngineSoftRekeyGlareResolutionAndStalePrevGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Unit-test glare direction in handleInboundRekey:
+	// Unit-test glare direction in handleInboundRekey:
 	// On B (localID > peerID): reject inbound RekeyInit and do NOT cancel local rekey.
 	fxB.eng.peersMu.RLock()
 	peerAOnB := fxB.eng.peersByID[fxA.nodeID]
 	fxB.eng.peersMu.RUnlock()
 
-	sB := makeTestSessionState(t, 400, 401, fxB.now(), fxB.cert, fxA.cert, 0)
+	sB := makeTestSessionState(t, testSessionSpec{localIdx: 400, remoteIdx: 401, createdAt: fxB.now(), localCert: fxB.cert, peerCert: fxA.cert, epoch: 0})
 	if !fxB.eng.installSession(peerAOnB, sB, nil, false, nil) {
 		t.Fatal("installSession on B failed")
 	}
@@ -323,7 +349,7 @@ func TestEngineSoftRekeyGlareResolutionAndStalePrevGuard(t *testing.T) {
 	peerBOnA := fxA.eng.peersByID[fxB.nodeID]
 	fxA.eng.peersMu.RUnlock()
 
-	sA := makeTestSessionState(t, 500, 501, fxA.now(), fxA.cert, fxB.cert, 0)
+	sA := makeTestSessionState(t, testSessionSpec{localIdx: 500, remoteIdx: 501, createdAt: fxA.now(), localCert: fxA.cert, peerCert: fxB.cert, epoch: 0})
 	if !fxA.eng.installSession(peerBOnA, sA, nil, false, nil) {
 		t.Fatal("installSession on A failed")
 	}
@@ -346,10 +372,10 @@ func TestEngineSoftRekeyGlareResolutionAndStalePrevGuard(t *testing.T) {
 	peerBOnA.rekeyCancel = nil
 	peerBOnA.mu.Unlock()
 
-	// 2. Verify installSession rejects stale rekey when expectedPrev != peer.active.
-	stalePrev := makeTestSessionState(t, 600, 601, fxA.now(), fxA.cert, fxB.cert, 0)
+	// Verify installSession rejects stale rekey when expectedPrev != peer.active.
+	stalePrev := makeTestSessionState(t, testSessionSpec{localIdx: 600, remoteIdx: 601, createdAt: fxA.now(), localCert: fxA.cert, peerCert: fxB.cert, epoch: 0})
 	defer stalePrev.Clear()
-	staleNext := makeTestSessionState(t, 602, 603, fxA.now(), fxA.cert, fxB.cert, 1)
+	staleNext := makeTestSessionState(t, testSessionSpec{localIdx: 602, remoteIdx: 603, createdAt: fxA.now(), localCert: fxA.cert, peerCert: fxB.cert, epoch: 1})
 	if fxA.eng.installSession(peerBOnA, staleNext, nil, true, stalePrev) {
 		t.Fatal("installSession should reject rekey when expectedPrev != peer.active")
 	}
@@ -364,9 +390,58 @@ func TestEngineSoftRekeyGlareResolutionAndStalePrevGuard(t *testing.T) {
 	}
 }
 
+func establishPipeSessionPair(t *testing.T, fxA, fxB *singleEngineFixture) (*handshake.SessionState, *handshake.SessionState) {
+	t.Helper()
+	cA, cB := net.Pipe()
+	var initSess, respSess *handshake.SessionState
+	var errA, errB error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		initSess, errA = handshake.Initiate(cA, fxA.eng.snapshotHandshakeConfig(ivnp.Hash(fxB.id.Hash())), 1111)
+	})
+	wg.Go(func() {
+		respSess, errB = handshake.Respond(cB, fxB.eng.snapshotHandshakeConfig(ivnp.Hash(fxA.id.Hash())), 2222)
+	})
+	wg.Wait()
+	_ = cA.Close()
+	_ = cB.Close()
+	if errA != nil || errB != nil {
+		t.Fatalf("initial handshake failed: errA=%v errB=%v", errA, errB)
+	}
+	return initSess, respSess
+}
+
+func runDroppedCommitRekey(t *testing.T, fxA, fxB *singleEngineFixture, initSess *handshake.SessionState, peerAOnB *peerEntry) *handshake.SessionState {
+	t.Helper()
+	initConn, respConn := net.Pipe()
+	dropCommitConn := &dropThirdFlightConn{Conn: initConn}
+
+	var rekeyErrB error
+	var newInitSess *handshake.SessionState
+	var rekeyErrA error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		newInitSess, rekeyErrA = handshake.InitiateRekey(dropCommitConn, fxA.eng.snapshotHandshakeConfig(ivnp.Hash(fxB.id.Hash())), initSess, 3333, nil)
+	})
+	wg.Go(func() {
+		rekeyErrB = fxB.eng.handleInboundRekey(respConn, peerAOnB)
+	})
+	wg.Wait()
+	_ = initConn.Close()
+	_ = respConn.Close()
+
+	if rekeyErrA != nil {
+		t.Fatalf("InitiateRekey failed: %v", rekeyErrA)
+	}
+	if !errors.Is(rekeyErrB, handshake.ErrRekeyCommitDropped) {
+		t.Fatalf("handleInboundRekey err = %v, want ErrRekeyCommitDropped", rekeyErrB)
+	}
+	return newInitSess
+}
+
 func TestEngineDroppedRekeyCommitPromotesOnFirstNewSessionPacket(t *testing.T) {
-	fxA := newSingleEngineFixture(t, "mesh-drop-commit", 112, [16]byte{0x03}, "10.240.0.10", "fd11:2233:4455::10", nil)
-	fxB := newSingleEngineFixture(t, "mesh-drop-commit", 112, [16]byte{0x04}, "10.240.0.20", "fd11:2233:4455::20", fxA.ca)
+	fxA := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-drop-commit", netID: 112, nodeID: [16]byte{0x03}, ipv4: "10.240.0.10", ipv6: "fd11:2233:4455::10"})
+	fxB := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-drop-commit", netID: 112, nodeID: [16]byte{0x04}, ipv4: "10.240.0.20", ipv6: "fd11:2233:4455::20", ca: fxA.ca})
 
 	if err := fxA.eng.UpsertPeer(t.Context(), PeerConfig{Cert: fxB.cert, Endpoints: fxB.makeSignedEndpoints(t, 1, nil)}); err != nil {
 		t.Fatal(err)
@@ -375,26 +450,7 @@ func TestEngineDroppedRekeyCommitPromotesOnFirstNewSessionPacket(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Establish initial real Cat-5 session pair over net.Pipe.
-	cA, cB := net.Pipe()
-	var initSess, respSess *handshake.SessionState
-	var errA, errB error
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		initSess, errA = handshake.Initiate(cA, fxA.eng.snapshotHandshakeConfig(ivnp.Hash(fxB.id.Hash())), 1111)
-	}()
-	go func() {
-		defer wg.Done()
-		respSess, errB = handshake.Respond(cB, fxB.eng.snapshotHandshakeConfig(ivnp.Hash(fxA.id.Hash())), 2222)
-	}()
-	wg.Wait()
-	_ = cA.Close()
-	_ = cB.Close()
-	if errA != nil || errB != nil {
-		t.Fatalf("initial handshake failed: errA=%v errB=%v", errA, errB)
-	}
+	initSess, respSess := establishPipeSessionPair(t, fxA, fxB)
 	defer initSess.Clear()
 
 	fxB.eng.peersMu.RLock()
@@ -404,35 +460,10 @@ func TestEngineDroppedRekeyCommitPromotesOnFirstNewSessionPacket(t *testing.T) {
 		t.Fatal("installSession on B failed")
 	}
 
-	// Now run soft rekey where MsgRekeyCommit is DROPPED before reaching responder B!
-	initConn, respConn := net.Pipe()
-	dropCommitConn := &dropThirdFlightConn{Conn: initConn}
-
-	var rekeyErrB error
-	var newInitSess *handshake.SessionState
-	var rekeyErrA error
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		newInitSess, rekeyErrA = handshake.InitiateRekey(dropCommitConn, fxA.eng.snapshotHandshakeConfig(ivnp.Hash(fxB.id.Hash())), initSess, 3333, nil)
-	}()
-	go func() {
-		defer wg.Done()
-		rekeyErrB = fxB.eng.handleInboundRekey(respConn, peerAOnB)
-	}()
-	wg.Wait()
-	_ = initConn.Close()
-	_ = respConn.Close()
-
-	if rekeyErrA != nil {
-		t.Fatalf("InitiateRekey failed: %v", rekeyErrA)
-	}
+	newInitSess := runDroppedCommitRekey(t, fxA, fxB, initSess, peerAOnB)
 	defer newInitSess.Clear()
-	if !errors.Is(rekeyErrB, handshake.ErrRekeyCommitDropped) {
-		t.Fatalf("handleInboundRekey err = %v, want ErrRekeyCommitDropped", rekeyErrB)
-	}
 
-	// Responder B must still have old active session AND a live provisional pendingRekey!
+	// Responder B must still have old active session AND a live provisional pendingRekey.
 	peerAOnB.mu.Lock()
 	hasPending := peerAOnB.pendingRekey != nil
 	stillOldActive := peerAOnB.active == respSess
@@ -442,41 +473,59 @@ func TestEngineDroppedRekeyCommitPromotesOnFirstNewSessionPacket(t *testing.T) {
 		t.Fatalf("expected pendingRekey live and old active intact before first packet: pending=%v oldActive=%v", hasPending, stillOldActive)
 	}
 
-	// Initiator A seals the FIRST data packet under NewSessionID_R and sends it to B.
+	assertProvisionalPromotesOnDataPacket(t, provisionalPromoteCheck{
+		fxA:         fxA,
+		fxB:         fxB,
+		peerAOnB:    peerAOnB,
+		respSess:    respSess,
+		pendingSess: pendingSess,
+		newInitSess: newInitSess,
+	})
+}
+
+type provisionalPromoteCheck struct {
+	fxA         *singleEngineFixture
+	fxB         *singleEngineFixture
+	peerAOnB    *peerEntry
+	respSess    *handshake.SessionState
+	pendingSess *handshake.SessionState
+	newInitSess *handshake.SessionState
+}
+
+func assertProvisionalPromotesOnDataPacket(t *testing.T, c provisionalPromoteCheck) {
+	t.Helper()
 	ipA4 := netip.MustParseAddr("10.240.0.10")
 	ipB4 := netip.MustParseAddr("10.240.0.20")
-	pkt := buildTestIPv4UDP(ipA4, ipB4, 41000, 9000, []byte("first-packet-promotes-provisional"), true)
-	sealed, _, err := newInitSess.Cipher.SealFrameAt(nil, envelope.FrameData, pkt, fxB.now())
+	pkt := buildTestIPv4UDP(ipA4, ipB4, 41000, 9000, []byte("first-packet-promotes-provisional"))
+	sealed, _, err := c.newInitSess.Cipher.SealFrameAt(nil, envelope.FrameData, pkt, c.fxB.now())
 	if err != nil {
 		t.Fatalf("SealFrameAt: %v", err)
 	}
 
 	ptBuf := make([]byte, 4096)
 	outBuf := make([]byte, device.Headroom+4096+device.Tailroom)
-	fxB.eng.processInboundRaw(peerAOnB.destHash, sealed, ptBuf, outBuf)
+	c.fxB.eng.processInboundRaw(c.peerAOnB.destHash, sealed, ptBuf, outBuf)
 
-	// Verify packet was delivered to devB AND provisional session was promoted to active!
-	gotPkt, ok := fxB.dev.TryReceiveInbound()
+	gotPkt, ok := c.fxB.dev.TryReceiveInbound()
 	if !ok || !bytes.Equal(gotPkt, pkt) {
 		t.Fatalf("first new-session packet not delivered to devB: ok=%v len=%d", ok, len(gotPkt))
 	}
 
-	peerAOnB.mu.Lock()
-	promotedActive := peerAOnB.active == pendingSess
-	movedToPrev := peerAOnB.prev == respSess
-	pendingCleared := peerAOnB.pendingRekey == nil
-	peerAOnB.mu.Unlock()
+	c.peerAOnB.mu.Lock()
+	promotedActive := c.peerAOnB.active == c.pendingSess
+	movedToPrev := c.peerAOnB.prev == c.respSess
+	pendingCleared := c.peerAOnB.pendingRekey == nil
+	c.peerAOnB.mu.Unlock()
 	if !promotedActive || !movedToPrev || !pendingCleared {
 		t.Fatalf("provisional promotion state mismatch: promotedActive=%v movedToPrev=%v pendingCleared=%v", promotedActive, movedToPrev, pendingCleared)
 	}
 
-	// Verify responder B's newly promoted TxKey encrypts replies readable by initiator A!
-	replyPkt := buildTestIPv4UDP(ipB4, ipA4, 9000, 41000, []byte("reply-from-promoted-txkey"), true)
-	sealedReply, _, err := pendingSess.Cipher.SealFrameAt(nil, envelope.FrameData, replyPkt, fxA.now())
+	replyPkt := buildTestIPv4UDP(ipB4, ipA4, 9000, 41000, []byte("reply-from-promoted-txkey"))
+	sealedReply, _, err := c.pendingSess.Cipher.SealFrameAt(nil, envelope.FrameData, replyPkt, c.fxA.now())
 	if err != nil {
 		t.Fatalf("SealFrameAt(reply): %v", err)
 	}
-	ft, openedReply, _, err := newInitSess.Cipher.OpenFrameAt(nil, sealedReply, fxA.now())
+	ft, openedReply, _, err := c.newInitSess.Cipher.OpenFrameAt(nil, sealedReply, c.fxA.now())
 	if err != nil || ft != envelope.FrameData || !bytes.Equal(openedReply, replyPkt) {
 		t.Fatalf("initiator failed to open reply from promoted responder TxKey: err=%v ft=%v", err, ft)
 	}
@@ -510,7 +559,7 @@ func (c *dropThirdFlightConn) Read(p []byte) (int, error) {
 }
 
 func TestEngineOutboundWriteLoopSkipsUnpreparedPeerRoute(t *testing.T) {
-	fxA := newSingleEngineFixture(t, "mesh-route-check", 113, [16]byte{0x05}, "10.240.0.10", "fd11:2233:4455::10", nil)
+	fxA := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-route-check", netID: 113, nodeID: [16]byte{0x05}, ipv4: "10.240.0.10", ipv6: "fd11:2233:4455::10"})
 
 	// Register an unreachable peer B (never imported RouterInfo, no IVNP route exists).
 	idB, err := ivnp.GenerateIdentity()
@@ -519,7 +568,10 @@ func TestEngineOutboundWriteLoopSkipsUnpreparedPeerRoute(t *testing.T) {
 	}
 	defer idB.ReleaseSensitive()
 	nodeIDB := [16]byte{0x06}
-	certB, _ := fxA.ca.issueNodeCert(t, nodeIDB, ivnp.Hash(idB.Hash()), "10.240.0.20", "fd11:2233:4455::20", []string{"tag:node"}, 500)
+	certB, _ := fxA.ca.issueNodeCert(t, testNodeCertSpec{
+		nodeID: nodeIDB, destHash: ivnp.Hash(idB.Hash()),
+		ipv4: "10.240.0.20", ipv6: "fd11:2233:4455::20", tags: []string{"tag:node"}, serial: 500,
+	})
 	if err := fxA.eng.UpsertPeer(t.Context(), PeerConfig{Cert: certB}); err != nil {
 		t.Fatal(err)
 	}
@@ -529,7 +581,7 @@ func TestEngineOutboundWriteLoopSkipsUnpreparedPeerRoute(t *testing.T) {
 	fxA.eng.peersMu.RUnlock()
 
 	// Install an active session even though PeerRouteInfo returns !ok.
-	sess := makeTestSessionState(t, 700, 701, fxA.now(), fxA.cert, certB, 0)
+	sess := makeTestSessionState(t, testSessionSpec{localIdx: 700, remoteIdx: 701, createdAt: fxA.now(), localCert: fxA.cert, peerCert: certB, epoch: 0})
 	if !fxA.eng.installSession(peerB, sess, nil, false, nil) {
 		t.Fatal("installSession failed")
 	}
@@ -537,7 +589,7 @@ func TestEngineOutboundWriteLoopSkipsUnpreparedPeerRoute(t *testing.T) {
 		t.Skip("PeerRouteInfo unexpectedly returned ok for unimported peer")
 	}
 
-	pkt := buildTestIPv4UDP(netip.MustParseAddr("10.240.0.10"), netip.MustParseAddr("10.240.0.20"), 41000, 9000, []byte("no-route-yet"), true)
+	pkt := buildTestIPv4UDP(netip.MustParseAddr("10.240.0.10"), netip.MustParseAddr("10.240.0.20"), 41000, 9000, []byte("no-route-yet"))
 	peerB.egress.Enqueue(pkt)
 	fxA.eng.signalShard(peerB.shardIdx)
 
@@ -554,7 +606,7 @@ func TestEngineOutboundWriteLoopSkipsUnpreparedPeerRoute(t *testing.T) {
 }
 
 func TestEngineControlStreamIdleTimeoutAndCaps(t *testing.T) {
-	fxA := newSingleEngineFixture(t, "mesh-ctrl-cap", 114, [16]byte{0x07}, "10.240.0.10", "fd11:2233:4455::10", nil)
+	fxA := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-ctrl-cap", netID: 114, nodeID: [16]byte{0x07}, ipv4: "10.240.0.10", ipv6: "fd11:2233:4455::10"})
 	fxA.eng.controlIdleTimeout = 60 * time.Millisecond
 	fxA.eng.maxPeerCtrlStreams = 2
 
@@ -564,7 +616,10 @@ func TestEngineControlStreamIdleTimeoutAndCaps(t *testing.T) {
 	}
 	defer idB.ReleaseSensitive()
 	nodeIDB := [16]byte{0x08}
-	certB, _ := fxA.ca.issueNodeCert(t, nodeIDB, ivnp.Hash(idB.Hash()), "10.240.0.20", "fd11:2233:4455::20", []string{"tag:node"}, 600)
+	certB, _ := fxA.ca.issueNodeCert(t, testNodeCertSpec{
+		nodeID: nodeIDB, destHash: ivnp.Hash(idB.Hash()),
+		ipv4: "10.240.0.20", ipv6: "fd11:2233:4455::20", tags: []string{"tag:node"}, serial: 600,
+	})
 	if err := fxA.eng.UpsertPeer(t.Context(), PeerConfig{Cert: certB}); err != nil {
 		t.Fatal(err)
 	}
@@ -622,9 +677,9 @@ func TestEngineControlStreamIdleTimeoutAndCaps(t *testing.T) {
 }
 
 func TestEngineUpsertPeerRollsBackOnImportErrorAndHashMismatch(t *testing.T) {
-	fxA := newSingleEngineFixture(t, "mesh-upsert-rb", 115, [16]byte{0x11}, "10.240.0.10", "fd11:2233:4455::10", nil)
-	fxB := newSingleEngineFixture(t, "mesh-upsert-rb", 115, [16]byte{0x12}, "10.240.0.20", "fd11:2233:4455::20", fxA.ca)
-	fxC := newSingleEngineFixture(t, "mesh-upsert-rb", 115, [16]byte{0x13}, "10.240.0.30", "fd11:2233:4455::30", fxA.ca)
+	fxA := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-upsert-rb", netID: 115, nodeID: [16]byte{0x11}, ipv4: "10.240.0.10", ipv6: "fd11:2233:4455::10"})
+	fxB := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-upsert-rb", netID: 115, nodeID: [16]byte{0x12}, ipv4: "10.240.0.20", ipv6: "fd11:2233:4455::20", ca: fxA.ca})
+	fxC := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-upsert-rb", netID: 115, nodeID: [16]byte{0x13}, ipv4: "10.240.0.30", ipv6: "fd11:2233:4455::30", ca: fxA.ca})
 
 	// 1. Corrupt RouterInfoWire on new peer -> UpsertPeer fails and rolls back maps/shard/routes.
 	badEP := fxB.makeSignedEndpoints(t, 1, []byte("not-a-valid-router-info"))
@@ -666,8 +721,8 @@ func TestEngineUpsertPeerRollsBackOnImportErrorAndHashMismatch(t *testing.T) {
 }
 
 func TestEngineCloseRejectsInstallSessionAndInstallClosesReplacedStream(t *testing.T) {
-	fxA := newSingleEngineFixture(t, "mesh-close-install", 116, [16]byte{0x21}, "10.240.0.10", "fd11:2233:4455::10", nil)
-	fxB := newSingleEngineFixture(t, "mesh-close-install", 116, [16]byte{0x22}, "10.240.0.20", "fd11:2233:4455::20", fxA.ca)
+	fxA := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-close-install", netID: 116, nodeID: [16]byte{0x21}, ipv4: "10.240.0.10", ipv6: "fd11:2233:4455::10"})
+	fxB := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-close-install", netID: 116, nodeID: [16]byte{0x22}, ipv4: "10.240.0.20", ipv6: "fd11:2233:4455::20", ca: fxA.ca})
 
 	if err := fxA.eng.UpsertPeer(t.Context(), PeerConfig{Cert: fxB.cert, Endpoints: fxB.makeSignedEndpoints(t, 1, nil)}); err != nil {
 		t.Fatal(err)
@@ -676,15 +731,15 @@ func TestEngineCloseRejectsInstallSessionAndInstallClosesReplacedStream(t *testi
 	peerB := fxA.eng.peersByID[fxB.nodeID]
 	fxA.eng.peersMu.RUnlock()
 
-	// Item 10: installing a new ctrlStream closes the replaced old ctrlStream.
+	// Installing a new ctrlStream closes the replaced old ctrlStream.
 	c1Srv, c1Cli := net.Pipe()
 	c2Srv, c2Cli := net.Pipe()
 	defer c1Cli.Close()
 	defer c2Srv.Close()
 	defer c2Cli.Close()
 
-	s1 := makeTestSessionState(t, 800, 801, fxA.now(), fxA.cert, fxB.cert, 0)
-	s2 := makeTestSessionState(t, 802, 803, fxA.now(), fxA.cert, fxB.cert, 1)
+	s1 := makeTestSessionState(t, testSessionSpec{localIdx: 800, remoteIdx: 801, createdAt: fxA.now(), localCert: fxA.cert, peerCert: fxB.cert, epoch: 0})
+	s2 := makeTestSessionState(t, testSessionSpec{localIdx: 802, remoteIdx: 803, createdAt: fxA.now(), localCert: fxA.cert, peerCert: fxB.cert, epoch: 1})
 	if !fxA.eng.installSession(peerB, s1, c1Srv, false, nil) {
 		t.Fatal("installSession s1 failed")
 	}
@@ -698,11 +753,11 @@ func TestEngineCloseRejectsInstallSessionAndInstallClosesReplacedStream(t *testi
 		t.Fatal("expected replaced ctrlStream c1Srv to be closed")
 	}
 
-	// Item 8: after Engine.Close(), installSession rejects new session and wipes keys.
+	// After Engine.Close(), installSession rejects new session and wipes keys.
 	if err := fxA.eng.Close(); err != nil {
 		t.Fatalf("Engine.Close: %v", err)
 	}
-	postCloseSess := makeTestSessionState(t, 804, 805, fxA.now(), fxA.cert, fxB.cert, 2)
+	postCloseSess := makeTestSessionState(t, testSessionSpec{localIdx: 804, remoteIdx: 805, createdAt: fxA.now(), localCert: fxA.cert, peerCert: fxB.cert, epoch: 2})
 	c3Srv, c3Cli := net.Pipe()
 	defer c3Cli.Close()
 	if fxA.eng.installSession(peerB, postCloseSess, c3Srv, false, nil) {
@@ -718,8 +773,8 @@ func TestEngineCloseRejectsInstallSessionAndInstallClosesReplacedStream(t *testi
 }
 
 func TestEngineImportPeerEndpointsRoutePriorityNoRace(t *testing.T) {
-	fxA := newSingleEngineFixture(t, "mesh-prio-race", 117, [16]byte{0x31}, "10.240.0.10", "fd11:2233:4455::10", nil)
-	fxB := newSingleEngineFixture(t, "mesh-prio-race", 117, [16]byte{0x32}, "10.240.0.20", "fd11:2233:4455::20", fxA.ca)
+	fxA := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-prio-race", netID: 117, nodeID: [16]byte{0x31}, ipv4: "10.240.0.10", ipv6: "fd11:2233:4455::10"})
+	fxB := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-prio-race", netID: 117, nodeID: [16]byte{0x32}, ipv4: "10.240.0.20", ipv6: "fd11:2233:4455::20", ca: fxA.ca})
 
 	ep := fxB.makeSignedEndpoints(t, 1, nil)
 	if err := fxA.eng.UpsertPeer(t.Context(), PeerConfig{Cert: fxB.cert, Endpoints: ep, RoutePriority: 10}); err != nil {
@@ -727,19 +782,16 @@ func TestEngineImportPeerEndpointsRoutePriorityNoRace(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for i := range 20 {
 			_ = fxA.eng.UpsertPeer(t.Context(), PeerConfig{Cert: fxB.cert, RoutePriority: uint32(i)})
 		}
-	}()
-	go func() {
-		defer wg.Done()
+	})
+	wg.Go(func() {
 		for range 20 {
 			_ = fxA.eng.ImportPeerEndpoints(t.Context(), ep)
 		}
-	}()
+	})
 	wg.Wait()
 }
 
@@ -747,8 +799,8 @@ func TestEngineNotifyNetworkChangeAndConcurrentPingsCloseWithoutDeadlock(t *test
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	fxA := newSingleEngineFixture(t, "mesh-roam-close", 118, [16]byte{0x41}, "10.240.0.10", "fd11:2233:4455::10", nil)
-	fxB := newSingleEngineFixture(t, "mesh-roam-close", 118, [16]byte{0x42}, "10.240.0.20", "fd11:2233:4455::20", fxA.ca)
+	fxA := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-roam-close", netID: 118, nodeID: [16]byte{0x41}, ipv4: "10.240.0.10", ipv6: "fd11:2233:4455::10"})
+	fxB := newSingleEngineFixture(t, singleEngineSpec{meshID: "mesh-roam-close", netID: 118, nodeID: [16]byte{0x42}, ipv4: "10.240.0.20", ipv6: "fd11:2233:4455::20", ca: fxA.ca})
 
 	if err := fxA.eng.UpsertPeer(ctx, PeerConfig{Cert: fxB.cert, Endpoints: fxB.makeSignedEndpoints(t, 1, nil)}); err != nil {
 		t.Fatal(err)
@@ -766,19 +818,17 @@ func TestEngineNotifyNetworkChangeAndConcurrentPingsCloseWithoutDeadlock(t *test
 		t.Fatalf("InitiateHandshake: %v", err)
 	}
 
-	// Item 3: concurrent PingPeer calls alongside outbound data traffic (single shard writer).
+	// Concurrent PingPeer calls alongside outbound data traffic (single shard writer).
 	var wg sync.WaitGroup
 	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			pCtx, pCancel := context.WithTimeout(ctx, 5*time.Second)
 			defer pCancel()
 			_, _ = fxA.eng.PingPeer(pCtx, fxB.nodeID)
-		}()
+		})
 	}
 	for i := range 8 {
-		pkt := buildTestIPv4UDP(netip.MustParseAddr("10.240.0.10"), netip.MustParseAddr("10.240.0.20"), uint16(45000+i), 9000, []byte("concurrent-ping-data"), true)
+		pkt := buildTestIPv4UDP(netip.MustParseAddr("10.240.0.10"), netip.MustParseAddr("10.240.0.20"), uint16(45000+i), 9000, []byte("concurrent-ping-data"))
 		_ = fxA.dev.InjectOutbound(ctx, pkt)
 	}
 	wg.Wait()
@@ -816,32 +866,34 @@ func isRaceEnabled() bool {
 }
 
 func TestCoDelQueueConfinedPoolBatchOversizedAndZeroAlloc(t *testing.T) {
-	q := NewCoDelQueue(16)
 	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
-	now := base
-	q.now = func() time.Time { return now }
-
-	// 1. EnqueueCopy isolates caller mutation and handles oversized >2048 packets.
-	normalSrc := bytes.Repeat([]byte{0x41}, 512)
-	oversizedSrc := bytes.Repeat([]byte{0x9b}, codelSlabSize+512)
-	if !q.EnqueueCopy(normalSrc) {
-		t.Fatal("EnqueueCopy(normal) failed")
-	}
-	if !q.EnqueueCopy(oversizedSrc) {
-		t.Fatal("EnqueueCopy(oversized) failed")
-	}
-	// Mutate caller buffers immediately after EnqueueCopy.
-	normalSrc[0] ^= 0xff
-	oversizedSrc[0] ^= 0xff
-
 	var storage [8][codelSlabSize]byte
 	var dst [8][]byte
 	for i := range dst {
 		dst[i] = storage[i][:]
 	}
 
-	got := q.DequeueBatchInto(dst[:])
-	if got != 2 {
+	assertCoDelEnqueueCopyAndDequeue(t, base, &storage, &dst)
+	assertCoDelSojournAndOverflowDrops(t, base, dst[:])
+	assertCoDelZeroAlloc(t, base, dst[:])
+}
+
+func assertCoDelEnqueueCopyAndDequeue(t *testing.T, base time.Time, storage *[8][codelSlabSize]byte, dst *[8][]byte) {
+	t.Helper()
+	q := NewCoDelQueue(16)
+	now := base
+	q.now = func() time.Time { return now }
+
+	// EnqueueCopy isolates caller mutation and handles oversized >2048 packets.
+	normalSrc := bytes.Repeat([]byte{0x41}, 512)
+	oversizedSrc := bytes.Repeat([]byte{0x9b}, codelSlabSize+512)
+	if !q.EnqueueCopy(normalSrc) || !q.EnqueueCopy(oversizedSrc) {
+		t.Fatal("EnqueueCopy failed")
+	}
+	normalSrc[0] ^= 0xff
+	oversizedSrc[0] ^= 0xff
+
+	if got := q.DequeueBatchInto(dst[:]); got != 2 {
 		t.Fatalf("DequeueBatchInto = %d, want 2", got)
 	}
 	if !bytes.Equal(dst[0], bytes.Repeat([]byte{0x41}, 512)) {
@@ -853,10 +905,9 @@ func TestCoDelQueueConfinedPoolBatchOversizedAndZeroAlloc(t *testing.T) {
 	if cap(dst[1]) == codelSlabSize {
 		t.Fatal("expected oversized packet slice cap to exceed codelSlabSize")
 	}
-	// Reset oversized slot capacity like outboundWriteLoop does.
 	dst[1] = storage[1][:]
 
-	// 2. Exported Dequeue() on EnqueueCopy item returns a safe non-pooled copy.
+	// Exported Dequeue() on EnqueueCopy item returns a safe non-pooled copy.
 	if !q.EnqueueCopy([]byte("standalone-copy")) {
 		t.Fatal("EnqueueCopy failed")
 	}
@@ -864,21 +915,19 @@ func TestCoDelQueueConfinedPoolBatchOversizedAndZeroAlloc(t *testing.T) {
 	if !ok || string(deq) != "standalone-copy" {
 		t.Fatalf("Dequeue = (%q, %v), want standalone-copy", deq, ok)
 	}
-	// Enqueue and drain more packets to recycle slabs; deq must stay untouched.
 	for i := range 8 {
 		q.EnqueueCopy(bytes.Repeat([]byte{byte(i + 1)}, 128))
 	}
-	if drained := q.Drain(); drained != 8 {
-		t.Fatalf("Drain = %d, want 8", drained)
-	}
-	if q.Len() != 0 {
-		t.Fatalf("Len after Drain = %d, want 0", q.Len())
+	if drained := q.Drain(); drained != 8 || q.Len() != 0 {
+		t.Fatalf("Drain = %d, len = %d, want 8, 0", drained, q.Len())
 	}
 	if string(deq) != "standalone-copy" {
 		t.Fatalf("Dequeue slice mutated after slab reuse: %q", deq)
 	}
+}
 
-	// 3. CoDel sojourn drops and overflow drops release pooled slabs cleanly.
+func assertCoDelSojournAndOverflowDrops(t *testing.T, base time.Time, dst [][]byte) {
+	t.Helper()
 	qDrop := NewCoDelQueue(4)
 	dropNow := base
 	qDrop.now = func() time.Time { return dropNow }
@@ -896,17 +945,17 @@ func TestCoDelQueueConfinedPoolBatchOversizedAndZeroAlloc(t *testing.T) {
 		t.Fatal("expected CoDelDrops > 0 on standing queue with EnqueueCopy/DequeueBatchInto")
 	}
 	qDrop.Drain()
+}
 
-	// 4. Zero-allocation check on EnqueueCopy + DequeueBatchInto (strict without -race,
-	// since Go's sync.Pool deliberately drops 25% of Puts under the race detector).
+func assertCoDelZeroAlloc(t *testing.T, base time.Time, dst [][]byte) {
+	t.Helper()
 	qZero := NewCoDelQueue(16)
 	qZero.now = func() time.Time { return base }
 	pkt := bytes.Repeat([]byte{0x55}, 1024)
-	// Warm up pool slabs before measuring.
 	for range 8 {
 		qZero.EnqueueCopy(pkt)
 	}
-	_ = qZero.DequeueBatchInto(dst[:])
+	_ = qZero.DequeueBatchInto(dst)
 
 	allocs := testing.AllocsPerRun(100, func() {
 		for range 8 {
@@ -914,7 +963,7 @@ func TestCoDelQueueConfinedPoolBatchOversizedAndZeroAlloc(t *testing.T) {
 				t.Fatal("EnqueueCopy failed")
 			}
 		}
-		if n := qZero.DequeueBatchInto(dst[:]); n != 8 {
+		if n := qZero.DequeueBatchInto(dst); n != 8 {
 			t.Fatalf("DequeueBatchInto = %d, want 8", n)
 		}
 	})
@@ -989,6 +1038,17 @@ func (c *stallingShardConn) WriteToAddr(p []byte, _ ivnp.Addr) (int, error) {
 	return len(p), nil
 }
 
+func waitForWatchdogParked(t *testing.T, e *Engine, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !e.watchdogParked.Load() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !e.watchdogParked.Load() {
+		t.Fatal(msg)
+	}
+}
+
 func TestEngineWatchdogStallAbortResetAndIdlePark(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	conn := newStallingShardConn()
@@ -1005,23 +1065,15 @@ func TestEngineWatchdogStallAbortResetAndIdlePark(t *testing.T) {
 		ctx:          ctx,
 		cancel:       cancel,
 	}
-	e.wg.Add(1)
-	go e.outboundWatchdogLoop()
+	e.wg.Go(e.outboundWatchdogLoop)
 	defer func() {
 		cancel()
 		e.wg.Wait()
 	}()
 
-	// 1. Watchdog parks immediately when idle.
-	parkDeadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(parkDeadline) && !e.watchdogParked.Load() {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if !e.watchdogParked.Load() {
-		t.Fatal("expected watchdog to park while idle")
-	}
+	waitForWatchdogParked(t, e, "expected watchdog to park while idle")
 
-	// 2. Stalled write wakes watchdog and aborts within ~100ms (750ms CI margin, below 1s fallback).
+	// Stalled write wakes watchdog and aborts within ~100ms (750ms CI margin, below 1s fallback).
 	conn.stallNext.Store(true)
 	start := time.Now()
 	_, err := e.writeShardDatagram(sh, []byte("stalled-packet"), ivnp.Addr{})
@@ -1032,14 +1084,11 @@ func TestEngineWatchdogStallAbortResetAndIdlePark(t *testing.T) {
 	if elapsed > 750*time.Millisecond {
 		t.Fatalf("stalled write took %v to abort, want <= 750ms", elapsed)
 	}
-	if conn.deadlineTrips.Load() != 1 || conn.deadlineResets.Load() != 1 {
-		t.Fatalf("expected 1 trip + 1 reset, got trips=%d resets=%d", conn.deadlineTrips.Load(), conn.deadlineResets.Load())
-	}
-	if sh.writeState.Load() != 0 {
-		t.Fatalf("expected writeState=0 after abort reset, got %d", sh.writeState.Load())
+	if conn.deadlineTrips.Load() != 1 || conn.deadlineResets.Load() != 1 || sh.writeState.Load() != 0 {
+		t.Fatalf("post-abort state mismatch: trips=%d resets=%d writeState=%d", conn.deadlineTrips.Load(), conn.deadlineResets.Load(), sh.writeState.Load())
 	}
 
-	// 3. Subsequent fast write succeeds with clean deadline and zero extra SetWriteDeadline calls.
+	// Subsequent fast write succeeds with clean deadline and zero extra SetWriteDeadline calls.
 	n, err := e.writeShardDatagram(sh, []byte("fast-next-packet"), ivnp.Addr{})
 	if err != nil || n != len("fast-next-packet") {
 		t.Fatalf("post-abort write failed: n=%d err=%v", n, err)
@@ -1048,12 +1097,5 @@ func TestEngineWatchdogStallAbortResetAndIdlePark(t *testing.T) {
 		t.Fatalf("fast write should not touch SetWriteDeadline: trips=%d resets=%d", conn.deadlineTrips.Load(), conn.deadlineResets.Load())
 	}
 
-	// 4. Watchdog returns to parked state after idle scans.
-	reparkDeadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(reparkDeadline) && !e.watchdogParked.Load() {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if !e.watchdogParked.Load() {
-		t.Fatal("expected watchdog to re-park when idle after write")
-	}
+	waitForWatchdogParked(t, e, "expected watchdog to re-park when idle after write")
 }

@@ -28,7 +28,7 @@ func (d *kemDetReader) Read(p []byte) (int, error) {
 			h := sha512.New()
 			h.Write(d.seed[:])
 			var c [8]byte
-			for i := 0; i < 8; i++ {
+			for i := range 8 {
 				c[i] = byte(d.ctr >> uint(8*i))
 			}
 			d.ctr++
@@ -87,7 +87,12 @@ func TestMLKEM1024DeterministicSeedKAT(t *testing.T) {
 		t.Fatal("ML-KEM-1024 shared secret mismatch")
 	}
 
-	// Implicit rejection on mutated ciphertext must be deterministic and distinct.
+	verifyMLKEM1024ImplicitRejection(t, dk1, dk2, ct, ssEnc)
+	verifyMLKEM1024LengthRejection(t, dk1, seed, ek1Bytes, ct)
+}
+
+func verifyMLKEM1024ImplicitRejection(t *testing.T, dk1, dk2 *mlkem.DecapsulationKey1024, ct, ssEnc []byte) {
+	t.Helper()
 	badCT := append([]byte(nil), ct...)
 	badCT[0] ^= 0x01
 	rej1, err := dk1.Decapsulate(badCT)
@@ -104,15 +109,17 @@ func TestMLKEM1024DeterministicSeedKAT(t *testing.T) {
 	if bytes.Equal(rej1, ssEnc) {
 		t.Fatal("ML-KEM-1024 mutated ciphertext recovered real shared secret")
 	}
+}
 
-	// Invalid seed, ek, and ciphertext lengths must fail closed.
+func verifyMLKEM1024LengthRejection(t *testing.T, dk *mlkem.DecapsulationKey1024, seed, ekBytes, ct []byte) {
+	t.Helper()
 	if _, err := mlkem.NewDecapsulationKey1024(seed[:mlkem.SeedSize-1]); err == nil {
 		t.Fatal("expected error for short seed")
 	}
-	if _, err := mlkem.NewEncapsulationKey1024(ek1Bytes[:len(ek1Bytes)-1]); err == nil {
+	if _, err := mlkem.NewEncapsulationKey1024(ekBytes[:len(ekBytes)-1]); err == nil {
 		t.Fatal("expected error for short encapsulation key")
 	}
-	if _, err := dk1.Decapsulate(ct[:len(ct)-1]); err == nil {
+	if _, err := dk.Decapsulate(ct[:len(ct)-1]); err == nil {
 		t.Fatal("expected error for truncated ciphertext")
 	}
 }
@@ -152,105 +159,123 @@ func TestHybridKEMDomainSeparationAndRejection(t *testing.T) {
 			t.Fatalf("Lookup(0x%04x): %v", id, err)
 		}
 		t.Run(s.Name(), func(t *testing.T) {
-			pubA, privA, err := s.GenerateKey(newKEMDetReader(s.Name() + "-a"))
-			if err != nil {
-				t.Fatalf("GenerateKey(A): %v", err)
-			}
-			_, privB, err := s.GenerateKey(newKEMDetReader(s.Name() + "-b"))
-			if err != nil {
-				t.Fatalf("GenerateKey(B): %v", err)
-			}
-			ct, ssEnc, err := s.Encapsulate(rand.Reader, pubA)
-			if err != nil {
-				t.Fatalf("Encapsulate: %v", err)
-			}
-			ssOK, err := s.Decapsulate(privA, ct)
-			if err != nil || !bytes.Equal(ssOK, ssEnc) {
-				t.Fatalf("valid Decapsulate failed: err=%v", err)
-			}
-
-			// Wrong private key must never recover ssEnc.
-			ssWrong, err := s.Decapsulate(privB, ct)
-			if err == nil && bytes.Equal(ssWrong, ssEnc) {
-				t.Fatal("wrong private key recovered real shared secret")
-			}
-
-			// Truncated/extended pubkey, privkey, and ciphertext must fail closed.
-			if _, _, err := s.Encapsulate(rand.Reader, pubA[:len(pubA)-1]); !errors.Is(err, ErrInvalidPublicKey) {
-				t.Fatalf("truncated pubkey: expected ErrInvalidPublicKey, got %v", err)
-			}
-			if _, _, err := s.Encapsulate(rand.Reader, append(append([]byte(nil), pubA...), 0x00)); !errors.Is(err, ErrInvalidPublicKey) {
-				t.Fatalf("extended pubkey: expected ErrInvalidPublicKey, got %v", err)
-			}
-			if _, err := s.Decapsulate(privA[:len(privA)-1], ct); !errors.Is(err, ErrInvalidPrivateKey) {
-				t.Fatalf("truncated privkey: expected ErrInvalidPrivateKey, got %v", err)
-			}
-			if _, err := s.Decapsulate(privA, ct[:len(ct)-1]); !errors.Is(err, ErrInvalidCiphertext) {
-				t.Fatalf("truncated ct: expected ErrInvalidCiphertext, got %v", err)
-			}
-			if _, err := s.Decapsulate(privA, append(append([]byte(nil), ct...), 0x00)); !errors.Is(err, ErrInvalidCiphertext) {
-				t.Fatalf("extended ct: expected ErrInvalidCiphertext, got %v", err)
-			}
-
-			// Cross-suite ciphertext and key confusion must be rejected by length checks.
-			otherID := SuiteX448SNTRUP1277
-			if id == SuiteX448SNTRUP1277 {
-				otherID = SuiteP521MLKEM1024
-			}
-			other, _ := Lookup(otherID, false)
-			otherPub, _, err := other.GenerateKey(newKEMDetReader(other.Name() + "-cross"))
-			if err != nil {
-				t.Fatalf("other GenerateKey: %v", err)
-			}
-			otherCT, _, err := other.Encapsulate(rand.Reader, otherPub)
-			if err != nil {
-				t.Fatalf("other Encapsulate: %v", err)
-			}
-			if _, err := s.Decapsulate(privA, otherCT); !errors.Is(err, ErrInvalidCiphertext) {
-				t.Fatalf("cross-suite ct: expected ErrInvalidCiphertext, got %v", err)
-			}
-			if _, _, err := s.Encapsulate(rand.Reader, otherPub); !errors.Is(err, ErrInvalidPublicKey) {
-				t.Fatalf("cross-suite pubkey: expected ErrInvalidPublicKey, got %v", err)
-			}
-
-			// Classical component mutation must alter the derived secret or return an error.
-			badC := append([]byte(nil), ct...)
-			badC[0] ^= 0x01
-			if ssBadC, err := s.Decapsulate(privA, badC); err == nil && bytes.Equal(ssBadC, ssEnc) {
-				t.Fatal("mutated classical ciphertext component recovered real shared secret")
-			}
-
-			// PQ component mutation must alter the derived secret (implicit rejection).
-			badPQ := append([]byte(nil), ct...)
-			badPQ[len(badPQ)-1] ^= 0x01
-			ssBadPQ, err := s.Decapsulate(privA, badPQ)
-			if err != nil {
-				t.Fatalf("mutated PQ ciphertext expected implicit rejection, got err: %v", err)
-			}
-			if bytes.Equal(ssBadPQ, ssEnc) {
-				t.Fatal("mutated PQ ciphertext component recovered real shared secret")
-			}
-
-			// Suite-specific invalid point checks.
-			if id == SuiteX448SNTRUP1277 {
-				zeroPub := make([]byte, s.PublicKeySize())
-				copy(zeroPub[s.ClassicalPubKeySize():], pubA[s.ClassicalPubKeySize():])
-				if _, _, err := s.Encapsulate(rand.Reader, zeroPub); !errors.Is(err, ErrLowOrderPoint) {
-					t.Fatalf("X448 all-zero pubkey: expected ErrLowOrderPoint, got %v", err)
-				}
-				zeroCT := make([]byte, s.CiphertextSize())
-				copy(zeroCT[s.ClassicalCTSize():], ct[s.ClassicalCTSize():])
-				if _, err := s.Decapsulate(privA, zeroCT); !errors.Is(err, ErrLowOrderPoint) {
-					t.Fatalf("X448 all-zero ct: expected ErrLowOrderPoint, got %v", err)
-				}
-			}
-			if id == SuiteP521MLKEM1024 {
-				badPtPub := append([]byte(nil), pubA...)
-				badPtPub[0] = 0x02 // compressed/invalid prefix for uncompressed SEC1 point
-				if _, _, err := s.Encapsulate(rand.Reader, badPtPub); !errors.Is(err, ErrInvalidPublicKey) {
-					t.Fatalf("P-521 invalid point prefix: expected ErrInvalidPublicKey, got %v", err)
-				}
-			}
+			verifyHybridKEMSuiteNegativeCases(t, id, s)
 		})
+	}
+}
+
+func verifyHybridKEMSuiteNegativeCases(t *testing.T, id uint16, s Suite) {
+	t.Helper()
+	pubA, privA, err := s.GenerateKey(newKEMDetReader(s.Name() + "-a"))
+	if err != nil {
+		t.Fatalf("GenerateKey(A): %v", err)
+	}
+	_, privB, err := s.GenerateKey(newKEMDetReader(s.Name() + "-b"))
+	if err != nil {
+		t.Fatalf("GenerateKey(B): %v", err)
+	}
+	ct, ssEnc, err := s.Encapsulate(rand.Reader, pubA)
+	if err != nil {
+		t.Fatalf("Encapsulate: %v", err)
+	}
+	ssOK, err := s.Decapsulate(privA, ct)
+	if err != nil || !bytes.Equal(ssOK, ssEnc) {
+		t.Fatalf("valid Decapsulate failed: err=%v", err)
+	}
+	ssWrong, err := s.Decapsulate(privB, ct)
+	if err == nil && bytes.Equal(ssWrong, ssEnc) {
+		t.Fatal("wrong private key recovered real shared secret")
+	}
+
+	verifyHybridKEMLengthChecks(t, s, pubA, privA, ct)
+	verifyHybridKEMCrossSuite(t, id, s, privA)
+	verifyHybridKEMMutations(t, id, s, hybridKEMFixture{pubA: pubA, privA: privA, ct: ct, ssEnc: ssEnc})
+}
+
+func verifyHybridKEMLengthChecks(t *testing.T, s Suite, pubA, privA, ct []byte) {
+	t.Helper()
+	if _, _, err := s.Encapsulate(rand.Reader, pubA[:len(pubA)-1]); !errors.Is(err, ErrInvalidPublicKey) {
+		t.Fatalf("truncated pubkey: expected ErrInvalidPublicKey, got %v", err)
+	}
+	if _, _, err := s.Encapsulate(rand.Reader, append(append([]byte(nil), pubA...), 0x00)); !errors.Is(err, ErrInvalidPublicKey) {
+		t.Fatalf("extended pubkey: expected ErrInvalidPublicKey, got %v", err)
+	}
+	if _, err := s.Decapsulate(privA[:len(privA)-1], ct); !errors.Is(err, ErrInvalidPrivateKey) {
+		t.Fatalf("truncated privkey: expected ErrInvalidPrivateKey, got %v", err)
+	}
+	if _, err := s.Decapsulate(privA, ct[:len(ct)-1]); !errors.Is(err, ErrInvalidCiphertext) {
+		t.Fatalf("truncated ct: expected ErrInvalidCiphertext, got %v", err)
+	}
+	if _, err := s.Decapsulate(privA, append(append([]byte(nil), ct...), 0x00)); !errors.Is(err, ErrInvalidCiphertext) {
+		t.Fatalf("extended ct: expected ErrInvalidCiphertext, got %v", err)
+	}
+}
+
+func verifyHybridKEMCrossSuite(t *testing.T, id uint16, s Suite, privA []byte) {
+	t.Helper()
+	otherID := SuiteX448SNTRUP1277
+	if id == SuiteX448SNTRUP1277 {
+		otherID = SuiteP521MLKEM1024
+	}
+	other, _ := Lookup(otherID, false)
+	otherPub, _, err := other.GenerateKey(newKEMDetReader(other.Name() + "-cross"))
+	if err != nil {
+		t.Fatalf("other GenerateKey: %v", err)
+	}
+	otherCT, _, err := other.Encapsulate(rand.Reader, otherPub)
+	if err != nil {
+		t.Fatalf("other Encapsulate: %v", err)
+	}
+	if _, err := s.Decapsulate(privA, otherCT); !errors.Is(err, ErrInvalidCiphertext) {
+		t.Fatalf("cross-suite ct: expected ErrInvalidCiphertext, got %v", err)
+	}
+	if _, _, err := s.Encapsulate(rand.Reader, otherPub); !errors.Is(err, ErrInvalidPublicKey) {
+		t.Fatalf("cross-suite pubkey: expected ErrInvalidPublicKey, got %v", err)
+	}
+}
+
+type hybridKEMFixture struct {
+	pubA  []byte
+	privA []byte
+	ct    []byte
+	ssEnc []byte
+}
+
+func verifyHybridKEMMutations(t *testing.T, id uint16, s Suite, fx hybridKEMFixture) {
+	t.Helper()
+	badC := append([]byte(nil), fx.ct...)
+	badC[0] ^= 0x01
+	if ssBadC, err := s.Decapsulate(fx.privA, badC); err == nil && bytes.Equal(ssBadC, fx.ssEnc) {
+		t.Fatal("mutated classical ciphertext component recovered real shared secret")
+	}
+
+	badPQ := append([]byte(nil), fx.ct...)
+	badPQ[len(badPQ)-1] ^= 0x01
+	ssBadPQ, err := s.Decapsulate(fx.privA, badPQ)
+	if err != nil {
+		t.Fatalf("mutated PQ ciphertext expected implicit rejection, got err: %v", err)
+	}
+	if bytes.Equal(ssBadPQ, fx.ssEnc) {
+		t.Fatal("mutated PQ ciphertext component recovered real shared secret")
+	}
+
+	if id == SuiteX448SNTRUP1277 {
+		zeroPub := make([]byte, s.PublicKeySize())
+		copy(zeroPub[s.ClassicalPubKeySize():], fx.pubA[s.ClassicalPubKeySize():])
+		if _, _, err := s.Encapsulate(rand.Reader, zeroPub); !errors.Is(err, ErrLowOrderPoint) {
+			t.Fatalf("X448 all-zero pubkey: expected ErrLowOrderPoint, got %v", err)
+		}
+		zeroCT := make([]byte, s.CiphertextSize())
+		copy(zeroCT[s.ClassicalCTSize():], fx.ct[s.ClassicalCTSize():])
+		if _, err := s.Decapsulate(fx.privA, zeroCT); !errors.Is(err, ErrLowOrderPoint) {
+			t.Fatalf("X448 all-zero ct: expected ErrLowOrderPoint, got %v", err)
+		}
+	}
+	if id == SuiteP521MLKEM1024 {
+		badPtPub := append([]byte(nil), fx.pubA...)
+		badPtPub[0] = 0x02
+		if _, _, err := s.Encapsulate(rand.Reader, badPtPub); !errors.Is(err, ErrInvalidPublicKey) {
+			t.Fatalf("P-521 invalid point prefix: expected ErrInvalidPublicKey, got %v", err)
+		}
 	}
 }

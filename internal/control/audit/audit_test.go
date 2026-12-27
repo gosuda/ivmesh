@@ -44,6 +44,11 @@ func TestAsyncSinkIdempotentAndSeparated(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
+	verifyPersistedAuditOutputs(t, dbPath, jsonlPath)
+}
+
+func verifyPersistedAuditOutputs(t *testing.T, dbPath, jsonlPath string) {
+	t.Helper()
 	// Re-open to verify persisted SQLite state.
 	reopen, err := OpenAsyncSink(Config{SQLitePath: dbPath, QueueSize: 16})
 	if err != nil {

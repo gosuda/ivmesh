@@ -25,6 +25,108 @@ type MigrationResult struct {
 	Warnings   []string
 }
 
+func advanceStringState(c byte, inString, escaped bool) (nextInString, nextEscaped bool) {
+	if !inString {
+		return c == '"', false
+	}
+	if escaped {
+		return true, false
+	}
+	if c == '\\' {
+		return true, true
+	}
+	if c == '"' {
+		return false, false
+	}
+	return true, false
+}
+
+func skipLineComment(input []byte, start int) (nextIdx int, wroteNewline bool) {
+	i := start
+	for i < len(input) && input[i] != '\n' {
+		i++
+	}
+	return i, i < len(input)
+}
+
+func skipBlockComment(input []byte, start int) (int, error) {
+	for i := start; i+1 < len(input); i++ {
+		if input[i] == '*' && input[i+1] == '/' {
+			return i + 1, nil
+		}
+	}
+	return 0, fmt.Errorf("interop/migrate: unterminated block comment")
+}
+
+func stripHuJSONComments(input []byte) ([]byte, error) {
+	var out bytes.Buffer
+	out.Grow(len(input))
+	inString, escaped := false, false
+	for i := 0; i < len(input); i++ {
+		c := input[i]
+		if inString {
+			out.WriteByte(c)
+			inString, escaped = advanceStringState(c, inString, escaped)
+			continue
+		}
+		if c == '"' {
+			inString = true
+			out.WriteByte(c)
+			continue
+		}
+		if c == '/' && i+1 < len(input) && input[i+1] == '/' {
+			var nl bool
+			i, nl = skipLineComment(input, i+2)
+			if nl {
+				out.WriteByte('\n')
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(input) && input[i+1] == '*' {
+			endIdx, err := skipBlockComment(input, i+2)
+			if err != nil {
+				return nil, err
+			}
+			i = endIdx
+			continue
+		}
+		out.WriteByte(c)
+	}
+	return out.Bytes(), nil
+}
+
+func isTrailingComma(data []byte, commaIdx int) bool {
+	j := commaIdx + 1
+	for j < len(data) && (data[j] == ' ' || data[j] == '\t' || data[j] == '\n' || data[j] == '\r') {
+		j++
+	}
+	return j < len(data) && (data[j] == '}' || data[j] == ']')
+}
+
+func stripHuJSONTrailingCommas(noComments []byte) []byte {
+	var cleaned bytes.Buffer
+	cleaned.Grow(len(noComments))
+	inString, escaped := false, false
+	for i := range noComments {
+		c := noComments[i]
+		if inString {
+			cleaned.WriteByte(c)
+			inString, escaped = advanceStringState(c, inString, escaped)
+			continue
+		}
+		if c == '"' {
+			inString = true
+			cleaned.WriteByte(c)
+			continue
+		}
+		if c == ',' && isTrailingComma(noComments, i) {
+			continue
+		}
+		cleaned.WriteByte(c)
+	}
+	return cleaned.Bytes()
+}
+
 // StripHuJSON converts Tailscale/Headscale HuJSON (C-style // and /* */ comments plus
 // trailing commas before ] or }) into strict RFC 8259 JSON, returning an error on
 // oversized inputs or unterminated block comments.
@@ -32,102 +134,16 @@ func StripHuJSON(input []byte) ([]byte, error) {
 	if len(input) > MaxMigrationInputBytes {
 		return nil, fmt.Errorf("interop/migrate: input size %d exceeds maximum %d bytes", len(input), MaxMigrationInputBytes)
 	}
-	var out bytes.Buffer
-	out.Grow(len(input))
-
-	inString := false
-	escaped := false
-	n := len(input)
-
-	// Pass 1: strip // line comments and /* */ block comments while preserving string literals.
-	for i := 0; i < n; i++ {
-		c := input[i]
-		if inString {
-			out.WriteByte(c)
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inString = false
-			}
-			continue
-		}
-		if c == '"' {
-			inString = true
-			out.WriteByte(c)
-			continue
-		}
-		if c == '/' && i+1 < n && input[i+1] == '/' {
-			i += 2
-			for i < n && input[i] != '\n' {
-				i++
-			}
-			if i < n {
-				out.WriteByte('\n')
-			}
-			continue
-		}
-		if c == '/' && i+1 < n && input[i+1] == '*' {
-			i += 2
-			closed := false
-			for i+1 < n {
-				if input[i] == '*' && input[i+1] == '/' {
-					i++ // outer loop increment advances past '/'
-					closed = true
-					break
-				}
-				i++
-			}
-			if !closed {
-				return nil, fmt.Errorf("interop/migrate: unterminated block comment")
-			}
-			continue
-		}
-		out.WriteByte(c)
+	noComments, err := stripHuJSONComments(input)
+	if err != nil {
+		return nil, err
 	}
-
-	// Pass 2: remove trailing commas before '}' or ']'.
-	noComments := out.Bytes()
-	var cleaned bytes.Buffer
-	cleaned.Grow(len(noComments))
-	inString = false
-	escaped = false
-	for i := 0; i < len(noComments); i++ {
-		c := noComments[i]
-		if inString {
-			cleaned.WriteByte(c)
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inString = false
-			}
-			continue
-		}
-		if c == '"' {
-			inString = true
-			cleaned.WriteByte(c)
-			continue
-		}
-		if c == ',' {
-			j := i + 1
-			for j < len(noComments) && (noComments[j] == ' ' || noComments[j] == '\t' || noComments[j] == '\n' || noComments[j] == '\r') {
-				j++
-			}
-			if j < len(noComments) && (noComments[j] == '}' || noComments[j] == ']') {
-				continue // skip trailing comma
-			}
-		}
-		cleaned.WriteByte(c)
-	}
-	return cleaned.Bytes(), nil
+	return stripHuJSONTrailingCommas(noComments), nil
 }
 
 type tailscalePolicyFile struct {
-	Groups      map[string][]string `json:"groups"`
-	TagOwners   map[string][]string `json:"tagOwners"`
+	Groups        map[string][]string `json:"groups"`
+	TagOwners     map[string][]string `json:"tagOwners"`
 	AutoApprovers *struct {
 		Routes   map[string][]string `json:"routes"`
 		ExitNode []string            `json:"exitNode"`
@@ -145,107 +161,75 @@ type tailscalePolicyFile struct {
 	} `json:"tests"`
 }
 
-// MigrateTailscale translates a Tailscale / Headscale HuJSON policy into a validated
-// apiVersion: ivmesh.gosuda.org/v1alpha1 MeshPolicy (with generated assertions) and NodeConfig YAML.
-func MigrateTailscale(meshName string, hujson []byte) (*MigrationResult, error) {
-	if meshName == "" {
-		meshName = "migrated-ts"
+func parseMigratedAction(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "accept", "allow":
+		return "allow", true
+	case "deny", "drop":
+		return "deny", true
+	default:
+		return "", false
 	}
-	strictJSON, err := StripHuJSON(hujson)
-	if err != nil {
-		return nil, err
-	}
-	var ts tailscalePolicyFile
-	if err := json.Unmarshal(strictJSON, &ts); err != nil {
-		return nil, fmt.Errorf("interop/migrate: parse tailscale HuJSON: %w", err)
-	}
+}
 
-	policy := &v1alpha1.MeshPolicy{
-		ApiVersion: v1alpha1.APIVersion,
-		Kind:       v1alpha1.KindMeshPolicy,
-		Metadata: &v1alpha1.ObjectMeta{
-			Name: meshName + "-policy",
-			Mesh: meshName,
-		},
-		Spec: &v1alpha1.MeshPolicySpec{
-			DefaultAction: "deny",
-		},
+func appendAutoAssertion(policy *v1alpha1.MeshPolicy, src, dst, proto, action string, ports []string) {
+	if src == "*" || dst == "*" {
+		return
 	}
+	dstAssert := dst
+	if len(ports) > 0 && ports[0] != "*" && !strings.Contains(ports[0], "-") {
+		dstAssert += ":" + ports[0]
+	}
+	assertProto := proto
+	if assertProto == "any" {
+		assertProto = "tcp"
+	}
+	policy.Spec.Assertions = append(policy.Spec.Assertions, &v1alpha1.PolicyAssertion{
+		Src:    src,
+		Dst:    dstAssert,
+		Proto:  assertProto,
+		Expect: action,
+	})
+}
 
-	// Deterministic sorted groups.
-	groupKeys := sortedKeys(ts.Groups)
-	for _, g := range groupKeys {
-		policy.Spec.Groups = append(policy.Spec.Groups, &v1alpha1.PolicyGroup{
-			Name:    g,
-			Members: append([]string(nil), ts.Groups[g]...),
-		})
-	}
-	tagKeys := sortedKeys(ts.TagOwners)
-	for _, tag := range tagKeys {
-		policy.Spec.TagOwners = append(policy.Spec.TagOwners, &v1alpha1.TagOwner{
-			Tag:    tag,
-			Owners: append([]string(nil), ts.TagOwners[tag]...),
-		})
-	}
-
-	var warnings []string
-	// Translate ACL rules (grouping destinations by port spec to produce clean ivmesh rules).
+func translateTailscaleACLs(ts *tailscalePolicyFile, policy *v1alpha1.MeshPolicy) error {
 	for idx, rule := range ts.ACLs {
-		var action string
-		switch strings.ToLower(strings.TrimSpace(rule.Action)) {
-		case "accept", "allow":
-			action = "allow"
-		case "deny", "drop":
-			action = "deny"
-		default:
-			return nil, fmt.Errorf("interop/migrate: tailscale acl[%d] has unsupported action %q", idx, rule.Action)
+		action, ok := parseMigratedAction(rule.Action)
+		if !ok {
+			return fmt.Errorf("interop/migrate: tailscale acl[%d] has unsupported action %q", idx, rule.Action)
 		}
 		proto := strings.ToLower(strings.TrimSpace(rule.Proto))
 		if proto == "" {
 			proto = "tcp"
 		}
-
 		srcSelectors := make([]string, 0, len(rule.Src))
 		for _, s := range rule.Src {
 			srcSelectors = append(srcSelectors, normalizeMigratedSubject(s))
 		}
-
-		dstMap := make(map[string][]string) // portSpec -> dst selectors
+		dstMap := make(map[string][]string)
 		for _, rawDst := range rule.Dst {
 			target, portSpec := splitTailscaleDstPort(rawDst)
-			target = normalizeMigratedSubject(target)
-			dstMap[portSpec] = append(dstMap[portSpec], target)
+			dstMap[portSpec] = append(dstMap[portSpec], normalizeMigratedSubject(target))
 		}
-		portKeys := sortedKeys(dstMap)
-		for pIdx, portSpec := range portKeys {
-			id := fmt.Sprintf("ts-acl-%d-%d", idx+1, pIdx+1)
-			ports := splitPorts(portSpec)
+		for pIdx, portSpec := range sortedKeys(dstMap) {
 			pr := &v1alpha1.PolicyRule{
-				Id:     id,
+				Id:     fmt.Sprintf("ts-acl-%d-%d", idx+1, pIdx+1),
 				Src:    srcSelectors,
 				Dst:    dstMap[portSpec],
 				Proto:  proto,
-				Ports:  ports,
+				Ports:  splitPorts(portSpec),
 				Action: action,
 			}
 			policy.Spec.Rules = append(policy.Spec.Rules, pr)
-			// Auto-generate a positive verification assertion for each migrated rule when none given.
-			if len(ts.Tests) == 0 && len(pr.Src) > 0 && len(pr.Dst) > 0 && pr.Src[0] != "*" && pr.Dst[0] != "*" {
-				dstAssert := pr.Dst[0]
-				if len(pr.Ports) > 0 && pr.Ports[0] != "*" && !strings.Contains(pr.Ports[0], "-") {
-					dstAssert = dstAssert + ":" + pr.Ports[0]
-				}
-				policy.Spec.Assertions = append(policy.Spec.Assertions, &v1alpha1.PolicyAssertion{
-					Src:    pr.Src[0],
-					Dst:    dstAssert,
-					Proto:  pr.Proto,
-					Expect: pr.Action,
-				})
+			if len(ts.Tests) == 0 && len(pr.Src) > 0 && len(pr.Dst) > 0 {
+				appendAutoAssertion(policy, pr.Src[0], pr.Dst[0], pr.Proto, pr.Action, pr.Ports)
 			}
 		}
 	}
+	return nil
+}
 
-	// Translate Tailscale policy tests into ivmesh PolicyAssertions.
+func translateTailscaleTestsAndApprovers(ts *tailscalePolicyFile, policy *v1alpha1.MeshPolicy) {
 	for _, tc := range ts.Tests {
 		src := normalizeMigratedSubject(tc.Src)
 		for _, acc := range tc.Accept {
@@ -265,56 +249,151 @@ func MigrateTailscale(meshName string, hujson []byte) (*MigrationResult, error) 
 			})
 		}
 	}
+	if ts.AutoApprovers == nil {
+		return
+	}
+	for _, cidr := range sortedKeys(ts.AutoApprovers.Routes) {
+		subjects := make([]string, 0, len(ts.AutoApprovers.Routes[cidr]))
+		for _, sub := range ts.AutoApprovers.Routes[cidr] {
+			subjects = append(subjects, normalizeMigratedSubject(sub))
+		}
+		policy.Spec.Grants = append(policy.Spec.Grants, &v1alpha1.RouteGrant{
+			Subjects:          subjects,
+			AdvertiseRoutes:   []string{cidr},
+			AutoApproveRoutes: true,
+		})
+	}
+	if len(ts.AutoApprovers.ExitNode) > 0 {
+		subjects := make([]string, 0, len(ts.AutoApprovers.ExitNode))
+		for _, sub := range ts.AutoApprovers.ExitNode {
+			subjects = append(subjects, normalizeMigratedSubject(sub))
+		}
+		policy.Spec.Grants = append(policy.Spec.Grants, &v1alpha1.RouteGrant{
+			Subjects:      subjects,
+			AllowExitNode: true,
+		})
+	}
+}
 
-	// Translate autoApprovers into RouteGrants.
-	if ts.AutoApprovers != nil {
-		routeKeys := sortedKeys(ts.AutoApprovers.Routes)
-		for _, cidr := range routeKeys {
-			subjects := make([]string, 0, len(ts.AutoApprovers.Routes[cidr]))
-			for _, sub := range ts.AutoApprovers.Routes[cidr] {
-				subjects = append(subjects, normalizeMigratedSubject(sub))
-			}
-			policy.Spec.Grants = append(policy.Spec.Grants, &v1alpha1.RouteGrant{
-				Subjects:          subjects,
-				AdvertiseRoutes:   []string{cidr},
-				AutoApproveRoutes: true,
-			})
-		}
-		if len(ts.AutoApprovers.ExitNode) > 0 {
-			subjects := make([]string, 0, len(ts.AutoApprovers.ExitNode))
-			for _, sub := range ts.AutoApprovers.ExitNode {
-				subjects = append(subjects, normalizeMigratedSubject(sub))
-			}
-			policy.Spec.Grants = append(policy.Spec.Grants, &v1alpha1.RouteGrant{
-				Subjects:      subjects,
-				AllowExitNode: true,
-			})
-		}
+// MigrateTailscale translates a Tailscale / Headscale HuJSON policy into a validated
+// apiVersion: ivmesh.gosuda.org/v1alpha1 MeshPolicy (with generated assertions) and NodeConfig YAML.
+func MigrateTailscale(meshName string, hujson []byte) (*MigrationResult, error) {
+	if meshName == "" {
+		meshName = "migrated-ts"
+	}
+	strictJSON, err := StripHuJSON(hujson)
+	if err != nil {
+		return nil, err
+	}
+	var ts tailscalePolicyFile
+	if err := json.Unmarshal(strictJSON, &ts); err != nil {
+		return nil, fmt.Errorf("interop/migrate: parse tailscale HuJSON: %w", err)
 	}
 
+	policy := newMigratedMeshPolicy(meshName)
+	for _, g := range sortedKeys(ts.Groups) {
+		policy.Spec.Groups = append(policy.Spec.Groups, &v1alpha1.PolicyGroup{
+			Name:    g,
+			Members: append([]string(nil), ts.Groups[g]...),
+		})
+	}
+	for _, tag := range sortedKeys(ts.TagOwners) {
+		policy.Spec.TagOwners = append(policy.Spec.TagOwners, &v1alpha1.TagOwner{
+			Tag:    tag,
+			Owners: append([]string(nil), ts.TagOwners[tag]...),
+		})
+	}
+	if err := translateTailscaleACLs(&ts, policy); err != nil {
+		return nil, err
+	}
+	translateTailscaleTestsAndApprovers(&ts, policy)
+
 	nodeCfg := defaultMigratedNodeConfig(meshName, "tailscale", "tailscale0")
-	return finalizeMigration(policy, nodeCfg, warnings)
+	return finalizeMigration(policy, nodeCfg, nil)
+}
+
+func newMigratedMeshPolicy(meshName string) *v1alpha1.MeshPolicy {
+	return &v1alpha1.MeshPolicy{
+		ApiVersion: v1alpha1.APIVersion,
+		Kind:       v1alpha1.KindMeshPolicy,
+		Metadata: &v1alpha1.ObjectMeta{
+			Name: meshName + "-policy",
+			Mesh: meshName,
+		},
+		Spec: &v1alpha1.MeshPolicySpec{
+			DefaultAction: "deny",
+		},
+	}
+}
+
+type netbirdRuleExport struct {
+	Name          string   `json:"name"`
+	Action        string   `json:"action"`
+	Protocol      string   `json:"protocol"`
+	Ports         []string `json:"ports"`
+	Sources       []string `json:"sources"`
+	Destinations  []string `json:"destinations"`
+	Bidirectional bool     `json:"bidirectional"`
 }
 
 type netbirdPolicyExport struct {
 	Policies []struct {
-		Name    string `json:"name"`
-		Enabled bool   `json:"enabled"`
-		Rules   []struct {
-			Name          string   `json:"name"`
-			Action        string   `json:"action"`
-			Protocol      string   `json:"protocol"`
-			Ports         []string `json:"ports"`
-			Sources       []string `json:"sources"`
-			Destinations  []string `json:"destinations"`
-			Bidirectional bool     `json:"bidirectional"`
-		} `json:"rules"`
+		Name    string              `json:"name"`
+		Enabled bool                `json:"enabled"`
+		Rules   []netbirdRuleExport `json:"rules"`
 	} `json:"policies"`
 	Routes []struct {
 		Network string   `json:"network"`
 		Groups  []string `json:"groups"`
 		Masq    bool     `json:"masquerade"`
 	} `json:"routes"`
+}
+
+func translateNetBirdRule(polName string, ruleSeq int, r netbirdRuleExport, policy *v1alpha1.MeshPolicy) error {
+	action, ok := parseMigratedAction(r.Action)
+	if !ok {
+		return fmt.Errorf("interop/migrate: netbird policy %q rule %q has unsupported action %q", polName, r.Name, r.Action)
+	}
+	proto := strings.ToLower(strings.TrimSpace(r.Protocol))
+	if proto == "" || proto == "all" {
+		proto = "any"
+	}
+	srcs := make([]string, 0, len(r.Sources))
+	for _, s := range r.Sources {
+		srcs = append(srcs, normalizeNetBirdGroup(s))
+	}
+	dsts := make([]string, 0, len(r.Destinations))
+	for _, d := range r.Destinations {
+		dsts = append(dsts, normalizeNetBirdGroup(d))
+	}
+	ports := append([]string(nil), r.Ports...)
+	id := fmt.Sprintf("nb-rule-%d", ruleSeq)
+	if r.Name != "" {
+		id = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(r.Name), " ", "-"))
+	}
+
+	policy.Spec.Rules = append(policy.Spec.Rules, &v1alpha1.PolicyRule{
+		Id:     id,
+		Src:    srcs,
+		Dst:    dsts,
+		Proto:  proto,
+		Ports:  ports,
+		Action: action,
+	})
+	if r.Bidirectional {
+		policy.Spec.Rules = append(policy.Spec.Rules, &v1alpha1.PolicyRule{
+			Id:     id + "-rev",
+			Src:    dsts,
+			Dst:    srcs,
+			Proto:  proto,
+			Ports:  ports,
+			Action: action,
+		})
+	}
+	if len(srcs) > 0 && len(dsts) > 0 {
+		appendAutoAssertion(policy, srcs[0], dsts[0], proto, action, ports)
+	}
+	return nil
 }
 
 // MigrateNetBird translates a NetBird JSON policy/route export into a validated
@@ -332,18 +411,7 @@ func MigrateNetBird(meshName string, rawJSON []byte) (*MigrationResult, error) {
 		return nil, fmt.Errorf("interop/migrate: parse netbird config: %w", err)
 	}
 
-	policy := &v1alpha1.MeshPolicy{
-		ApiVersion: v1alpha1.APIVersion,
-		Kind:       v1alpha1.KindMeshPolicy,
-		Metadata: &v1alpha1.ObjectMeta{
-			Name: meshName + "-policy",
-			Mesh: meshName,
-		},
-		Spec: &v1alpha1.MeshPolicySpec{
-			DefaultAction: "deny",
-		},
-	}
-
+	policy := newMigratedMeshPolicy(meshName)
 	var warnings []string
 	ruleSeq := 0
 	for _, pol := range nb.Policies {
@@ -353,67 +421,8 @@ func MigrateNetBird(meshName string, rawJSON []byte) (*MigrationResult, error) {
 		}
 		for _, r := range pol.Rules {
 			ruleSeq++
-			var action string
-			switch strings.ToLower(strings.TrimSpace(r.Action)) {
-			case "accept", "allow":
-				action = "allow"
-			case "drop", "deny":
-				action = "deny"
-			default:
-				return nil, fmt.Errorf("interop/migrate: netbird policy %q rule %q has unsupported action %q", pol.Name, r.Name, r.Action)
-			}
-			proto := strings.ToLower(strings.TrimSpace(r.Protocol))
-			if proto == "" || proto == "all" {
-				proto = "any"
-			}
-			srcs := make([]string, 0, len(r.Sources))
-			for _, s := range r.Sources {
-				srcs = append(srcs, normalizeNetBirdGroup(s))
-			}
-			dsts := make([]string, 0, len(r.Destinations))
-			for _, d := range r.Destinations {
-				dsts = append(dsts, normalizeNetBirdGroup(d))
-			}
-			ports := append([]string(nil), r.Ports...)
-			id := fmt.Sprintf("nb-rule-%d", ruleSeq)
-			if r.Name != "" {
-				id = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(r.Name), " ", "-"))
-			}
-
-			policy.Spec.Rules = append(policy.Spec.Rules, &v1alpha1.PolicyRule{
-				Id:     id,
-				Src:    srcs,
-				Dst:    dsts,
-				Proto:  proto,
-				Ports:  ports,
-				Action: action,
-			})
-			if r.Bidirectional {
-				policy.Spec.Rules = append(policy.Spec.Rules, &v1alpha1.PolicyRule{
-					Id:     id + "-rev",
-					Src:    dsts,
-					Dst:    srcs,
-					Proto:  proto,
-					Ports:  ports,
-					Action: action,
-				})
-			}
-
-			if len(srcs) > 0 && len(dsts) > 0 {
-				dstAssert := dsts[0]
-				assertProto := proto
-				if assertProto == "any" {
-					assertProto = "tcp"
-				}
-				if len(ports) > 0 && ports[0] != "*" && !strings.Contains(ports[0], "-") {
-					dstAssert += ":" + ports[0]
-				}
-				policy.Spec.Assertions = append(policy.Spec.Assertions, &v1alpha1.PolicyAssertion{
-					Src:    srcs[0],
-					Dst:    dstAssert,
-					Proto:  assertProto,
-					Expect: action,
-				})
+			if err := translateNetBirdRule(pol.Name, ruleSeq, r, policy); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -521,8 +530,8 @@ func normalizeMigratedSubject(s string) string {
 	if s == "*" || strings.HasPrefix(s, "tag:") || strings.HasPrefix(s, "zone:") || strings.HasPrefix(s, "node:") {
 		return s
 	}
-	if strings.HasPrefix(s, "group:") {
-		return "tag:" + strings.TrimPrefix(s, "group:")
+	if rest, ok := strings.CutPrefix(s, "group:"); ok {
+		return "tag:" + rest
 	}
 	if strings.Contains(s, "/") || strings.Contains(s, ".") || strings.Contains(s, ":") {
 		return s

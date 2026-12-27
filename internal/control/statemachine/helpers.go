@@ -193,7 +193,18 @@ func verifyReplicaSignature(tb *v1alpha1.SignedReplicaTrustBundle, digest []byte
 	if body.RequiredQuorum == 0 {
 		return 0, errors.New("invalid required quorum 0")
 	}
-	for _, rcSigned := range body.ActiveVotingReplicaCerts {
+	rc, found := findVotingReplicaCert(body.ActiveVotingReplicaCerts, qs.SignerReplicaId)
+	if !found {
+		return 0, errors.New("signer replica not in active voting set")
+	}
+	if err := verifyReplicaCertSignature(rc, digest, qs, nowUnix); err != nil {
+		return 0, err
+	}
+	return body.RequiredQuorum, nil
+}
+
+func findVotingReplicaCert(certs []*v1alpha1.SignedReplicaCert, signerID []byte) (*v1alpha1.ReplicaCertBody, bool) {
+	for _, rcSigned := range certs {
 		if rcSigned == nil || len(rcSigned.BodyBytes) == 0 {
 			continue
 		}
@@ -201,28 +212,31 @@ func verifyReplicaSignature(tb *v1alpha1.SignedReplicaTrustBundle, digest []byte
 		if err := rc.UnmarshalVT(rcSigned.BodyBytes); err != nil {
 			continue
 		}
-		if !bytes.Equal(rc.ReplicaId, qs.SignerReplicaId) {
-			continue
+		if bytes.Equal(rc.ReplicaId, signerID) {
+			return &rc, true
 		}
-		if !rc.CanSignCa {
-			return 0, errors.New("replica lacks can_sign_ca")
-		}
-		if nowUnix > 0 && (nowUnix < rc.NotBeforeUnix || nowUnix > rc.NotAfterUnix) {
-			return 0, errors.New("replica signing cert expired")
-		}
-		if rc.SignSuiteId != qs.SignSuiteId {
-			return 0, errors.New("signature suite mismatch")
-		}
-		s, err := sign.Lookup(uint16(rc.SignSuiteId))
-		if err != nil {
-			return 0, err
-		}
-		if !s.Verify(rc.PublicKey, digest, qs.Signature) {
-			return 0, errors.New("signature verification failed")
-		}
-		return body.RequiredQuorum, nil
 	}
-	return 0, errors.New("signer replica not in active voting set")
+	return nil, false
+}
+
+func verifyReplicaCertSignature(rc *v1alpha1.ReplicaCertBody, digest []byte, qs *v1alpha1.QuorumSignature, nowUnix int64) error {
+	if !rc.CanSignCa {
+		return errors.New("replica lacks can_sign_ca")
+	}
+	if nowUnix > 0 && (nowUnix < rc.NotBeforeUnix || nowUnix > rc.NotAfterUnix) {
+		return errors.New("replica signing cert expired")
+	}
+	if rc.SignSuiteId != qs.SignSuiteId {
+		return errors.New("signature suite mismatch")
+	}
+	s, err := sign.Lookup(uint16(rc.SignSuiteId))
+	if err != nil {
+		return err
+	}
+	if !s.Verify(rc.PublicKey, digest, qs.Signature) {
+		return errors.New("signature verification failed")
+	}
+	return nil
 }
 
 // stripPolicy removes CLI test assertions before consensus admission.
@@ -265,7 +279,7 @@ func compileACLFromPolicy(rev uint64, spec *v1alpha1.MeshPolicySpec, nodes []*v1
 	return CompileSelectorClassTable(rev, defaultAllow, rules, identities)
 }
 
-// --- Expiry min-heap (in-memory secondary index rebuilt on StartOpen) ---
+// Expiry min-heap (in-memory secondary index rebuilt on StartOpen).
 
 type expiryKind uint8
 
@@ -327,9 +341,6 @@ func (h *expiryMinHeap) peekNano() uint64 {
 	return uint64(v)
 }
 
-// nodeKeyHex returns a stable string key for a byte slice ID.
-func idKey(b []byte) string { return string(b) }
-
 // bucketRecordsSize computes 4 + SizeVT() for canonical shard payload sizing.
 func bucketEncodedSize(p *v1alpha1.ShardPayload) int {
 	if p == nil {
@@ -354,65 +365,78 @@ func NodeEndpointsSignBytes(bodyBytes []byte) []byte {
 	return h.Sum(nil)
 }
 
+type endpointVerifyInput struct {
+	meshID          string
+	nodeID          []byte
+	identitySuiteID uint32
+	identityPubKey  []byte
+	ep              *v1alpha1.SignedNodeEndpoints
+	tsNano          uint64
+	prev            *v1alpha1.SignedNodeEndpoints
+}
+
 // verifySignedNodeEndpoints verifies a self-signed SignedNodeEndpoints payload
 // against the node's identity suite/public key, mesh/node IDs, expiry, and
 // optional previous monotonic sequence number.
-func verifySignedNodeEndpoints(
-	meshID string,
-	nodeID []byte,
-	identitySuiteID uint32,
-	identityPubKey []byte,
-	ep *v1alpha1.SignedNodeEndpoints,
-	tsNano uint64,
-	prev *v1alpha1.SignedNodeEndpoints,
-) (v1alpha1.CommandStatus, string) {
-	if ep == nil || len(ep.BodyBytes) == 0 || len(ep.Signature) == 0 {
+func verifySignedNodeEndpoints(in endpointVerifyInput) (v1alpha1.CommandStatus, string) {
+	if in.ep == nil || len(in.ep.BodyBytes) == 0 || len(in.ep.Signature) == 0 {
 		return v1alpha1.CommandStatus_COMMAND_STATUS_INVALID_ARGUMENT, "signed endpoints body and signature required"
 	}
+	if st, msg := verifyEndpointsBody(in); st != v1alpha1.CommandStatus_COMMAND_STATUS_OK {
+		return st, msg
+	}
+	return verifyEndpointsSignature(in)
+}
+
+func verifyEndpointsBody(in endpointVerifyInput) (v1alpha1.CommandStatus, string) {
 	var eb v1alpha1.NodeEndpointsBody
-	if err := eb.UnmarshalVT(ep.BodyBytes); err != nil {
+	if err := eb.UnmarshalVT(in.ep.BodyBytes); err != nil {
 		return v1alpha1.CommandStatus_COMMAND_STATUS_INVALID_ARGUMENT, "invalid endpoints body"
 	}
-	if eb.MeshId != meshID || !bytes.Equal(eb.NodeId, nodeID) {
+	if eb.MeshId != in.meshID || !bytes.Equal(eb.NodeId, in.nodeID) {
 		return v1alpha1.CommandStatus_COMMAND_STATUS_UNAUTHORIZED, "endpoints body mesh_id/node_id mismatch"
 	}
 	if eb.ExpiresAtUnix <= 0 {
 		return v1alpha1.CommandStatus_COMMAND_STATUS_INVALID_ARGUMENT, "endpoints expires_at_unix required"
 	}
-	if tsNano > 0 && int64(tsNano/1e9) > eb.ExpiresAtUnix {
+	if in.tsNano > 0 && int64(in.tsNano/1e9) > eb.ExpiresAtUnix {
 		return v1alpha1.CommandStatus_COMMAND_STATUS_EXPIRED, "endpoints expired"
 	}
-	if prev != nil && len(prev.BodyBytes) > 0 {
-		var prevEB v1alpha1.NodeEndpointsBody
-		if err := prevEB.UnmarshalVT(prev.BodyBytes); err == nil && prevEB.Seq > 0 && eb.Seq <= prevEB.Seq {
-			return v1alpha1.CommandStatus_COMMAND_STATUS_CONFLICT, "stale endpoints seq"
-		}
+	if isEndpointsSeqStale(in.prev, eb.Seq) {
+		return v1alpha1.CommandStatus_COMMAND_STATUS_CONFLICT, "stale endpoints seq"
 	}
-	if len(identityPubKey) == 0 {
+	return v1alpha1.CommandStatus_COMMAND_STATUS_OK, ""
+}
+
+func isEndpointsSeqStale(prev *v1alpha1.SignedNodeEndpoints, seq uint64) bool {
+	if prev == nil || len(prev.BodyBytes) == 0 {
+		return false
+	}
+	var prevEB v1alpha1.NodeEndpointsBody
+	return prevEB.UnmarshalVT(prev.BodyBytes) == nil && prevEB.Seq > 0 && seq <= prevEB.Seq
+}
+
+func verifyEndpointsSignature(in endpointVerifyInput) (v1alpha1.CommandStatus, string) {
+	if len(in.identityPubKey) == 0 {
 		return v1alpha1.CommandStatus_COMMAND_STATUS_UNAUTHORIZED, "node has no registered identity public key"
 	}
-	if ep.SignSuiteId != identitySuiteID {
+	if in.ep.SignSuiteId != in.identitySuiteID {
 		return v1alpha1.CommandStatus_COMMAND_STATUS_UNAUTHORIZED, "endpoints sign suite mismatch"
 	}
-	s, err := sign.Lookup(uint16(identitySuiteID))
+	s, err := sign.Lookup(uint16(in.identitySuiteID))
 	if err != nil {
 		return v1alpha1.CommandStatus_COMMAND_STATUS_INVALID_ARGUMENT, "unsupported endpoints sign suite"
 	}
-	if !s.Verify(identityPubKey, NodeEndpointsSignBytes(ep.BodyBytes), ep.Signature) {
+	if !s.Verify(in.identityPubKey, NodeEndpointsSignBytes(in.ep.BodyBytes), in.ep.Signature) {
 		return v1alpha1.CommandStatus_COMMAND_STATUS_UNAUTHORIZED, "endpoints signature verification failed"
 	}
 	return v1alpha1.CommandStatus_COMMAND_STATUS_OK, ""
 }
 
-// domainForSpec maps a SignatureTargetKind to its target key string.
+// sha512Bytes computes the SHA-512 digest of b.
 func sha512Bytes(b []byte) []byte {
 	sum := sha512.Sum512(b)
 	return sum[:]
-}
-
-// compareBytes compares two byte slices lexicographically.
-func compareBytes(a, b []byte) int {
-	return bytes.Compare(a, b)
 }
 
 // compareStrings compares two strings lexicographically.

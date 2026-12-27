@@ -163,6 +163,53 @@ func parseIPv4(pkt []byte) (PacketInfo, error) {
 	return info, nil
 }
 
+type ipv6ExtWalk struct {
+	nextHdr        uint8
+	offset         int
+	isFrag         bool
+	nonInitialFrag bool
+	fragOffset     uint16
+}
+
+func walkIPv6ExtHeaders(pkt []byte, totalLen int) (ipv6ExtWalk, bool) {
+	res := ipv6ExtWalk{
+		nextHdr: pkt[6],
+		offset:  40,
+	}
+	// Walk standard IPv6 extension headers with a strict loop bound.
+	for range 8 {
+		switch res.nextHdr {
+		case ipv6NextHopByHop, ipv6NextRouting, ipv6NextDestOption:
+			if res.offset+2 > totalLen {
+				return ipv6ExtWalk{}, false
+			}
+			hdrLen := (int(pkt[res.offset+1]) + 1) * 8
+			if res.offset+hdrLen > totalLen {
+				return ipv6ExtWalk{}, false
+			}
+			res.nextHdr = pkt[res.offset]
+			res.offset += hdrLen
+		case ipv6NextFragment:
+			if res.offset+8 > totalLen {
+				return ipv6ExtWalk{}, false
+			}
+			fragField := binary.BigEndian.Uint16(pkt[res.offset+2 : res.offset+4])
+			fragOff := fragField >> 3
+			more := (fragField & 0x0001) != 0
+			res.isFrag = fragOff != 0 || more
+			if fragOff != 0 {
+				res.nonInitialFrag = true
+				res.fragOffset = fragOff
+			}
+			res.nextHdr = pkt[res.offset]
+			res.offset += 8
+		default:
+			return res, true
+		}
+	}
+	return ipv6ExtWalk{}, false
+}
+
 func parseIPv6(pkt []byte) (PacketInfo, error) {
 	if len(pkt) < 40 {
 		return PacketInfo{}, ErrPacketTooShort
@@ -177,60 +224,25 @@ func parseIPv6(pkt []byte) (PacketInfo, error) {
 	copy(src6[:], pkt[8:24])
 	copy(dst6[:], pkt[24:40])
 
-	nextHdr := pkt[6]
-	offset := 40
-	isFrag := false
-	nonInitialFrag := false
-	var fragOffset uint16
-
-	// Walk standard IPv6 extension headers with a strict loop bound.
-	for range 8 {
-		switch nextHdr {
-		case ipv6NextHopByHop, ipv6NextRouting, ipv6NextDestOption:
-			if offset+2 > totalLen {
-				return PacketInfo{}, ErrMalformedIPHeader
-			}
-			hdrLen := (int(pkt[offset+1]) + 1) * 8
-			if offset+hdrLen > totalLen {
-				return PacketInfo{}, ErrMalformedIPHeader
-			}
-			nextHdr = pkt[offset]
-			offset += hdrLen
-		case ipv6NextFragment:
-			if offset+8 > totalLen {
-				return PacketInfo{}, ErrMalformedIPHeader
-			}
-			fragField := binary.BigEndian.Uint16(pkt[offset+2 : offset+4])
-			fragOff := fragField >> 3
-			more := (fragField & 0x0001) != 0
-			isFrag = fragOff != 0 || more
-			if fragOff != 0 {
-				nonInitialFrag = true
-				fragOffset = fragOff
-			}
-			nextHdr = pkt[offset]
-			offset += 8
-		default:
-			goto doneExt
-		}
+	ext, ok := walkIPv6ExtHeaders(pkt, totalLen)
+	if !ok {
+		return PacketInfo{}, ErrMalformedIPHeader
 	}
-	return PacketInfo{}, ErrMalformedIPHeader
-doneExt:
 	info := PacketInfo{
 		IPVersion:   6,
-		Proto:       nextHdr,
+		Proto:       ext.nextHdr,
 		SrcIP:       netip.AddrFrom16(src6),
 		DstIP:       netip.AddrFrom16(dst6),
-		IPHeaderLen: offset,
+		IPHeaderLen: ext.offset,
 		TotalLen:    totalLen,
 		DF:          true, // IPv6 never fragments in transit
-		IsFragment:  isFrag,
-		FragOffset:  fragOffset,
+		IsFragment:  ext.isFrag,
+		FragOffset:  ext.fragOffset,
 	}
-	if nonInitialFrag || nextHdr == ipv6NextNoNextHdr {
+	if ext.nonInitialFrag || ext.nextHdr == ipv6NextNoNextHdr {
 		return info, nil
 	}
-	if err := parseL4(pkt[offset:totalLen], &info); err != nil {
+	if err := parseL4(pkt[ext.offset:totalLen], &info); err != nil {
 		return PacketInfo{}, err
 	}
 	return info, nil
@@ -300,81 +312,63 @@ func ParseICMPErrorEmbedded(pkt []byte, outer PacketInfo) (PacketInfo, bool) {
 		return PacketInfo{}, false
 	}
 	emb := pkt[embStart:outer.TotalLen]
-	if len(emb) < 1 {
+	if len(emb) < 1 || (emb[0]>>4) != outer.IPVersion {
 		return PacketInfo{}, false
 	}
-	ver := emb[0] >> 4
-	if ver != outer.IPVersion {
-		return PacketInfo{}, false
-	}
-	switch ver {
+	switch outer.IPVersion {
 	case 4:
-		if len(emb) < 20 {
-			return PacketInfo{}, false
-		}
-		ihl := int(emb[0]&0x0f) * 4
-		if ihl < 20 || len(emb) < ihl {
-			return PacketInfo{}, false
-		}
-		var src4, dst4 [4]byte
-		copy(src4[:], emb[12:16])
-		copy(dst4[:], emb[16:20])
-		inner := PacketInfo{
-			IPVersion:   4,
-			Proto:       emb[9],
-			SrcIP:       netip.AddrFrom4(src4),
-			DstIP:       netip.AddrFrom4(dst4),
-			IPHeaderLen: ihl,
-			TotalLen:    len(emb),
-		}
-		parseEmbeddedL4(emb[ihl:], &inner)
-		return inner, true
+		return parseEmbeddedIPv4(emb)
 	case 6:
-		if len(emb) < 40 {
-			return PacketInfo{}, false
-		}
-		var src6, dst6 [16]byte
-		copy(src6[:], emb[8:24])
-		copy(dst6[:], emb[24:40])
-		nextHdr := emb[6]
-		off := 40
-		for range 8 {
-			switch nextHdr {
-			case ipv6NextHopByHop, ipv6NextRouting, ipv6NextDestOption:
-				if off+2 > len(emb) {
-					return PacketInfo{}, false
-				}
-				hl := (int(emb[off+1]) + 1) * 8
-				if off+hl > len(emb) {
-					return PacketInfo{}, false
-				}
-				nextHdr = emb[off]
-				off += hl
-			case ipv6NextFragment:
-				if off+8 > len(emb) {
-					return PacketInfo{}, false
-				}
-				nextHdr = emb[off]
-				off += 8
-			default:
-				goto doneEmbExt
-			}
-		}
-		return PacketInfo{}, false
-	doneEmbExt:
-		inner := PacketInfo{
-			IPVersion:   6,
-			Proto:       nextHdr,
-			SrcIP:       netip.AddrFrom16(src6),
-			DstIP:       netip.AddrFrom16(dst6),
-			IPHeaderLen: off,
-			TotalLen:    len(emb),
-		}
-		parseEmbeddedL4(emb[off:], &inner)
-		return inner, true
+		return parseEmbeddedIPv6(emb)
 	default:
 		return PacketInfo{}, false
 	}
+}
+
+func parseEmbeddedIPv4(emb []byte) (PacketInfo, bool) {
+	if len(emb) < 20 {
+		return PacketInfo{}, false
+	}
+	ihl := int(emb[0]&0x0f) * 4
+	if ihl < 20 || len(emb) < ihl {
+		return PacketInfo{}, false
+	}
+	var src4, dst4 [4]byte
+	copy(src4[:], emb[12:16])
+	copy(dst4[:], emb[16:20])
+	inner := PacketInfo{
+		IPVersion:   4,
+		Proto:       emb[9],
+		SrcIP:       netip.AddrFrom4(src4),
+		DstIP:       netip.AddrFrom4(dst4),
+		IPHeaderLen: ihl,
+		TotalLen:    len(emb),
+	}
+	parseEmbeddedL4(emb[ihl:], &inner)
+	return inner, true
+}
+
+func parseEmbeddedIPv6(emb []byte) (PacketInfo, bool) {
+	if len(emb) < 40 {
+		return PacketInfo{}, false
+	}
+	var src6, dst6 [16]byte
+	copy(src6[:], emb[8:24])
+	copy(dst6[:], emb[24:40])
+	ext, ok := walkIPv6ExtHeaders(emb, len(emb))
+	if !ok {
+		return PacketInfo{}, false
+	}
+	inner := PacketInfo{
+		IPVersion:   6,
+		Proto:       ext.nextHdr,
+		SrcIP:       netip.AddrFrom16(src6),
+		DstIP:       netip.AddrFrom16(dst6),
+		IPHeaderLen: ext.offset,
+		TotalLen:    len(emb),
+	}
+	parseEmbeddedL4(emb[ext.offset:], &inner)
+	return inner, true
 }
 
 func parseEmbeddedL4(l4 []byte, inner *PacketInfo) {

@@ -82,8 +82,7 @@ func stripJSComments(s string) string {
 	block := regexp.MustCompile(`(?s)/\*.*?\*/`)
 	s = block.ReplaceAllString(s, "")
 	var out strings.Builder
-	lines := strings.Split(s, "\n")
-	for _, line := range lines {
+	for line := range strings.SplitSeq(s, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "//") {
 			out.WriteByte('\n')
@@ -133,7 +132,7 @@ func isZeroBorderRadiusValue(val string) bool {
 	if val == "" {
 		return true
 	}
-	for _, part := range strings.Fields(val) {
+	for part := range strings.FieldsSeq(val) {
 		if part == "/" {
 			continue
 		}
@@ -162,77 +161,102 @@ func isZeroBorderSideValue(val string) bool {
 	return false
 }
 
+type zeroCurvesMatcher struct {
+	borderRadiusCSS  *regexp.Regexp
+	borderRadiusJS   *regexp.Regexp
+	svgCircleEllipse *regexp.Regexp
+	svgPathAttr      *regexp.Regexp
+	svgPathJSAttr    *regexp.Regexp
+	curvedPathCmd    *regexp.Regexp
+	roundCapJoin     *regexp.Regexp
+	radialGrad       *regexp.Regexp
+	conicGrad        *regexp.Regexp
+	svgRectRounded   *regexp.Regexp
+}
+
+func newZeroCurvesMatcher() zeroCurvesMatcher {
+	return zeroCurvesMatcher{
+		borderRadiusCSS:  regexp.MustCompile(`(?i)\bborder(?:-(?:top|bottom)-(?:left|right)|-(?:start|end)-(?:start|end))?-radius\s*:\s*([^;}"']+)`),
+		borderRadiusJS:   regexp.MustCompile(`(?i)\.border(?:(?:Top|Bottom)(?:Left|Right)|(?:Start|End)(?:Start|End))?Radius\s*=\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]`),
+		svgCircleEllipse: regexp.MustCompile(`(?i)<\s*(circle|ellipse)\b`),
+		svgPathAttr:      regexp.MustCompile(`(?i)<path\b[^>]*\bd\s*=\s*(?:"([^"]*)"|'([^']*)')`),
+		svgPathJSAttr:    regexp.MustCompile(`(?i)setAttribute\(\s*["']d["']\s*,\s*["']([^"']*)["']\s*\)`),
+		curvedPathCmd:    regexp.MustCompile(`[CcSsQqTtAa]`),
+		roundCapJoin:     regexp.MustCompile(`(?i)\bstroke-(?:linecap|linejoin)\s*(?:=|:)\s*["']?\s*round\b`),
+		radialGrad:       regexp.MustCompile(`(?i)\b(?:repeating-)?radial-gradient\s*\(`),
+		conicGrad:        regexp.MustCompile(`(?i)\b(?:repeating-)?conic-gradient\s*\(`),
+		svgRectRounded:   regexp.MustCompile(`(?i)<rect\b[^>]*\br[xy]\s*=\s*["']?\s*([0-9.]+)`),
+	}
+}
+
+func (zm zeroCurvesMatcher) scanBorderAndGradient(rel, cleaned string) []string {
+	var violations []string
+	for _, m := range zm.borderRadiusCSS.FindAllStringSubmatchIndex(cleaned, -1) {
+		if !isZeroBorderRadiusValue(cleaned[m[2]:m[3]]) {
+			violations = append(violations, rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": non-zero border-radius: "+strings.TrimSpace(cleaned[m[0]:m[1]]))
+		}
+	}
+	for _, m := range zm.borderRadiusJS.FindAllStringSubmatchIndex(cleaned, -1) {
+		if !isZeroBorderRadiusValue(cleaned[m[2]:m[3]]) {
+			violations = append(violations, rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": non-zero JS borderRadius: "+strings.TrimSpace(cleaned[m[0]:m[1]]))
+		}
+	}
+	for _, m := range zm.roundCapJoin.FindAllStringIndex(cleaned, -1) {
+		violations = append(violations, rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": forbidden round stroke cap/join: "+cleaned[m[0]:m[1]])
+	}
+	for _, m := range zm.radialGrad.FindAllStringIndex(cleaned, -1) {
+		violations = append(violations, rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": forbidden radial-gradient")
+	}
+	for _, m := range zm.conicGrad.FindAllStringIndex(cleaned, -1) {
+		violations = append(violations, rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": forbidden conic-gradient")
+	}
+	return violations
+}
+
+func (zm zeroCurvesMatcher) scanSVG(rel, cleaned string) []string {
+	var violations []string
+	for _, m := range zm.svgCircleEllipse.FindAllStringIndex(cleaned, -1) {
+		violations = append(violations, rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": forbidden curved SVG element "+cleaned[m[0]:m[1]])
+	}
+	for _, m := range zm.svgPathAttr.FindAllStringSubmatchIndex(cleaned, -1) {
+		d := ""
+		if m[2] >= 0 {
+			d = cleaned[m[2]:m[3]]
+		} else if m[4] >= 0 {
+			d = cleaned[m[4]:m[5]]
+		}
+		if cmd := zm.curvedPathCmd.FindString(d); cmd != "" {
+			violations = append(violations, rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": curved SVG path command "+cmd+" in d=\""+d+"\"")
+		}
+	}
+	for _, m := range zm.svgPathJSAttr.FindAllStringSubmatchIndex(cleaned, -1) {
+		d := cleaned[m[2]:m[3]]
+		if cmd := zm.curvedPathCmd.FindString(d); cmd != "" {
+			violations = append(violations, rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": curved JS SVG path command "+cmd+" in d=\""+d+"\"")
+		}
+	}
+	for _, m := range zm.svgRectRounded.FindAllStringSubmatchIndex(cleaned, -1) {
+		num := cleaned[m[2]:m[3]]
+		if num != "0" && num != "0.0" {
+			violations = append(violations, rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": rounded SVG rect rx/ry="+num)
+		}
+	}
+	return violations
+}
+
 func TestDesignQAZeroCurves(t *testing.T) {
 	root := repoRoot(t)
-
-	borderRadiusCSSRe := regexp.MustCompile(`(?i)\bborder(?:-(?:top|bottom)-(?:left|right)|-(?:start|end)-(?:start|end))?-radius\s*:\s*([^;}"']+)`)
-	borderRadiusJSRe := regexp.MustCompile(`(?i)\.border(?:(?:Top|Bottom)(?:Left|Right)|(?:Start|End)(?:Start|End))?Radius\s*=\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]`)
-	svgCircleEllipseRe := regexp.MustCompile(`(?i)<\s*(circle|ellipse)\b`)
-	svgPathAttrRe := regexp.MustCompile(`(?i)<path\b[^>]*\bd\s*=\s*(?:"([^"]*)"|'([^']*)')`)
-	svgPathJSAttrRe := regexp.MustCompile(`(?i)setAttribute\(\s*["']d["']\s*,\s*["']([^"']*)["']\s*\)`)
-	curvedPathCmdRe := regexp.MustCompile(`[CcSsQqTtAa]`)
-	roundCapJoinRe := regexp.MustCompile(`(?i)\bstroke-(?:linecap|linejoin)\s*(?:=|:)\s*["']?\s*round\b`)
-	radialGradRe := regexp.MustCompile(`(?i)\b(?:repeating-)?radial-gradient\s*\(`)
-	conicGradRe := regexp.MustCompile(`(?i)\b(?:repeating-)?conic-gradient\s*\(`)
-	svgRectRoundedRe := regexp.MustCompile(`(?i)<rect\b[^>]*\br[xy]\s*=\s*["']?\s*([0-9.]+)`)
+	zm := newZeroCurvesMatcher()
 
 	for _, tgt := range uiTargets {
 		t.Run(tgt.name, func(t *testing.T) {
 			files := collectUIFiles(t, root, tgt.dir)
 			var violations []string
-
 			for _, f := range files {
 				cleaned := cleanForScan(f)
-
-				for _, m := range borderRadiusCSSRe.FindAllStringSubmatchIndex(cleaned, -1) {
-					val := cleaned[m[2]:m[3]]
-					if !isZeroBorderRadiusValue(val) {
-						violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": non-zero border-radius: "+strings.TrimSpace(cleaned[m[0]:m[1]]))
-					}
-				}
-				for _, m := range borderRadiusJSRe.FindAllStringSubmatchIndex(cleaned, -1) {
-					val := cleaned[m[2]:m[3]]
-					if !isZeroBorderRadiusValue(val) {
-						violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": non-zero JS borderRadius: "+strings.TrimSpace(cleaned[m[0]:m[1]]))
-					}
-				}
-				for _, m := range svgCircleEllipseRe.FindAllStringIndex(cleaned, -1) {
-					violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": forbidden curved SVG element "+cleaned[m[0]:m[1]])
-				}
-				for _, m := range svgPathAttrRe.FindAllStringSubmatchIndex(cleaned, -1) {
-					d := ""
-					if m[2] >= 0 {
-						d = cleaned[m[2]:m[3]]
-					} else if m[4] >= 0 {
-						d = cleaned[m[4]:m[5]]
-					}
-					if cmd := curvedPathCmdRe.FindString(d); cmd != "" {
-						violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": curved SVG path command "+cmd+" in d=\""+d+"\"")
-					}
-				}
-				for _, m := range svgPathJSAttrRe.FindAllStringSubmatchIndex(cleaned, -1) {
-					d := cleaned[m[2]:m[3]]
-					if cmd := curvedPathCmdRe.FindString(d); cmd != "" {
-						violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": curved JS SVG path command "+cmd+" in d=\""+d+"\"")
-					}
-				}
-				for _, m := range svgRectRoundedRe.FindAllStringSubmatchIndex(cleaned, -1) {
-					num := cleaned[m[2]:m[3]]
-					if num != "0" && num != "0.0" {
-						violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": rounded SVG rect rx/ry="+num)
-					}
-				}
-				for _, m := range roundCapJoinRe.FindAllStringIndex(cleaned, -1) {
-					violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": forbidden round stroke cap/join: "+cleaned[m[0]:m[1]])
-				}
-				for _, m := range radialGradRe.FindAllStringIndex(cleaned, -1) {
-					violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": forbidden radial-gradient")
-				}
-				for _, m := range conicGradRe.FindAllStringIndex(cleaned, -1) {
-					violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": forbidden conic-gradient")
-				}
+				violations = append(violations, zm.scanBorderAndGradient(f.rel, cleaned)...)
+				violations = append(violations, zm.scanSVG(f.rel, cleaned)...)
 			}
-
 			if len(violations) > 0 {
 				t.Fatalf("%s has %d zero-curve violations:\n%s", tgt.name, len(violations), strings.Join(violations, "\n"))
 			}
@@ -240,67 +264,82 @@ func TestDesignQAZeroCurves(t *testing.T) {
 	}
 }
 
+type zeroDividersMatcher struct {
+	hrTag          *regexp.Regexp
+	borderSideCSS  *regexp.Regexp
+	borderSideJS   *regexp.Regexp
+	cssBlock       *regexp.Regexp
+	hairlineHeight *regexp.Regexp
+	linearGrad     *regexp.Regexp
+	srOnly         *regexp.Regexp
+}
+
+func newZeroDividersMatcher() zeroDividersMatcher {
+	return zeroDividersMatcher{
+		hrTag:          regexp.MustCompile(`(?i)<\s*hr\b`),
+		borderSideCSS:  regexp.MustCompile(`(?i)\bborder-(?:top|bottom|block-start|block-end)(?:-width)?\s*:\s*([^;}"']+)`),
+		borderSideJS:   regexp.MustCompile(`(?i)\.border(?:Top|Bottom|BlockStart|BlockEnd)(?:Width)?\s*=\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]`),
+		cssBlock:       regexp.MustCompile(`(?s)([^{}]+)\{([^{}]+)\}`),
+		hairlineHeight: regexp.MustCompile(`(?i)\bheight\s*:\s*(1|2)px\b`),
+		linearGrad:     regexp.MustCompile(`(?i)linear-gradient\s*\(`),
+		srOnly:         regexp.MustCompile(`(?i)sr-only|visually-hidden|screen-reader|clip\s*:`),
+	}
+}
+
+func (dm zeroDividersMatcher) scanCSSBlocks(rel, cleaned string) []string {
+	var violations []string
+	for _, bm := range dm.cssBlock.FindAllStringSubmatchIndex(cleaned, -1) {
+		sel := strings.TrimSpace(cleaned[bm[2]:bm[3]])
+		body := cleaned[bm[4]:bm[5]]
+		if !dm.hairlineHeight.MatchString(body) || dm.srOnly.MatchString(sel) || dm.srOnly.MatchString(body) {
+			continue
+		}
+		lowSel := strings.ToLower(sel)
+		if dm.linearGrad.MatchString(body) && !strings.Contains(lowSel, "divider") && !strings.Contains(lowSel, "separator") {
+			continue
+		}
+		lowBody := strings.ToLower(body)
+		if strings.Contains(lowSel, "divider") || strings.Contains(lowSel, "separator") ||
+			strings.Contains(lowSel, "rule") || strings.Contains(lowBody, "background") {
+			violations = append(violations, rel+":"+itoa(lineNumberAt(cleaned, bm[0]))+": suspicious horizontal 1px/2px separator bar in selector "+sel)
+		}
+	}
+	return violations
+}
+
+func (dm zeroDividersMatcher) scanFile(f uiFile) []string {
+	cleaned := cleanForScan(f)
+	var violations []string
+	for _, m := range dm.hrTag.FindAllStringIndex(cleaned, -1) {
+		violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": forbidden <hr> element")
+	}
+	for _, m := range dm.borderSideCSS.FindAllStringSubmatchIndex(cleaned, -1) {
+		if !isZeroBorderSideValue(cleaned[m[2]:m[3]]) {
+			violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": forbidden horizontal border rule: "+strings.TrimSpace(cleaned[m[0]:m[1]]))
+		}
+	}
+	for _, m := range dm.borderSideJS.FindAllStringSubmatchIndex(cleaned, -1) {
+		if !isZeroBorderSideValue(cleaned[m[2]:m[3]]) {
+			violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": forbidden JS horizontal border rule: "+strings.TrimSpace(cleaned[m[0]:m[1]]))
+		}
+	}
+	if f.ext == ".css" {
+		violations = append(violations, dm.scanCSSBlocks(f.rel, cleaned)...)
+	}
+	return violations
+}
+
 func TestDesignQAZeroHorizontalDividers(t *testing.T) {
 	root := repoRoot(t)
-
-	hrTagRe := regexp.MustCompile(`(?i)<\s*hr\b`)
-	borderSideCSSRe := regexp.MustCompile(`(?i)\bborder-(?:top|bottom|block-start|block-end)(?:-width)?\s*:\s*([^;}"']+)`)
-	borderSideJSRe := regexp.MustCompile(`(?i)\.border(?:Top|Bottom|BlockStart|BlockEnd)(?:Width)?\s*=\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]`)
-	cssBlockRe := regexp.MustCompile(`(?s)([^{}]+)\{([^{}]+)\}`)
-	hairlineHeightRe := regexp.MustCompile(`(?i)\bheight\s*:\s*(1|2)px\b`)
-	linearGradRe := regexp.MustCompile(`(?i)linear-gradient\s*\(`)
-	srOnlyRe := regexp.MustCompile(`(?i)sr-only|visually-hidden|screen-reader|clip\s*:`)
+	dm := newZeroDividersMatcher()
 
 	for _, tgt := range uiTargets {
 		t.Run(tgt.name, func(t *testing.T) {
 			files := collectUIFiles(t, root, tgt.dir)
 			var violations []string
-
 			for _, f := range files {
-				cleaned := cleanForScan(f)
-
-				for _, m := range hrTagRe.FindAllStringIndex(cleaned, -1) {
-					violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": forbidden <hr> element")
-				}
-				for _, m := range borderSideCSSRe.FindAllStringSubmatchIndex(cleaned, -1) {
-					val := cleaned[m[2]:m[3]]
-					if !isZeroBorderSideValue(val) {
-						violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": forbidden horizontal border rule: "+strings.TrimSpace(cleaned[m[0]:m[1]]))
-					}
-				}
-				for _, m := range borderSideJSRe.FindAllStringSubmatchIndex(cleaned, -1) {
-					val := cleaned[m[2]:m[3]]
-					if !isZeroBorderSideValue(val) {
-						violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": forbidden JS horizontal border rule: "+strings.TrimSpace(cleaned[m[0]:m[1]]))
-					}
-				}
-
-				if f.ext == ".css" {
-					for _, bm := range cssBlockRe.FindAllStringSubmatchIndex(cleaned, -1) {
-						sel := strings.TrimSpace(cleaned[bm[2]:bm[3]])
-						body := cleaned[bm[4]:bm[5]]
-						if !hairlineHeightRe.MatchString(body) {
-							continue
-						}
-						if srOnlyRe.MatchString(sel) || srOnlyRe.MatchString(body) {
-							continue
-						}
-						// Allow crisp luminous AI Era linear energy bars (linear-gradient).
-						if linearGradRe.MatchString(body) && !strings.Contains(strings.ToLower(sel), "divider") && !strings.Contains(strings.ToLower(sel), "separator") {
-							continue
-						}
-						lowSel := strings.ToLower(sel)
-						lowBody := strings.ToLower(body)
-						if strings.Contains(lowSel, "divider") ||
-							strings.Contains(lowSel, "separator") ||
-							strings.Contains(lowSel, "rule") ||
-							strings.Contains(lowBody, "background") {
-							violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, bm[0]))+": suspicious horizontal 1px/2px separator bar in selector "+sel)
-						}
-					}
-				}
+				violations = append(violations, dm.scanFile(f)...)
 			}
-
 			if len(violations) > 0 {
 				t.Fatalf("%s has %d zero-horizontal-divider violations:\n%s", tgt.name, len(violations), strings.Join(violations, "\n"))
 			}
@@ -354,15 +393,51 @@ func TestDesignQANoVirtualKeyboard(t *testing.T) {
 	}
 }
 
+type motionCSPHygieneMatcher struct {
+	transitionAll *regexp.Regexp
+	reducedMotion *regexp.Regexp
+	externalRef   *regexp.Regexp
+	localPath     *regexp.Regexp
+	passwordInput *regexp.Regexp
+	emDash        []byte
+}
+
+func newMotionCSPHygieneMatcher() motionCSPHygieneMatcher {
+	return motionCSPHygieneMatcher{
+		transitionAll: regexp.MustCompile(`(?i)\btransition(?:-property)?\s*:\s*[^;}]*\ball\b`),
+		reducedMotion: regexp.MustCompile(`(?i)@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)`),
+		externalRef:   regexp.MustCompile(`(?i)(?:href|src)\s*=\s*["']https?://[^"']+["']|@import\s+(?:url\(\s*)?["']?https?://|url\(\s*["']?https?://`),
+		localPath:     regexp.MustCompile(`/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|C:\\Users\\[A-Za-z0-9._-]+`),
+		passwordInput: regexp.MustCompile(`(?i)<input\b[^>]*type\s*=\s*["']password["']`),
+		emDash:        []byte("\u2014"),
+	}
+}
+
+func (mm motionCSPHygieneMatcher) scanFile(f uiFile) ([]string, string) {
+	var violations []string
+	if bytes.Contains([]byte(f.content), mm.emDash) {
+		for i, line := range strings.Split(f.content, "\n") {
+			if strings.Contains(line, "\u2014") {
+				violations = append(violations, f.rel+":"+itoa(i+1)+": contains prohibited em-dash (U+2014)")
+			}
+		}
+	}
+	if m := mm.localPath.FindStringIndex(f.content); m != nil {
+		violations = append(violations, f.rel+":"+itoa(lineNumberAt(f.content, m[0]))+": local path leak: "+f.content[m[0]:m[1]])
+	}
+	cleaned := cleanForScan(f)
+	for _, m := range mm.transitionAll.FindAllStringIndex(cleaned, -1) {
+		violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": forbidden transition: all")
+	}
+	for _, m := range mm.externalRef.FindAllStringIndex(cleaned, -1) {
+		violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": external URL violates CSP default-src 'self': "+cleaned[m[0]:m[1]])
+	}
+	return violations, cleaned
+}
+
 func TestDesignQAMotionCSPAndHygiene(t *testing.T) {
 	root := repoRoot(t)
-
-	transitionAllRe := regexp.MustCompile(`(?i)\btransition(?:-property)?\s*:\s*[^;}]*\ball\b`)
-	reducedMotionRe := regexp.MustCompile(`(?i)@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)`)
-	externalRefRe := regexp.MustCompile(`(?i)(?:href|src)\s*=\s*["']https?://[^"']+["']|@import\s+(?:url\(\s*)?["']?https?://|url\(\s*["']?https?://`)
-	localPathRe := regexp.MustCompile(`/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|C:\\Users\\[A-Za-z0-9._-]+`)
-	emDash := []byte("\u2014")
-	passwordInputRe := regexp.MustCompile(`(?i)<input\b[^>]*type\s*=\s*["']password["']`)
+	mm := newMotionCSPHygieneMatcher()
 
 	for _, tgt := range uiTargets {
 		t.Run(tgt.name, func(t *testing.T) {
@@ -371,27 +446,8 @@ func TestDesignQAMotionCSPAndHygiene(t *testing.T) {
 			var combinedCSS, combinedHTML strings.Builder
 
 			for _, f := range files {
-				if bytes.Contains([]byte(f.content), emDash) {
-					lines := strings.Split(f.content, "\n")
-					for i, line := range lines {
-						if strings.Contains(line, "\u2014") {
-							violations = append(violations, f.rel+":"+itoa(i+1)+": contains prohibited em-dash (U+2014)")
-						}
-					}
-				}
-
-				if m := localPathRe.FindStringIndex(f.content); m != nil {
-					violations = append(violations, f.rel+":"+itoa(lineNumberAt(f.content, m[0]))+": local path leak: "+f.content[m[0]:m[1]])
-				}
-
-				cleaned := cleanForScan(f)
-				for _, m := range transitionAllRe.FindAllStringIndex(cleaned, -1) {
-					violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": forbidden transition: all")
-				}
-				for _, m := range externalRefRe.FindAllStringIndex(cleaned, -1) {
-					violations = append(violations, f.rel+":"+itoa(lineNumberAt(cleaned, m[0]))+": external URL violates CSP default-src 'self': "+cleaned[m[0]:m[1]])
-				}
-
+				fv, cleaned := mm.scanFile(f)
+				violations = append(violations, fv...)
 				switch f.ext {
 				case ".css":
 					combinedCSS.WriteString(cleaned)
@@ -402,14 +458,10 @@ func TestDesignQAMotionCSPAndHygiene(t *testing.T) {
 				}
 			}
 
-			css := combinedCSS.String()
-			html := combinedHTML.String()
-
-			if !reducedMotionRe.MatchString(css) {
+			if !mm.reducedMotion.MatchString(combinedCSS.String()) {
 				violations = append(violations, tgt.dir+": missing @media (prefers-reduced-motion: reduce)")
 			}
-
-			if !passwordInputRe.MatchString(html) {
+			if !mm.passwordInput.MatchString(combinedHTML.String()) {
 				violations = append(violations, tgt.dir+": missing <input type=\"password\"> field")
 			}
 
@@ -469,6 +521,66 @@ func TestDesignQADesignSystemFidelity(t *testing.T) {
 	}
 }
 
+func checkClothoidSourceSignals(dir, js, css string) []string {
+	lowJS := strings.ToLower(js)
+	lowCSS := strings.ToLower(css)
+	var violations []string
+	if !strings.Contains(lowJS, "fresnel") {
+		violations = append(violations, dir+": missing Fresnel transcendental integral sampler")
+	}
+	if !strings.Contains(lowJS, "math.cos") || !strings.Contains(lowJS, "math.sin") || !strings.Contains(lowJS, "math.pi") {
+		violations = append(violations, dir+": Fresnel quadrature must evaluate Math.cos/Math.sin with Math.PI")
+	}
+	if !strings.Contains(js, "ResizeObserver") {
+		violations = append(violations, dir+": missing ResizeObserver for aspect-ratio-preserving clothoid pixel sampling")
+	}
+	if !strings.Contains(lowJS, "clippath") && !strings.Contains(lowJS, "clip-path") && !strings.Contains(lowCSS, "clip-path") {
+		violations = append(violations, dir+": missing clip-path: polygon(...) clothoid contour application")
+	}
+	if !strings.Contains(lowJS, "polygon(") && !strings.Contains(lowCSS, "polygon(") {
+		violations = append(violations, dir+": missing polygon(...) sampled contour output")
+	}
+	return violations
+}
+
+func checkClothoidNodeQuadrature(dir, clothoidPath string) []string {
+	if _, err := os.Stat(clothoidPath); err != nil {
+		return []string{dir + ": missing clothoid.js Fresnel quadrature module"}
+	}
+	if _, err := exec.LookPath("node"); err != nil {
+		return nil
+	}
+	script := `const m = require(process.argv[1]);
+const r = m.fresnelCS(1.0);
+const errC = Math.abs(r.c - 0.7798934004);
+const errS = Math.abs(r.s - 0.4382591474);
+const poly = typeof m.buildClothoidPolygonCSS === 'function' ? m.buildClothoidPolygonCSS(240, 48, 12) : '';
+const pts = poly.startsWith('polygon(') ? poly.slice(8, -1).split(',').length : 0;
+console.log([r.c, r.s, errC, errS, pts].join(','));`
+	out, err := exec.Command("node", "-e", script, clothoidPath).CombinedOutput()
+	if err != nil {
+		return []string{dir + ": node Fresnel quadrature check failed: " + err.Error() + " (" + strings.TrimSpace(string(out)) + ")"}
+	}
+	parts := strings.Split(strings.TrimSpace(string(out)), ",")
+	if len(parts) != 5 {
+		return []string{dir + ": unexpected Fresnel check output: " + strings.TrimSpace(string(out))}
+	}
+	errC, e1 := strconv.ParseFloat(parts[2], 64)
+	errS, e2 := strconv.ParseFloat(parts[3], 64)
+	pts, e3 := strconv.Atoi(parts[4])
+	if e1 != nil || e2 != nil || e3 != nil {
+		return []string{dir + ": failed parsing Fresnel check output: " + strings.TrimSpace(string(out))}
+	}
+	var violations []string
+	if errC >= 1e-6 || errS >= 1e-6 {
+		violations = append(violations, dir+": Fresnel quadrature accuracy out of bounds: errC="+parts[2]+" errS="+parts[3])
+	}
+	if pts > 0 && pts < 64 {
+		violations = append(violations, dir+": clothoid contour has fewer than 64 vertices: "+parts[4])
+	}
+	return violations
+}
+
 func TestDesignQAFresnelClothoidSampler(t *testing.T) {
 	root := repoRoot(t)
 
@@ -487,64 +599,10 @@ func TestDesignQAFresnelClothoidSampler(t *testing.T) {
 					combinedCSS.WriteByte('\n')
 				}
 			}
-			js := combinedJS.String()
-			css := combinedCSS.String()
-			lowJS := strings.ToLower(js)
 			var violations []string
-
-			if !strings.Contains(lowJS, "fresnel") {
-				violations = append(violations, tgt.dir+": missing Fresnel transcendental integral sampler")
-			}
-			if !strings.Contains(lowJS, "math.cos") || !strings.Contains(lowJS, "math.sin") || !strings.Contains(lowJS, "math.pi") {
-				violations = append(violations, tgt.dir+": Fresnel quadrature must evaluate Math.cos/Math.sin with Math.PI")
-			}
-			if !strings.Contains(js, "ResizeObserver") {
-				violations = append(violations, tgt.dir+": missing ResizeObserver for aspect-ratio-preserving clothoid pixel sampling")
-			}
-			if !strings.Contains(lowJS, "clippath") && !strings.Contains(lowJS, "clip-path") && !strings.Contains(strings.ToLower(css), "clip-path") {
-				violations = append(violations, tgt.dir+": missing clip-path: polygon(...) clothoid contour application")
-			}
-			if !strings.Contains(lowJS, "polygon(") && !strings.Contains(strings.ToLower(css), "polygon(") {
-				violations = append(violations, tgt.dir+": missing polygon(...) sampled contour output")
-			}
-
+			violations = append(violations, checkClothoidSourceSignals(tgt.dir, combinedJS.String(), combinedCSS.String())...)
 			clothoidPath := filepath.Join(root, filepath.FromSlash(tgt.dir), "clothoid.js")
-			if _, err := os.Stat(clothoidPath); err != nil {
-				violations = append(violations, tgt.dir+": missing clothoid.js Fresnel quadrature module")
-			} else if _, err := exec.LookPath("node"); err == nil {
-				script := `const m = require(process.argv[1]);
-const r = m.fresnelCS(1.0);
-const errC = Math.abs(r.c - 0.7798934004);
-const errS = Math.abs(r.s - 0.4382591474);
-const poly = typeof m.buildClothoidPolygonCSS === 'function' ? m.buildClothoidPolygonCSS(240, 48, 12) : '';
-const pts = poly.startsWith('polygon(') ? poly.slice(8, -1).split(',').length : 0;
-console.log([r.c, r.s, errC, errS, pts].join(','));`
-				cmd := exec.Command("node", "-e", script, clothoidPath)
-				out, err := cmd.CombinedOutput()
-				if err != nil {
-					violations = append(violations, tgt.dir+": node Fresnel quadrature check failed: "+err.Error()+" ("+strings.TrimSpace(string(out))+")")
-				} else {
-					parts := strings.Split(strings.TrimSpace(string(out)), ",")
-					if len(parts) != 5 {
-						violations = append(violations, tgt.dir+": unexpected Fresnel check output: "+strings.TrimSpace(string(out)))
-					} else {
-						errC, e1 := strconv.ParseFloat(parts[2], 64)
-						errS, e2 := strconv.ParseFloat(parts[3], 64)
-						pts, e3 := strconv.Atoi(parts[4])
-						if e1 != nil || e2 != nil || e3 != nil {
-							violations = append(violations, tgt.dir+": failed parsing Fresnel check output: "+strings.TrimSpace(string(out)))
-						} else {
-							if errC >= 1e-6 || errS >= 1e-6 {
-								violations = append(violations, tgt.dir+": Fresnel quadrature accuracy out of bounds: errC="+parts[2]+" errS="+parts[3])
-							}
-							if pts > 0 && pts < 64 {
-								violations = append(violations, tgt.dir+": clothoid contour has fewer than 64 vertices: "+parts[4])
-							}
-						}
-					}
-				}
-			}
-
+			violations = append(violations, checkClothoidNodeQuadrature(tgt.dir, clothoidPath)...)
 			if len(violations) > 0 {
 				t.Fatalf("%s has %d Fresnel clothoid violations:\n%s", tgt.name, len(violations), strings.Join(violations, "\n"))
 			}

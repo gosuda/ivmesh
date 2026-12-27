@@ -27,7 +27,7 @@ func makeBenchTrustBundle(b *testing.B, meshID string) *v1alpha1.SignedReplicaTr
 	pub := make([]byte, s.PublicKeySize())
 	pub[0] = 0x42
 	voting := make([]*v1alpha1.SignedReplicaCert, 3)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		cb, err := (&v1alpha1.ReplicaCertBody{
 			MeshId:        meshID,
 			ReplicaId:     []byte(fmt.Sprintf("replica-%d", i)),
@@ -215,7 +215,7 @@ func submitBenchWait(b *testing.B, cluster *sim.Cluster, client *replication.Cli
 	if err := client.Submit(op, body); err != nil {
 		b.Fatalf("client.Submit: %v", err)
 	}
-	for i := 0; i < 400; i++ {
+	for range 400 {
 		if err := cluster.Step(); err != nil {
 			b.Fatalf("cluster.Step: %v", err)
 		}
@@ -250,6 +250,31 @@ func getOrCreateCP1000Fixture(b *testing.B) *checkpoint1000Fixture {
 		return cachedCP1000
 	}
 
+	cluster, client, ev, probes, machines := setupCP1000Cluster(b)
+	lastOp := enrollCP1000Nodes(b, cluster, client, ev, 1000)
+	primary := findSyncedCP1000Probe(b, probes, lastOp, 1000)
+
+	linReq, err := (&v1alpha1.LinearizableReadRequest{MeshId: "cp-1000"}).MarshalVT()
+	if err != nil {
+		b.Fatalf("MarshalVT linearizable read: %v", err)
+	}
+	fx := &checkpoint1000Fixture{
+		cluster:    cluster,
+		client:     client,
+		ev:         ev,
+		probes:     probes,
+		primary:    primary,
+		machines:   machines,
+		linReq:     linReq,
+		leaseEpoch: 100_000_000_000_000,
+	}
+	fx.primary = waitForInitialCP1000Checkpoints(b, fx)
+	cachedCP1000 = fx
+	return cachedCP1000
+}
+
+func setupCP1000Cluster(b *testing.B) (*sim.Cluster, *replication.Client, *simClientEvents, []*checkpointBenchProbeSM, []*StateMachine) {
+	b.Helper()
 	ctx := context.Background()
 	clusterCfg := replication.DefaultClusterConfig()
 	clusterCfg.ClientsMax = 4
@@ -322,8 +347,17 @@ func getOrCreateCP1000Fixture(b *testing.B) *checkpoint1000Fixture {
 	if client.State() != replication.ClientRegistered {
 		b.Fatal("client failed to register")
 	}
+	return cluster, client, ev, probes, machines
+}
 
-	// Create mesh and enroll 1000 nodes so DomainNodes splits across multiple extendible-hash leaf buckets.
+func enrollCP1000Nodes(
+	b *testing.B,
+	cluster *sim.Cluster,
+	client *replication.Client,
+	ev *simClientEvents,
+	totalNodes int,
+) uint64 {
+	b.Helper()
 	tb := makeBenchTrustBundle(b, "cp-1000")
 	createRaw, err := (&v1alpha1.ControlCommandBatch{
 		Commands: []*v1alpha1.ControlCommand{
@@ -344,14 +378,11 @@ func getOrCreateCP1000Fixture(b *testing.B) *checkpoint1000Fixture {
 	}
 	submitBenchWait(b, cluster, client, ev, OpControlBatch, createRaw)
 
-	// 1024-byte identity key payload (~1.1 MiB across 1000 nodes) triggers multi-bucket splits
-	// while keeping simulator setup fast.
 	pubKey := make([]byte, 1024)
 	pubKey[0] = 0x33
 	destHash := make([]byte, 32)
 	destHash[0] = 0x44
 
-	const totalNodes = 1000
 	const batchSize = DefaultMaxBatchCommands
 	var lastOp uint64
 	for start := 1; start <= totalNodes; start += batchSize {
@@ -389,51 +420,33 @@ func getOrCreateCP1000Fixture(b *testing.B) *checkpoint1000Fixture {
 			}
 		}
 	}
+	return lastOp
+}
 
-	// Ensure at least one quorum replica has all 1000 enrolled nodes.
-	var primary *checkpointBenchProbeSM
+func findSyncedCP1000Probe(b *testing.B, probes []*checkpointBenchProbeSM, lastOp uint64, totalNodes int) *checkpointBenchProbeSM {
+	b.Helper()
 	for _, p := range probes {
 		if uint64(p.LastOp()) >= lastOp && len(p.ActiveNodes("cp-1000")) == totalNodes {
-			primary = p
-			break
+			return p
 		}
 	}
-	if primary == nil {
-		b.Fatalf("no replica applied all %d enrolled nodes at op %d", totalNodes, lastOp)
-	}
+	b.Fatalf("no replica applied all %d enrolled nodes at op %d", totalNodes, lastOp)
+	return nil
+}
 
-	linReq, err := (&v1alpha1.LinearizableReadRequest{MeshId: "cp-1000"}).MarshalVT()
-	if err != nil {
-		b.Fatalf("MarshalVT linearizable read: %v", err)
-	}
-
-	// Drive two initial checkpoints on an active quorum replica so all 1000 nodes
-	// are confirmed durable in sm.persisted before measuring incremental checkpoints.
-	var activeProbe *checkpointBenchProbeSM
-	for tries := 0; activeProbe == nil; tries++ {
+func waitForInitialCP1000Checkpoints(b *testing.B, fx *checkpoint1000Fixture) *checkpointBenchProbeSM {
+	b.Helper()
+	for tries := 0; ; tries++ {
 		if tries > 80 {
-			b.Fatalf("timed out waiting for 2 initial checkpoints across 3 replicas (lastOp=%d)", primary.LastOp())
+			b.Fatalf("timed out waiting for 2 initial checkpoints across 3 replicas (lastOp=%d)", fx.primary.LastOp())
 		}
-		submitBenchWait(b, cluster, client, ev, OpControlReadLinearizable, linReq)
-		for _, p := range probes {
+		submitBenchWait(b, fx.cluster, fx.client, fx.ev, OpControlReadLinearizable, fx.linReq)
+		for _, p := range fx.probes {
 			if p.checkpoints >= 2 {
-				activeProbe = p
-				break
+				return p
 			}
 		}
 	}
-
-	cachedCP1000 = &checkpoint1000Fixture{
-		cluster:    cluster,
-		client:     client,
-		ev:         ev,
-		probes:     probes,
-		primary:    activeProbe,
-		machines:   machines,
-		linReq:     linReq,
-		leaseEpoch: 100_000_000_000_000,
-	}
-	return cachedCP1000
 }
 
 func BenchmarkIncrementalCheckpoint1000Nodes(b *testing.B) {
@@ -502,7 +515,7 @@ func BenchmarkIncrementalCheckpoint1000Nodes(b *testing.B) {
 func BenchmarkPolicyRecompile1000Nodes(b *testing.B) {
 	const numNodes = 1000
 	nodes := make([]NodeClassIdentity, numNodes)
-	for i := 0; i < numNodes; i++ {
+	for i := range numNodes {
 		nodes[i] = NodeClassIdentity{
 			NodeID: fmt.Sprintf("node-%04d", i),
 			Tags: []string{
@@ -516,7 +529,7 @@ func BenchmarkPolicyRecompile1000Nodes(b *testing.B) {
 	}
 
 	rules := make([]ACLRuleSpec, 0, 64)
-	for i := 0; i < 48; i++ {
+	for i := range 48 {
 		rules = append(rules, ACLRuleSpec{
 			ID:           fmt.Sprintf("allow-%02d", i),
 			SrcSelectors: []string{fmt.Sprintf("tag:role-%02d", i%20)},
@@ -524,7 +537,7 @@ func BenchmarkPolicyRecompile1000Nodes(b *testing.B) {
 			Allow:        true,
 		})
 	}
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		rules = append(rules, ACLRuleSpec{
 			ID:           fmt.Sprintf("deny-%02d", i),
 			SrcSelectors: []string{fmt.Sprintf("group:team-%02d", i%10)},
@@ -532,7 +545,7 @@ func BenchmarkPolicyRecompile1000Nodes(b *testing.B) {
 			Allow:        false,
 		})
 	}
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		singletonID := fmt.Sprintf("node-%04d", i*200)
 		rules = append(rules, ACLRuleSpec{
 			ID:            fmt.Sprintf("singleton-%d", i),

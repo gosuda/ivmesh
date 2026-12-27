@@ -15,14 +15,10 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const (
-	// DefaultQueueSize bounds the non-blocking async audit enqueue buffer.
-	DefaultQueueSize = 4096
-)
+// DefaultQueueSize bounds the non-blocking async audit enqueue buffer.
+const DefaultQueueSize = 4096
 
-var (
-	ErrSinkClosed = errors.New("audit: sink is closed")
-)
+var ErrSinkClosed = errors.New("audit: sink is closed")
 
 // Event represents a single control-plane audit row with deterministic
 // idempotency primary key (GroupID, VsrOp, SubCmdIndex, EventSeq).
@@ -68,7 +64,7 @@ type Sink interface {
 // NoopSink discards all events (used in replication/sim).
 type NoopSink struct{}
 
-func (NoopSink) EnqueueEvent(Event) bool           { return true }
+func (NoopSink) EnqueueEvent(Event) bool            { return true }
 func (NoopSink) EnqueueTelemetry(TelemetryRow) bool { return true }
 func (NoopSink) DroppedEvents() uint64              { return 0 }
 func (NoopSink) DroppedTelemetry() uint64           { return 0 }
@@ -253,18 +249,22 @@ func (s *AsyncSink) run() {
 		case row := <-s.telemetryCh:
 			s.writeTelemetry(row)
 		case <-s.ctx.Done():
-			// Drain remaining buffered entries before exiting.
-			for {
-				select {
-				case ev := <-s.eventCh:
-					s.writeEvent(ev)
-				case row := <-s.telemetryCh:
-					s.writeTelemetry(row)
-				default:
-					s.flushJSONL()
-					return
-				}
-			}
+			s.drainAndFlush()
+			return
+		}
+	}
+}
+
+func (s *AsyncSink) drainAndFlush() {
+	for {
+		select {
+		case ev := <-s.eventCh:
+			s.writeEvent(ev)
+		case row := <-s.telemetryCh:
+			s.writeTelemetry(row)
+		default:
+			s.flushJSONL()
+			return
 		}
 	}
 }

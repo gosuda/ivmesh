@@ -45,8 +45,12 @@
       if (saved === 'light' || saved === 'dark') {
         document.documentElement.setAttribute('data-theme', saved);
       }
-    } catch (_) {
-      // Storage may be disabled in strict private browsing modes.
+    } catch (err) {
+      // Storage may be disabled in strict private browsing modes; fall back to system preference.
+      document.documentElement.removeAttribute('data-theme');
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('Unable to read theme preference from localStorage:', err);
+      }
     }
     updateThemeButton();
   }
@@ -56,8 +60,11 @@
     document.documentElement.setAttribute('data-theme', next);
     try {
       window.localStorage.setItem(THEME_STORAGE_KEY, next);
-    } catch (_) {
-      // Ignore storage write failures.
+    } catch (err) {
+      // Theme attribute is still applied in memory when storage writes are unavailable.
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('Unable to persist theme preference:', err);
+      }
     }
     updateThemeButton();
   }
@@ -162,7 +169,7 @@
     }
   }
 
-  function enterSessionEndedState() {
+  function enterSessionEndedState(detail) {
     document.body.classList.add('session-ended');
     var banner = document.getElementById('session-banner');
     if (banner) {
@@ -181,10 +188,11 @@
     buttons.forEach(function (btn) {
       btn.disabled = true;
     });
-    setStatusMetrics('offline', 'Session ended', 'Session cookie cleared', 'Locked', 0);
+    setStatusMetrics('offline', 'Session ended', detail || 'Session cookie cleared', 'Locked', 0);
   }
 
   async function logoutSession() {
+    var detail = 'Session cookie cleared';
     try {
       await fetch('/api/logout', {
         method: 'POST',
@@ -193,10 +201,14 @@
           'X-IVMesh-CSRF': getCSRFToken()
         }
       });
-    } catch (_) {
+    } catch (err) {
       // Transition UI to ended state even if daemon already closed.
+      detail = 'Session locked locally (daemon unreachable)';
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('Logout request failed:', err);
+      }
     }
-    enterSessionEndedState();
+    enterSessionEndedState(detail);
   }
 
   function observeThemeChanges() {

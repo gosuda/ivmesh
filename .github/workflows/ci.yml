@@ -31,6 +31,34 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
+  lint:
+    name: Lint
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install sloplint
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/gosuda/sloplint/main/install.sh | SLOPLINT_VERSION=v0.3.0 bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install gglint
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/gosuda/gglint/main/install.sh | GGLINT_VERSION=v0.1.5 bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run sloplint
+        run: sloplint check --strictness strict --fail-on minor
+
+      - name: Run gglint
+        run: gglint run ./...
+
   test:
     name: Test
     runs-on: depot-ubuntu-24.04

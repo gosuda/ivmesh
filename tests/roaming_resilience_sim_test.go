@@ -140,14 +140,15 @@ func simExtractTCPMSS(t *testing.T, pkt []byte) (uint16, bool) {
 	return 0, false
 }
 
-func simCreateNodeIdentity(
-	t *testing.T,
-	ca *simCA,
-	nodeID [16]byte,
-	ip4, ip6 netip.Addr,
-	tags []string,
-	serial uint64,
-) *simPeerNode {
+type simNodeSpec struct {
+	nodeID [16]byte
+	ip4    netip.Addr
+	ip6    netip.Addr
+	tags   []string
+	serial uint64
+}
+
+func simCreateNodeIdentity(t *testing.T, ca *simCA, spec simNodeSpec) *simPeerNode {
 	t.Helper()
 	sigSuite, err := sign.Lookup(sign.SuiteMLDSA87Ed448)
 	if err != nil {
@@ -162,19 +163,22 @@ func simCreateNodeIdentity(
 		t.Fatalf("ivnp.GenerateIdentity: %v", err)
 	}
 	ip4Str, ip6Str := "", ""
-	if ip4.IsValid() {
-		ip4Str = ip4.String()
+	if spec.ip4.IsValid() {
+		ip4Str = spec.ip4.String()
 	}
-	if ip6.IsValid() {
-		ip6Str = ip6.String()
+	if spec.ip6.IsValid() {
+		ip6Str = spec.ip6.String()
 	}
-	nc := ca.issueNodeCert(t, nodeID, sign.SuiteMLDSA87Ed448, pub, destID.Hash(), ip4Str, ip6Str, tags, nil, serial, 1)
+	nc := ca.issueNodeCert(t, simNodeCertSpec{
+		nodeID: spec.nodeID, identitySuite: sign.SuiteMLDSA87Ed448, identityPub: pub,
+		destHash: destID.Hash(), ip4: ip4Str, ip6: ip6Str, tags: spec.tags, serial: spec.serial, epoch: 1,
+	})
 	u := reserveUDP(t)
 	tc := reserveTCP(t)
 	return &simPeerNode{
-		id:      nodeID,
-		ip4:     ip4,
-		ip6:     ip6,
+		id:      spec.nodeID,
+		ip4:     spec.ip4,
+		ip6:     spec.ip6,
 		pub:     pub,
 		priv:    priv,
 		destID:  destID,
@@ -257,7 +261,9 @@ func simStartNodeEngine(t *testing.T, ctx context.Context, n *simPeerNode, opts 
 		t.Fatalf("engine.New(%x): %v", n.id[:4], err)
 	}
 	n.eng = eng
-	n.ep = signNodeEndpoints(t, eng, opts.meshID, n.id, sign.SuiteMLDSA87Ed448, n.priv, epSeq)
+	n.ep = signNodeEndpoints(t, eng, simEndpointSignSpec{
+		meshID: opts.meshID, nodeID: n.id, suiteID: sign.SuiteMLDSA87Ed448, priv: n.priv, seq: epSeq,
+	})
 }
 
 func simLinkPeers(t *testing.T, ctx context.Context, a, b *simPeerNode) {
@@ -281,37 +287,45 @@ func simDrainInbound(n *simPeerNode, quiet time.Duration) {
 	}
 }
 
-func simSendAndVerifyPacket(t *testing.T, ctx context.Context, src, dst *simPeerNode, pkt []byte, timeout time.Duration, label string) {
+type simPacketCheck struct {
+	src     *simPeerNode
+	dst     *simPeerNode
+	pkt     []byte
+	timeout time.Duration
+	label   string
+}
+
+func simSendAndVerifyPacket(t *testing.T, ctx context.Context, chk simPacketCheck) {
 	t.Helper()
-	if err := src.dev.InjectOutbound(ctx, pkt); err != nil {
-		t.Fatalf("%s: InjectOutbound: %v", label, err)
+	if err := chk.src.dev.InjectOutbound(ctx, chk.pkt); err != nil {
+		t.Fatalf("%s: InjectOutbound: %v", chk.label, err)
 	}
-	end := time.Now().Add(timeout)
+	end := time.Now().Add(chk.timeout)
 	var lastGot []byte
 	for time.Now().Before(end) {
 		rctx, rcancel := context.WithDeadline(ctx, end)
-		got, err := dst.dev.ReceiveInbound(rctx)
+		got, err := chk.dst.dev.ReceiveInbound(rctx)
 		rcancel()
 		if err != nil {
 			if lastGot != nil {
-				t.Fatalf("%s: payload mismatch before timeout (last got %d bytes, want %d bytes): %v", label, len(lastGot), len(pkt), err)
+				t.Fatalf("%s: payload mismatch before timeout (last got %d bytes, want %d bytes): %v", chk.label, len(lastGot), len(chk.pkt), err)
 			}
-			t.Fatalf("%s: ReceiveInbound: %v", label, err)
+			t.Fatalf("%s: ReceiveInbound: %v", chk.label, err)
 		}
-		if bytes.Equal(got, pkt) {
+		if bytes.Equal(got, chk.pkt) {
 			return
 		}
 		lastGot = got
 	}
-	t.Fatalf("%s: timed out waiting for matching packet (last got %d bytes, want %d bytes)", label, len(lastGot), len(pkt))
+	t.Fatalf("%s: timed out waiting for matching packet (last got %d bytes, want %d bytes)", chk.label, len(lastGot), len(chk.pkt))
 }
 
-func simSendUntilDelivered(t *testing.T, ctx context.Context, src, dst *simPeerNode, pkt []byte, deadline time.Duration, label string) {
+func simSendUntilDelivered(t *testing.T, ctx context.Context, chk simPacketCheck) {
 	t.Helper()
-	end := time.Now().Add(deadline)
+	end := time.Now().Add(chk.timeout)
 	for time.Now().Before(end) {
-		if err := src.dev.InjectOutbound(ctx, pkt); err != nil {
-			t.Fatalf("%s: InjectOutbound: %v", label, err)
+		if err := chk.src.dev.InjectOutbound(ctx, chk.pkt); err != nil {
+			t.Fatalf("%s: InjectOutbound: %v", chk.label, err)
 		}
 		stepEnd := time.Now().Add(750 * time.Millisecond)
 		if stepEnd.After(end) {
@@ -319,34 +333,33 @@ func simSendUntilDelivered(t *testing.T, ctx context.Context, src, dst *simPeerN
 		}
 		for time.Now().Before(stepEnd) {
 			rctx, rcancel := context.WithDeadline(ctx, stepEnd)
-			got, err := dst.dev.ReceiveInbound(rctx)
+			got, err := chk.dst.dev.ReceiveInbound(rctx)
 			rcancel()
 			if err != nil {
 				break
 			}
-			if bytes.Equal(got, pkt) {
+			if bytes.Equal(got, chk.pkt) {
 				return
 			}
 		}
 	}
-	stSrc, _ := src.eng.PeerStats(dst.id)
-	stDst, _ := dst.eng.PeerStats(src.id)
-	t.Fatalf("%s: timed out waiting for packet delivery after %v (srcStats=%+v dstStats=%+v)", label, deadline, stSrc, stDst)
+	stSrc, _ := chk.src.eng.PeerStats(chk.dst.id)
+	stDst, _ := chk.dst.eng.PeerStats(chk.src.id)
+	t.Fatalf("%s: timed out waiting for packet delivery after %v (srcStats=%+v dstStats=%+v)", chk.label, chk.timeout, stSrc, stDst)
 }
 
-func simWaitPeerSession(t *testing.T, eng *engine.Engine, peerID [16]byte, timeout time.Duration) engine.PeerStats {
+func simWaitPeerSession(t *testing.T, eng *engine.Engine, peerID [16]byte, timeout time.Duration) {
 	t.Helper()
 	end := time.Now().Add(timeout)
 	for time.Now().Before(end) {
 		st, ok := eng.PeerStats(peerID)
 		if ok && st.HasSession {
-			return st
+			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	st, _ := eng.PeerStats(peerID)
 	t.Fatalf("timed out waiting for peer %x session: %+v", peerID[:4], st)
-	return st
 }
 
 func simWaitPeerRekeyEpoch(t *testing.T, eng *engine.Engine, peerID [16]byte, wantEpoch uint64, timeout time.Duration) engine.PeerStats {
@@ -545,126 +558,48 @@ func (p *simBlackholeProxy) Close() {
 
 // --- Scenario 1: Live Roaming & Post-Roam Rekey ---
 
-func TestSimLiveRoamingAndPostRoamRekey(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-
-	const meshID = "sim-roam-mesh"
-	const netID uint32 = 141
-	ca := newSimCA(t, meshID, sign.SuiteMLDSA87Ed448, sign.SuiteMLDSA87Ed448)
-	policy := simAllowAllPolicy(t)
-	partSecret := []byte("sim-roam-partition-secret")
-
-	ulaPrefix, err := ipam.DeriveULAPrefix(ca.rootPub, []byte(meshID))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ipR4 := netip.MustParseAddr("10.240.1.1")
-	ipA4 := netip.MustParseAddr("10.240.1.10")
-	ipB4 := netip.MustParseAddr("10.240.1.20")
-	ipA6 := netip.AddrFrom16(ulaPrefix.Addr().As16()).Next()
-	ipB6 := ipA6.Next()
-
-	mountedCIDRs := []netip.Prefix{
-		netip.MustParsePrefix("10.240.0.0/16"),
-		ulaPrefix,
-	}
-
-	var idR, idA, idB [16]byte
-	idR[15] = 0x01
-	idA[15] = 0x10
-	idB[15] = 0x20
-
-	relay := simCreateNodeIdentity(t, ca, idR, ipR4, netip.Addr{}, []string{"tag:relay"}, 1)
-	nodeA := simCreateNodeIdentity(t, ca, idA, ipA4, ipA6, []string{"tag:mesh"}, 10)
-	nodeB := simCreateNodeIdentity(t, ca, idB, ipB4, ipB6, []string{"tag:mesh"}, 20)
-	defer relay.destID.ReleaseSensitive()
-	defer nodeA.destID.ReleaseSensitive()
-	defer nodeB.destID.ReleaseSensitive()
-
-	baseOpts := simEngineOpts{
-		meshID:       meshID,
-		netID:        netID,
-		partSecret:   partSecret,
-		mode:         engine.ModeDirectZeroHop,
-		enableVQUIC:  true,
-		enableVTLS:   true,
-		mountedCIDRs: mountedCIDRs,
-		policy:       policy,
-		ca:           ca,
-	}
-
-	relayOpts := baseOpts
-	relayOpts.isRelay = true
-	simStartNodeEngine(t, ctx, relay, relayOpts, 1)
-	defer relay.eng.Close()
-
-	peerOpts := baseOpts
-	peerOpts.isRelay = true
-	peerOpts.pinnedRelays = []ivnp.Hash{relay.ep.IVNPRouterHash}
-	simStartNodeEngine(t, ctx, nodeA, peerOpts, 1)
-	defer nodeA.eng.Close()
-	simStartNodeEngine(t, ctx, nodeB, peerOpts, 1)
-	defer nodeB.eng.Close()
-
-	simLinkPeers(t, ctx, relay, nodeA)
-	simLinkPeers(t, ctx, relay, nodeB)
-	simLinkPeers(t, ctx, nodeA, nodeB)
-
-	for _, n := range []*simPeerNode{relay, nodeA, nodeB} {
-		if err := n.eng.WaitReady(ctx); err != nil {
-			t.Fatalf("WaitReady(%x): %v", n.id[:4], err)
-		}
-	}
-
-	if err := nodeA.eng.InitiateHandshake(ctx, nodeB.id); err != nil {
-		t.Fatalf("InitiateHandshake A->B: %v", err)
-	}
-	simWaitPeerSession(t, nodeB.eng, nodeA.id, 3*time.Second)
-
-	// Pre-roaming baseline: IPv4, IPv6, and 1200 B Nested QUIC Initial traffic.
-	preV4 := simBuildIPv4UDPDF(nodeA.ip4, nodeB.ip4, 41001, 51001, []byte("pre-roam-ipv4"), true)
-	simSendAndVerifyPacket(t, ctx, nodeA, nodeB, preV4, 10*time.Second, "pre-roam IPv4")
-
-	preV6 := buildTestIPv6UDP(nodeA.ip6, nodeB.ip6, 41002, 51002, []byte("pre-roam-ipv6"))
-	simSendAndVerifyPacket(t, ctx, nodeA, nodeB, preV6, 10*time.Second, "pre-roam IPv6")
-
-	quicInit := bytes.Repeat([]byte{0xC3, 0x00, 0x00, 0x00, 0x01}, 240) // 1200 B
-	preQ4 := simBuildIPv4UDPDF(nodeA.ip4, nodeB.ip4, 44301, 443, quicInit, false)
-	simSendAndVerifyPacket(t, ctx, nodeA, nodeB, preQ4, 10*time.Second, "pre-roam 1200B Nested QUIC IPv4")
-
-	preQ6 := buildTestIPv6UDP(nodeA.ip6, nodeB.ip6, 44302, 443, quicInit)
-	simSendAndVerifyPacket(t, ctx, nodeA, nodeB, preQ6, 10*time.Second, "pre-roam 1200B Nested QUIC IPv6")
-
+func verifyPreRoamTrafficBaseline(t *testing.T, ctx context.Context, nodeA, nodeB *simPeerNode, quicInit []byte) {
+	t.Helper()
+	simSendAndVerifyPacket(t, ctx, simPacketCheck{
+		src: nodeA, dst: nodeB, pkt: simBuildIPv4UDPDF(nodeA.ip4, nodeB.ip4, 41001, 51001, []byte("pre-roam-ipv4"), true),
+		timeout: 10 * time.Second, label: "pre-roam IPv4",
+	})
+	simSendAndVerifyPacket(t, ctx, simPacketCheck{
+		src: nodeA, dst: nodeB, pkt: buildTestIPv6UDP(nodeA.ip6, nodeB.ip6, 41002, 51002, []byte("pre-roam-ipv6")),
+		timeout: 10 * time.Second, label: "pre-roam IPv6",
+	})
+	simSendAndVerifyPacket(t, ctx, simPacketCheck{
+		src: nodeA, dst: nodeB, pkt: simBuildIPv4UDPDF(nodeA.ip4, nodeB.ip4, 44301, 443, quicInit, false),
+		timeout: 10 * time.Second, label: "pre-roam 1200B Nested QUIC IPv4",
+	})
+	simSendAndVerifyPacket(t, ctx, simPacketCheck{
+		src: nodeA, dst: nodeB, pkt: buildTestIPv6UDP(nodeA.ip6, nodeB.ip6, 44302, 443, quicInit),
+		timeout: 10 * time.Second, label: "pre-roam 1200B Nested QUIC IPv6",
+	})
 	if rtt, err := nodeA.eng.PingPeer(ctx, nodeB.id); err != nil || rtt < 0 {
 		t.Fatalf("pre-roam PingPeer: rtt=%v err=%v", rtt, err)
 	}
+}
 
-	hsBefore := nodeA.eng.Stats().HandshakesOK
-	stBefore, ok := nodeA.eng.PeerStats(nodeB.id)
-	if !ok || !stBefore.HasSession || stBefore.RekeyEpoch != 0 {
-		t.Fatalf("unexpected pre-roam peer stats: ok=%v st=%+v", ok, stBefore)
-	}
+func verifyPostRoamContinuityAndPing(t *testing.T, ctx context.Context, nodeA, nodeB *simPeerNode, quicInit []byte, hsBefore uint64) time.Duration {
+	t.Helper()
+	simSendUntilDelivered(t, ctx, simPacketCheck{
+		src: nodeA, dst: nodeB, pkt: simBuildIPv4UDPDF(nodeA.ip4, nodeB.ip4, 42001, 52001, []byte("post-roam-same-session-v4"), true),
+		timeout: 15 * time.Second, label: "post-roam IPv4 A->B",
+	})
+	simSendUntilDelivered(t, ctx, simPacketCheck{
+		src: nodeB, dst: nodeA, pkt: simBuildIPv4UDPDF(nodeB.ip4, nodeA.ip4, 52001, 42001, []byte("post-roam-same-session-v4-rev"), true),
+		timeout: 10 * time.Second, label: "post-roam IPv4 B->A",
+	})
+	simSendUntilDelivered(t, ctx, simPacketCheck{
+		src: nodeA, dst: nodeB, pkt: buildTestIPv6UDP(nodeA.ip6, nodeB.ip6, 42002, 52002, []byte("post-roam-same-session-v6")),
+		timeout: 10 * time.Second, label: "post-roam IPv6 A->B",
+	})
+	simSendUntilDelivered(t, ctx, simPacketCheck{
+		src: nodeA, dst: nodeB, pkt: buildTestIPv6UDP(nodeA.ip6, nodeB.ip6, 44312, 443, quicInit),
+		timeout: 10 * time.Second, label: "post-roam 1200B Nested QUIC IPv6",
+	})
 
-	// Trigger live roaming (Wi-Fi <-> LTE/Ethernet transition with ResetConnections: true).
-	if err := nodeA.eng.NotifyNetworkChange(ctx, ivnp.NetworkChangeTopology); err != nil {
-		t.Fatalf("NotifyNetworkChange(A): %v", err)
-	}
-
-	// Verify uninterrupted Cat-5 SessionID data continuity immediately across roaming.
-	postRoamV4 := simBuildIPv4UDPDF(nodeA.ip4, nodeB.ip4, 42001, 52001, []byte("post-roam-same-session-v4"), true)
-	simSendUntilDelivered(t, ctx, nodeA, nodeB, postRoamV4, 15*time.Second, "post-roam IPv4 A->B")
-
-	postRoamV4Rev := simBuildIPv4UDPDF(nodeB.ip4, nodeA.ip4, 52001, 42001, []byte("post-roam-same-session-v4-rev"), true)
-	simSendUntilDelivered(t, ctx, nodeB, nodeA, postRoamV4Rev, 10*time.Second, "post-roam IPv4 B->A")
-
-	postRoamV6 := buildTestIPv6UDP(nodeA.ip6, nodeB.ip6, 42002, 52002, []byte("post-roam-same-session-v6"))
-	simSendUntilDelivered(t, ctx, nodeA, nodeB, postRoamV6, 10*time.Second, "post-roam IPv6 A->B")
-
-	postRoamQ6 := buildTestIPv6UDP(nodeA.ip6, nodeB.ip6, 44312, 443, quicInit)
-	simSendUntilDelivered(t, ctx, nodeA, nodeB, postRoamQ6, 10*time.Second, "post-roam 1200B Nested QUIC IPv6")
-
-	// Confirm the existing Cat-5 session survived roaming without forced full re-handshake.
 	stMid, ok := nodeA.eng.PeerStats(nodeB.id)
 	if !ok || !stMid.HasSession || stMid.RekeyEpoch != 0 {
 		t.Fatalf("expected existing Cat-5 session to continue across roaming, got %+v", stMid)
@@ -673,7 +608,6 @@ func TestSimLiveRoamingAndPostRoamRekey(t *testing.T) {
 		t.Fatalf("unexpected full re-handshake during roaming: before=%d after=%d", hsBefore, nodeA.eng.Stats().HandshakesOK)
 	}
 
-	// Verify PingProbe recovery after roaming.
 	var pingErr error
 	var postRoamRTT time.Duration
 	pingDeadline := time.Now().Add(10 * time.Second)
@@ -689,9 +623,86 @@ func TestSimLiveRoamingAndPostRoamRekey(t *testing.T) {
 	if pingErr != nil || postRoamRTT < 0 {
 		t.Fatalf("post-roam PingPeer failed: rtt=%v err=%v", postRoamRTT, pingErr)
 	}
+	return postRoamRTT
+}
+
+func TestSimLiveRoamingAndPostRoamRekey(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	const meshID = "sim-roam-mesh"
+	const netID uint32 = 141
+	ca := newSimCA(t, meshID, sign.SuiteMLDSA87Ed448)
+	policy := simAllowAllPolicy(t)
+	partSecret := []byte("sim-roam-partition-secret")
+
+	ulaPrefix, err := ipam.DeriveULAPrefix(ca.rootPub, []byte(meshID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ipA6 := netip.AddrFrom16(ulaPrefix.Addr().As16()).Next()
+	mountedCIDRs := []netip.Prefix{netip.MustParsePrefix("10.240.0.0/16"), ulaPrefix}
+
+	var idR, idA, idB [16]byte
+	idR[15], idA[15], idB[15] = 0x01, 0x10, 0x20
+	relay := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: idR, ip4: netip.MustParseAddr("10.240.1.1"), tags: []string{"tag:relay"}, serial: 1})
+	nodeA := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: idA, ip4: netip.MustParseAddr("10.240.1.10"), ip6: ipA6, tags: []string{"tag:mesh"}, serial: 10})
+	nodeB := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: idB, ip4: netip.MustParseAddr("10.240.1.20"), ip6: ipA6.Next(), tags: []string{"tag:mesh"}, serial: 20})
+	defer relay.destID.ReleaseSensitive()
+	defer nodeA.destID.ReleaseSensitive()
+	defer nodeB.destID.ReleaseSensitive()
+
+	baseOpts := simEngineOpts{
+		meshID: meshID, netID: netID, partSecret: partSecret,
+		mode: engine.ModeDirectZeroHop, isRelay: true,
+		enableVQUIC: true, enableVTLS: true,
+		mountedCIDRs: mountedCIDRs, policy: policy, ca: ca,
+	}
+	simStartNodeEngine(t, ctx, relay, baseOpts, 1)
+	defer relay.eng.Close()
+
+	peerOpts := baseOpts
+	peerOpts.pinnedRelays = []ivnp.Hash{relay.ep.IVNPRouterHash}
+	simStartNodeEngine(t, ctx, nodeA, peerOpts, 1)
+	defer nodeA.eng.Close()
+	simStartNodeEngine(t, ctx, nodeB, peerOpts, 1)
+	defer nodeB.eng.Close()
+
+	simLinkPeers(t, ctx, relay, nodeA)
+	simLinkPeers(t, ctx, relay, nodeB)
+	simLinkPeers(t, ctx, nodeA, nodeB)
+	for _, n := range []*simPeerNode{relay, nodeA, nodeB} {
+		if err := n.eng.WaitReady(ctx); err != nil {
+			t.Fatalf("WaitReady(%x): %v", n.id[:4], err)
+		}
+	}
+
+	if err := nodeA.eng.InitiateHandshake(ctx, nodeB.id); err != nil {
+		t.Fatalf("InitiateHandshake A->B: %v", err)
+	}
+	simWaitPeerSession(t, nodeB.eng, nodeA.id, 3*time.Second)
+
+	quicInit := bytes.Repeat([]byte{0xC3, 0x00, 0x00, 0x00, 0x01}, 240) // 1200 B
+	verifyPreRoamTrafficBaseline(t, ctx, nodeA, nodeB, quicInit)
+
+	hsBefore := nodeA.eng.Stats().HandshakesOK
+	stBefore, ok := nodeA.eng.PeerStats(nodeB.id)
+	if !ok || !stBefore.HasSession || stBefore.RekeyEpoch != 0 {
+		t.Fatalf("unexpected pre-roam peer stats: ok=%v st=%+v", ok, stBefore)
+	}
+
+	// Trigger live roaming (Wi-Fi <-> LTE/Ethernet transition with ResetConnections: true).
+	if err := nodeA.eng.NotifyNetworkChange(ctx, ivnp.NetworkChangeTopology); err != nil {
+		t.Fatalf("NotifyNetworkChange(A): %v", err)
+	}
+	postRoamRTT := verifyPostRoamContinuityAndPing(t, ctx, nodeA, nodeB, quicInit, hsBefore)
 
 	// Verify post-roaming hitless soft rekeying with cert renewal over re-opened control stream.
-	renewedA := ca.issueNodeCert(t, nodeA.id, sign.SuiteMLDSA87Ed448, nodeA.pub, nodeA.destID.Hash(), nodeA.ip4.String(), nodeA.ip6.String(), []string{"tag:mesh"}, nil, 11, 2)
+	renewedA := ca.issueNodeCert(t, simNodeCertSpec{
+		nodeID: nodeA.id, identitySuite: sign.SuiteMLDSA87Ed448, identityPub: nodeA.pub,
+		destHash: nodeA.destID.Hash(), ip4: nodeA.ip4.String(), ip6: nodeA.ip6.String(),
+		tags: []string{"tag:mesh"}, serial: 11, epoch: 2,
+	})
 	rekeyCtx, rekeyCancel := context.WithTimeout(ctx, 15*time.Second)
 	if err := nodeA.eng.TriggerSoftRekey(rekeyCtx, nodeB.id, renewedA); err != nil {
 		rekeyCancel()
@@ -704,11 +715,14 @@ func TestSimLiveRoamingAndPostRoamRekey(t *testing.T) {
 	simDrainInbound(nodeA, 40*time.Millisecond)
 	simDrainInbound(nodeB, 40*time.Millisecond)
 
-	// Verify data + Nested QUIC + PingProbe post-rekey.
-	finalV4 := simBuildIPv4UDPDF(nodeA.ip4, nodeB.ip4, 43001, 53001, []byte("post-roam-rekey-v4"), true)
-	simSendAndVerifyPacket(t, ctx, nodeA, nodeB, finalV4, 10*time.Second, "post-roam-rekey IPv4")
-	finalQ6 := buildTestIPv6UDP(nodeB.ip6, nodeA.ip6, 44399, 443, quicInit)
-	simSendAndVerifyPacket(t, ctx, nodeB, nodeA, finalQ6, 10*time.Second, "post-roam-rekey 1200B Nested QUIC IPv6 B->A")
+	simSendAndVerifyPacket(t, ctx, simPacketCheck{
+		src: nodeA, dst: nodeB, pkt: simBuildIPv4UDPDF(nodeA.ip4, nodeB.ip4, 43001, 53001, []byte("post-roam-rekey-v4"), true),
+		timeout: 10 * time.Second, label: "post-roam-rekey IPv4",
+	})
+	simSendAndVerifyPacket(t, ctx, simPacketCheck{
+		src: nodeB, dst: nodeA, pkt: buildTestIPv6UDP(nodeB.ip6, nodeA.ip6, 44399, 443, quicInit),
+		timeout: 10 * time.Second, label: "post-roam-rekey 1200B Nested QUIC IPv6 B->A",
+	})
 	if rtt, err := nodeB.eng.PingPeer(ctx, nodeA.id); err != nil || rtt < 0 {
 		t.Fatalf("post-roam-rekey PingPeer B->A failed: rtt=%v err=%v", rtt, err)
 	}
@@ -717,121 +731,10 @@ func TestSimLiveRoamingAndPostRoamRekey(t *testing.T) {
 
 // --- Scenario 2: Transient P2P Failure, Recovery & No-HOL-Blocking ---
 
-func TestSimTransientP2PFailureAndRecovery(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-
-	const meshID = "sim-fail-mesh"
-	const netID uint32 = 142
-	ca := newSimCA(t, meshID, sign.SuiteMLDSA87Ed448, sign.SuiteMLDSA87Ed448)
-	policy := simAllowAllPolicy(t)
-	partSecret := []byte("sim-fail-partition-secret")
-	mountedCIDRs := []netip.Prefix{netip.MustParsePrefix("10.240.0.0/16")}
-
-	// Distinct shards for B, C, D.
-	var idA, idB, idC, idD [16]byte
-	binary.BigEndian.PutUint32(idA[:4], 0)
-	idA[15] = 0x0A
-	binary.BigEndian.PutUint32(idB[:4], 1)
-	idB[15] = 0x0B
-	binary.BigEndian.PutUint32(idC[:4], 2)
-	idC[15] = 0x0C
-	binary.BigEndian.PutUint32(idD[:4], 3)
-	idD[15] = 0x0D
-
-	nodeA := simCreateNodeIdentity(t, ca, idA, netip.MustParseAddr("10.240.2.10"), netip.Addr{}, []string{"tag:mesh"}, 10)
-	nodeB := simCreateNodeIdentity(t, ca, idB, netip.MustParseAddr("10.240.2.20"), netip.Addr{}, []string{"tag:mesh"}, 20)
-	nodeC := simCreateNodeIdentity(t, ca, idC, netip.MustParseAddr("10.240.2.30"), netip.Addr{}, []string{"tag:mesh"}, 30)
-	nodeD := simCreateNodeIdentity(t, ca, idD, netip.MustParseAddr("10.240.2.40"), netip.Addr{}, []string{"tag:mesh"}, 40)
-	defer nodeA.destID.ReleaseSensitive()
-	defer nodeB.destID.ReleaseSensitive()
-	defer nodeC.destID.ReleaseSensitive()
-	defer nodeD.destID.ReleaseSensitive()
-
-	// Place a real packet blackhole proxy in front of Peer C's advertised UDP/TCP endpoints.
-	proxyC := newSimBlackholeProxy(t, nodeC.bindUDP, nodeC.bindTCP)
-	defer proxyC.Close()
-	nodeC.advUDP = proxyC.UDPAddr()
-	nodeC.advTCP = proxyC.TCPAddr()
-
-	// Persist Peer D's Router state so D can be started offline, then brought online later
-	// with the exact same RouterHash/endpoints to test cold staging + automatic handshake recovery!
-	nodeD.stateDir = t.TempDir()
-
-	baseOpts := simEngineOpts{
-		meshID:       meshID,
-		netID:        netID,
-		partSecret:   partSecret,
-		mode:         engine.ModeDirectZeroHop,
-		isRelay:      true,
-		enableVQUIC:  true,
-		enableVTLS:   true,
-		mountedCIDRs: mountedCIDRs,
-		policy:       policy,
-		ca:           ca,
-		queueDepth:   512,
-	}
-
-	simStartNodeEngine(t, ctx, nodeA, baseOpts, 1)
-	defer nodeA.eng.Close()
-	simStartNodeEngine(t, ctx, nodeB, baseOpts, 1)
-	defer nodeB.eng.Close()
-	simStartNodeEngine(t, ctx, nodeC, baseOpts, 1)
-	defer nodeC.eng.Close()
-
-	// Start nodeD briefly ONLY to export its persisted RouterInfo/NodeEndpoints, then take D offline.
-	dOpts := baseOpts
-	dOpts.stateDir = nodeD.stateDir
-	simStartNodeEngine(t, ctx, nodeD, dOpts, 1)
-	nodeDEp := nodeD.ep
-	_ = nodeD.eng.Close()
-	nodeD.eng = nil
-
-	simLinkPeers(t, ctx, nodeA, nodeB)
-	// Register C on A with proxyC endpoints and register A on C without direct endpoints
-	// so C cannot dial A directly bypassing proxyC.
-	if err := nodeA.eng.UpsertPeer(ctx, engine.PeerConfig{Cert: nodeC.cert, Endpoints: nodeC.ep}); err != nil {
-		t.Fatalf("UpsertPeer A->C: %v", err)
-	}
-	if err := nodeC.eng.UpsertPeer(ctx, engine.PeerConfig{Cert: nodeA.cert}); err != nil {
-		t.Fatalf("UpsertPeer C->A: %v", err)
-	}
-	if err := nodeA.eng.UpsertPeer(ctx, engine.PeerConfig{Cert: nodeD.cert, Endpoints: nodeDEp}); err != nil {
-		t.Fatalf("UpsertPeer A->D: %v", err)
-	}
-
-	for _, n := range []*simPeerNode{nodeA, nodeB, nodeC} {
-		if err := n.eng.WaitReady(ctx); err != nil {
-			t.Fatalf("WaitReady: %v", err)
-		}
-	}
-
-	if err := nodeA.eng.InitiateHandshake(ctx, nodeB.id); err != nil {
-		t.Fatalf("InitiateHandshake A->B: %v", err)
-	}
-	if err := nodeA.eng.InitiateHandshake(ctx, nodeC.id); err != nil {
-		t.Fatalf("InitiateHandshake A->C: %v", err)
-	}
-	simWaitPeerSession(t, nodeB.eng, nodeA.id, 3*time.Second)
-	simWaitPeerSession(t, nodeC.eng, nodeA.id, 3*time.Second)
-
-	// Verify baseline bidirectional delivery to both B and C.
-	simSendAndVerifyPacket(t, ctx, nodeA, nodeB, simBuildIPv4UDPDF(nodeA.ip4, nodeB.ip4, 30001, 40001, []byte("base-ab"), true), 10*time.Second, "baseline A->B")
-	simSendAndVerifyPacket(t, ctx, nodeA, nodeC, simBuildIPv4UDPDF(nodeA.ip4, nodeC.ip4, 30002, 40002, []byte("base-ac"), true), 10*time.Second, "baseline A->C")
-
-	// Blackhole Peer C's packets mid-transfer!
-	proxyC.SetBlackhole(true)
-
-	// While Peer C is blackholed and Peer D is offline (cold):
-	// 1. Blast 48 packets A -> C (stays strictly inside IVNP's 64-tag InitialTagWindow so
-	//    the ECIES ratchet recovers deterministically even under heavy CPU load while
-	//    exercising Peer C's egress queue and 50ms :0 outbound write deadline).
-	// 2. Blast 40 packets A -> D (exercising 16-packet staging queue + 1/s handshake rate limiter).
-	// 3. Simultaneously drive 40 bidirectional round-trips A <-> B and verify ZERO HOL blocking.
-	hsFailBefore := nodeA.eng.Stats().HandshakesFail
+func runHealthyRoundTripsDuringOutage(t *testing.T, ctx context.Context, nodeA, nodeB, nodeC, nodeD *simPeerNode) (time.Duration, time.Duration) {
+	t.Helper()
 	var blastWG sync.WaitGroup
 	blastWG.Add(2)
-
 	go func() {
 		defer blastWG.Done()
 		for i := range 48 {
@@ -839,7 +742,6 @@ func TestSimTransientP2PFailureAndRecovery(t *testing.T) {
 			_ = nodeA.dev.InjectOutbound(ctx, pkt)
 		}
 	}()
-
 	go func() {
 		defer blastWG.Done()
 		for i := range 40 {
@@ -853,20 +755,27 @@ func TestSimTransientP2PFailureAndRecovery(t *testing.T) {
 	var maxRTT time.Duration
 	for i := range roundTrips {
 		stepStart := time.Now()
-		req := simBuildIPv4UDPDF(nodeA.ip4, nodeB.ip4, uint16(35000+i), 45000, fmt.Appendf(nil, "healthy-req-%03d", i), true)
-		simSendAndVerifyPacket(t, ctx, nodeA, nodeB, req, 5*time.Second, fmt.Sprintf("A->B healthy #%d during C blackhole", i))
-
-		rep := simBuildIPv4UDPDF(nodeB.ip4, nodeA.ip4, 45000, uint16(35000+i), fmt.Appendf(nil, "healthy-rep-%03d", i), true)
-		simSendAndVerifyPacket(t, ctx, nodeB, nodeA, rep, 5*time.Second, fmt.Sprintf("B->A healthy #%d during C blackhole", i))
-
+		simSendAndVerifyPacket(t, ctx, simPacketCheck{
+			src: nodeA, dst: nodeB,
+			pkt:     simBuildIPv4UDPDF(nodeA.ip4, nodeB.ip4, uint16(35000+i), 45000, fmt.Appendf(nil, "healthy-req-%03d", i), true),
+			timeout: 5 * time.Second, label: fmt.Sprintf("A->B healthy #%d during C blackhole", i),
+		})
+		simSendAndVerifyPacket(t, ctx, simPacketCheck{
+			src: nodeB, dst: nodeA,
+			pkt:     simBuildIPv4UDPDF(nodeB.ip4, nodeA.ip4, 45000, uint16(35000+i), fmt.Appendf(nil, "healthy-rep-%03d", i), true),
+			timeout: 5 * time.Second, label: fmt.Sprintf("B->A healthy #%d during C blackhole", i),
+		})
 		if d := time.Since(stepStart); d > maxRTT {
 			maxRTT = d
 		}
 	}
 	rtTotal := time.Since(rtStart)
 	blastWG.Wait()
+	return rtTotal, maxRTT
+}
 
-	// Wait briefly for Peer D's 16-packet staging queue drops to register.
+func verifyOutageBoundsAndDrops(t *testing.T, nodeA, nodeC, nodeD *simPeerNode, proxyC *simBlackholeProxy, hsFailBefore uint64) (uint64, uint64) {
+	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		stD, _ := nodeA.eng.PeerStats(nodeD.id)
@@ -894,45 +803,137 @@ func TestSimTransientP2PFailureAndRecovery(t *testing.T) {
 	if proxyC.DroppedPackets() == 0 {
 		t.Fatal("expected blackhole proxy to drop Peer C packets during outage")
 	}
+	return stD.StagingDrops, hsFailDelta
+}
 
-	// Recovery 1: Heal Peer C's blackhole -> verify resumed bidirectional encrypted L3 + PingPeer!
-	proxyC.SetBlackhole(false)
-	// Drain any stale queued packets on C before testing fresh recovery frames.
+func verifyTransientPeerRecoveries(t *testing.T, ctx context.Context, nodeA, nodeC, nodeD *simPeerNode, dOpts simEngineOpts) {
+	t.Helper()
 	for {
 		if _, ok := nodeC.dev.TryReceiveInbound(); !ok {
 			break
 		}
 	}
-	recoverAC := simBuildIPv4UDPDF(nodeA.ip4, nodeC.ip4, 36001, 46001, []byte("peer-c-recovered-a-to-c"), true)
-	simSendUntilDelivered(t, ctx, nodeA, nodeC, recoverAC, 15*time.Second, "A->C recovery after blackhole heal")
-
-	recoverCA := simBuildIPv4UDPDF(nodeC.ip4, nodeA.ip4, 46001, 36001, []byte("peer-c-recovered-c-to-a"), true)
-	simSendUntilDelivered(t, ctx, nodeC, nodeA, recoverCA, 10*time.Second, "C->A recovery after blackhole heal")
-
+	simSendUntilDelivered(t, ctx, simPacketCheck{
+		src: nodeA, dst: nodeC, pkt: simBuildIPv4UDPDF(nodeA.ip4, nodeC.ip4, 36001, 46001, []byte("peer-c-recovered-a-to-c"), true),
+		timeout: 15 * time.Second, label: "A->C recovery after blackhole heal",
+	})
+	simSendUntilDelivered(t, ctx, simPacketCheck{
+		src: nodeC, dst: nodeA, pkt: simBuildIPv4UDPDF(nodeC.ip4, nodeA.ip4, 46001, 36001, []byte("peer-c-recovered-c-to-a"), true),
+		timeout: 10 * time.Second, label: "C->A recovery after blackhole heal",
+	})
 	if rtt, err := nodeA.eng.PingPeer(ctx, nodeC.id); err != nil || rtt < 0 {
 		t.Fatalf("PingPeer A->C after blackhole heal failed: rtt=%v err=%v", rtt, err)
 	}
 
-	// Recovery 2: Bring cold offline Peer D online -> verify automatic re-handshake + L3 delivery!
 	simStartNodeEngine(t, ctx, nodeD, dOpts, 2)
-	defer func() {
+	t.Cleanup(func() {
 		if nodeD.eng != nil {
 			_ = nodeD.eng.Close()
 		}
-	}()
+	})
 	if err := nodeD.eng.UpsertPeer(ctx, engine.PeerConfig{Cert: nodeA.cert, Endpoints: nodeA.ep}); err != nil {
 		t.Fatalf("nodeD.UpsertPeer(A): %v", err)
 	}
 	if err := nodeD.eng.WaitReady(ctx); err != nil {
 		t.Fatalf("nodeD.WaitReady: %v", err)
 	}
-	// Trigger automatic handshake from D -> A (cold peer coming online) and verify bidirectional L3!
-	recoverDA := simBuildIPv4UDPDF(nodeD.ip4, nodeA.ip4, 47001, 37001, []byte("peer-d-came-online-auto-hs"), true)
-	simSendUntilDelivered(t, ctx, nodeD, nodeA, recoverDA, 15*time.Second, "D->A auto handshake on boot")
-	recoverAD := simBuildIPv4UDPDF(nodeA.ip4, nodeD.ip4, 37001, 47001, []byte("peer-a-to-d-resumed"), true)
-	simSendUntilDelivered(t, ctx, nodeA, nodeD, recoverAD, 10*time.Second, "A->D resumed L3 traffic")
+	simSendUntilDelivered(t, ctx, simPacketCheck{
+		src: nodeD, dst: nodeA, pkt: simBuildIPv4UDPDF(nodeD.ip4, nodeA.ip4, 47001, 37001, []byte("peer-d-came-online-auto-hs"), true),
+		timeout: 15 * time.Second, label: "D->A auto handshake on boot",
+	})
+	simSendUntilDelivered(t, ctx, simPacketCheck{
+		src: nodeA, dst: nodeD, pkt: simBuildIPv4UDPDF(nodeA.ip4, nodeD.ip4, 37001, 47001, []byte("peer-a-to-d-resumed"), true),
+		timeout: 10 * time.Second, label: "A->D resumed L3 traffic",
+	})
+}
 
-	// Verify bounded CoDel queue capacity (256-slot cap + tail overflow drops) directly as well.
+func TestSimTransientP2PFailureAndRecovery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	const meshID = "sim-fail-mesh"
+	const netID uint32 = 142
+	ca := newSimCA(t, meshID, sign.SuiteMLDSA87Ed448)
+	policy := simAllowAllPolicy(t)
+	partSecret := []byte("sim-fail-partition-secret")
+	mountedCIDRs := []netip.Prefix{netip.MustParsePrefix("10.240.0.0/16")}
+
+	makeID := func(shard uint32, suffix byte) [16]byte {
+		var id [16]byte
+		binary.BigEndian.PutUint32(id[:4], shard)
+		id[15] = suffix
+		return id
+	}
+	nodeA := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: makeID(0, 0x0A), ip4: netip.MustParseAddr("10.240.2.10"), tags: []string{"tag:mesh"}, serial: 10})
+	nodeB := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: makeID(1, 0x0B), ip4: netip.MustParseAddr("10.240.2.20"), tags: []string{"tag:mesh"}, serial: 20})
+	nodeC := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: makeID(2, 0x0C), ip4: netip.MustParseAddr("10.240.2.30"), tags: []string{"tag:mesh"}, serial: 30})
+	nodeD := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: makeID(3, 0x0D), ip4: netip.MustParseAddr("10.240.2.40"), tags: []string{"tag:mesh"}, serial: 40})
+	defer nodeA.destID.ReleaseSensitive()
+	defer nodeB.destID.ReleaseSensitive()
+	defer nodeC.destID.ReleaseSensitive()
+	defer nodeD.destID.ReleaseSensitive()
+
+	proxyC := newSimBlackholeProxy(t, nodeC.bindUDP, nodeC.bindTCP)
+	defer proxyC.Close()
+	nodeC.advUDP, nodeC.advTCP = proxyC.UDPAddr(), proxyC.TCPAddr()
+	nodeD.stateDir = t.TempDir()
+
+	baseOpts := simEngineOpts{
+		meshID: meshID, netID: netID, partSecret: partSecret,
+		mode: engine.ModeDirectZeroHop, isRelay: true,
+		enableVQUIC: true, enableVTLS: true,
+		mountedCIDRs: mountedCIDRs, policy: policy, ca: ca, queueDepth: 512,
+	}
+	simStartNodeEngine(t, ctx, nodeA, baseOpts, 1)
+	defer nodeA.eng.Close()
+	simStartNodeEngine(t, ctx, nodeB, baseOpts, 1)
+	defer nodeB.eng.Close()
+	simStartNodeEngine(t, ctx, nodeC, baseOpts, 1)
+	defer nodeC.eng.Close()
+
+	dOpts := baseOpts
+	dOpts.stateDir = nodeD.stateDir
+	simStartNodeEngine(t, ctx, nodeD, dOpts, 1)
+	nodeDEp := nodeD.ep
+	_ = nodeD.eng.Close()
+	nodeD.eng = nil
+
+	simLinkPeers(t, ctx, nodeA, nodeB)
+	if err := nodeA.eng.UpsertPeer(ctx, engine.PeerConfig{Cert: nodeC.cert, Endpoints: nodeC.ep}); err != nil {
+		t.Fatalf("UpsertPeer A->C: %v", err)
+	}
+	if err := nodeC.eng.UpsertPeer(ctx, engine.PeerConfig{Cert: nodeA.cert}); err != nil {
+		t.Fatalf("UpsertPeer C->A: %v", err)
+	}
+	if err := nodeA.eng.UpsertPeer(ctx, engine.PeerConfig{Cert: nodeD.cert, Endpoints: nodeDEp}); err != nil {
+		t.Fatalf("UpsertPeer A->D: %v", err)
+	}
+	for _, n := range []*simPeerNode{nodeA, nodeB, nodeC} {
+		if err := n.eng.WaitReady(ctx); err != nil {
+			t.Fatalf("WaitReady: %v", err)
+		}
+	}
+
+	if err := nodeA.eng.InitiateHandshake(ctx, nodeB.id); err != nil {
+		t.Fatalf("InitiateHandshake A->B: %v", err)
+	}
+	if err := nodeA.eng.InitiateHandshake(ctx, nodeC.id); err != nil {
+		t.Fatalf("InitiateHandshake A->C: %v", err)
+	}
+	simWaitPeerSession(t, nodeB.eng, nodeA.id, 3*time.Second)
+	simWaitPeerSession(t, nodeC.eng, nodeA.id, 3*time.Second)
+
+	simSendAndVerifyPacket(t, ctx, simPacketCheck{src: nodeA, dst: nodeB, pkt: simBuildIPv4UDPDF(nodeA.ip4, nodeB.ip4, 30001, 40001, []byte("base-ab"), true), timeout: 10 * time.Second, label: "baseline A->B"})
+	simSendAndVerifyPacket(t, ctx, simPacketCheck{src: nodeA, dst: nodeC, pkt: simBuildIPv4UDPDF(nodeA.ip4, nodeC.ip4, 30002, 40002, []byte("base-ac"), true), timeout: 10 * time.Second, label: "baseline A->C"})
+
+	proxyC.SetBlackhole(true)
+	hsFailBefore := nodeA.eng.Stats().HandshakesFail
+	rtTotal, maxRTT := runHealthyRoundTripsDuringOutage(t, ctx, nodeA, nodeB, nodeC, nodeD)
+	stagingDrops, hsFailDelta := verifyOutageBoundsAndDrops(t, nodeA, nodeC, nodeD, proxyC, hsFailBefore)
+
+	proxyC.SetBlackhole(false)
+	verifyTransientPeerRecoveries(t, ctx, nodeA, nodeC, nodeD, dOpts)
+
 	codelQ := engine.NewCoDelQueue(engine.CoDelCapacity(engine.ProfileDesktop))
 	for i := range 320 {
 		codelQ.Enqueue([]byte{byte(i)})
@@ -941,19 +942,15 @@ func TestSimTransientP2PFailureAndRecovery(t *testing.T) {
 		t.Fatalf("CoDelQueue cap/overflow mismatch: len=%d overflow=%d", codelQ.Len(), codelQ.OverflowDrops())
 	}
 
-	// Confirm Peer B stayed completely healthy throughout.
-	simSendAndVerifyPacket(t, ctx, nodeA, nodeB, simBuildIPv4UDPDF(nodeA.ip4, nodeB.ip4, 39999, 49999, []byte("b-still-healthy"), true), 5*time.Second, "A->B post-recovery")
+	simSendAndVerifyPacket(t, ctx, simPacketCheck{src: nodeA, dst: nodeB, pkt: simBuildIPv4UDPDF(nodeA.ip4, nodeB.ip4, 39999, 49999, []byte("b-still-healthy"), true), timeout: 5 * time.Second, label: "A->B post-recovery"})
 	t.Logf("Scenario 2 PASS: 40/40 healthy A<->B RTTs during C blackhole in %v (max=%v), proxyDropped=%d, D stagingDrops=%d hsFailDelta=%d, both C and D recovered",
-		rtTotal, maxRTT, proxyC.DroppedPackets(), stD.StagingDrops, hsFailDelta)
+		rtTotal, maxRTT, proxyC.DroppedPackets(), stagingDrops, hsFailDelta)
 }
 
 // --- Scenario 3: Path Shrink & Relayed-to-Direct Promotion ---
 
-func TestSimPathShrinkAndRelayedToDirectPromotion(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-
-	// Part 1: Deterministic budget + MSS transition matrix across all 4 path modes.
+func verifyDeterministicPathBudgetMatrix(t *testing.T) {
+	t.Helper()
 	vquicEnabledCfg := l3.PathBudgetConfig{VQUICEnabled: true, TUNMTU: l3.DefaultTUNMTU}
 	vtlsOnlyCfg := l3.PathBudgetConfig{VQUICEnabled: false, TUNMTU: l3.DefaultTUNMTU}
 
@@ -970,102 +967,85 @@ func TestSimPathShrinkAndRelayedToDirectPromotion(t *testing.T) {
 		t.Fatalf("VTLS-only budget=%d want %d", b, l3.DefaultTUNMTU)
 	}
 
-	// Promoted-safe IPv6 segment size: 40B IPv6 + 20B TCP + 1192B MSS = 1252B <= 1261B ceiling.
 	promotedIPv6Seg := 40 + 20 + int(l3.UnshapedMSSIPv6)
 	if promotedIPv6Seg > l3.UnreliableVQUICL3Ceiling || promotedIPv6Seg+l3.EnvelopeOverhead+l3.IVNPProtocol241Overhead > l3.VQUICMaxDatagram {
 		t.Fatalf("promoted IPv6 segment %d B would trigger TCP-over-TCP trap", promotedIPv6Seg)
 	}
+}
 
-	// Part 2: Live IVNP engines verifying all three dynamic path profiles end-to-end:
-	// Phase A: Relayed/VTLS (UnreliableDatagrams=false, Rec=1280 -> promoted-safe E=1252, MSS 1212/1192)
-	// Phase B: Direct Unshaped VQUIC (UnreliableDatagrams=true, Rec=1280 -> E=1252, MSS 1212/1192, 1252B IPv6 segment passes with zero TCP-over-TCP trap)
-	// Phase C: Shaped VQUIC (UnreliableDatagrams=true, Rec=1074 -> E=1046, MSS 1006/986 + local ICMPv4 Frag Needed MTU=1046 on DF IPv4 > 1046B)
-	const meshID = "sim-path-mesh"
-	const netID uint32 = 143
-	ca := newSimCA(t, meshID, sign.SuiteMLDSA87Ed448, sign.SuiteMLDSA87Ed448)
-	policy := simAllowAllPolicy(t)
-	partSecret := []byte("sim-path-partition-secret")
+func simWaitPathBudget(t *testing.T, eng *engine.Engine, peerID [16]byte, wantBudget int, wantUnreliable bool, wantRec int) engine.PeerStats {
+	t.Helper()
+	dl := time.Now().Add(5 * time.Second)
+	for time.Now().Before(dl) {
+		st, ok := eng.PeerStats(peerID)
+		if ok && st.Path.EffectiveBudget == wantBudget &&
+			st.Path.Route.UnreliableDatagrams == wantUnreliable &&
+			st.Path.Route.RecommendedPayload == wantRec {
+			return st
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	st, _ := eng.PeerStats(peerID)
+	t.Fatalf("PeerStats mismatch: got budget=%d unreliable=%v rec=%d, want budget=%d unreliable=%v rec=%d",
+		st.Path.EffectiveBudget, st.Path.Route.UnreliableDatagrams, st.Path.Route.RecommendedPayload,
+		wantBudget, wantUnreliable, wantRec)
+	return st
+}
 
-	ulaPrefix, err := ipam.DeriveULAPrefix(ca.rootPub, []byte(meshID))
+func verifyTCPSYNClampedMSS(t *testing.T, ctx context.Context, src, dst *simPeerNode, syn []byte, wantMSS uint16) {
+	t.Helper()
+	if err := src.dev.InjectOutbound(ctx, syn); err != nil {
+		t.Fatal(err)
+	}
+	got, err := dst.dev.ReceiveInbound(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ipA4 := netip.MustParseAddr("10.240.3.10")
-	ipBRel4 := netip.MustParseAddr("10.240.3.20")
-	ipBDir4 := netip.MustParseAddr("10.240.3.21")
-	ipAShp4 := netip.MustParseAddr("10.240.3.30")
-	ipCShp4 := netip.MustParseAddr("10.240.3.31")
+	if mss, ok := simExtractTCPMSS(t, got); !ok || mss != wantMSS {
+		t.Fatalf("clamped MSS = (%d, %v), want (%d, true)", mss, ok, wantMSS)
+	}
+}
 
-	ipA6 := netip.AddrFrom16(ulaPrefix.Addr().As16()).Next()
-	ipBRel6 := ipA6.Next()
-	ipBDir6 := ipBRel6.Next()
-	ipAShp6 := ipBDir6.Next()
-	ipCShp6 := ipAShp6.Next()
-	mountedCIDRs := []netip.Prefix{netip.MustParsePrefix("10.240.0.0/16"), ulaPrefix}
+func verifyRelayedAndUnshapedPhases(
+	t *testing.T,
+	ctx context.Context,
+	ca *simCA,
+	policy *acl.CompiledPolicy,
+	mountedCIDRs []netip.Prefix,
+	ipA6 netip.Addr,
+) (engine.PeerStats, engine.PeerStats) {
+	t.Helper()
+	const meshID = "sim-path-mesh"
+	const netID uint32 = 143
+	partSecret := []byte("sim-path-partition-secret")
 
-	var idA, idBRel, idBDir, idAShp, idCShp [16]byte
-	idA[15] = 0x11
-	idBRel[15] = 0x21
-	idBDir[15] = 0x22
-	idAShp[15] = 0x31
-	idCShp[15] = 0x32
-
-	nodeA := simCreateNodeIdentity(t, ca, idA, ipA4, ipA6, []string{"tag:mesh"}, 10)
-	nodeBRel := simCreateNodeIdentity(t, ca, idBRel, ipBRel4, ipBRel6, []string{"tag:mesh"}, 20)
-	nodeBDir := simCreateNodeIdentity(t, ca, idBDir, ipBDir4, ipBDir6, []string{"tag:mesh"}, 21)
-	nodeAShp := simCreateNodeIdentity(t, ca, idAShp, ipAShp4, ipAShp6, []string{"tag:mesh"}, 30)
-	nodeCShp := simCreateNodeIdentity(t, ca, idCShp, ipCShp4, ipCShp6, []string{"tag:mesh"}, 31)
+	var idA, idBRel, idBDir [16]byte
+	idA[15], idBRel[15], idBDir[15] = 0x11, 0x21, 0x22
+	nodeA := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: idA, ip4: netip.MustParseAddr("10.240.3.10"), ip6: ipA6, tags: []string{"tag:mesh"}, serial: 10})
+	nodeBRel := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: idBRel, ip4: netip.MustParseAddr("10.240.3.20"), ip6: ipA6.Next(), tags: []string{"tag:mesh"}, serial: 20})
+	nodeBDir := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: idBDir, ip4: netip.MustParseAddr("10.240.3.21"), ip6: ipA6.Next().Next(), tags: []string{"tag:mesh"}, serial: 21})
 	defer nodeA.destID.ReleaseSensitive()
 	defer nodeBRel.destID.ReleaseSensitive()
 	defer nodeBDir.destID.ReleaseSensitive()
-	defer nodeAShp.destID.ReleaseSensitive()
-	defer nodeCShp.destID.ReleaseSensitive()
 
-	// Node A supports both Unshaped VQUIC and VTLS.
-	simStartNodeEngine(t, ctx, nodeA, simEngineOpts{
-		meshID:               meshID,
-		netID:                netID,
-		partSecret:           partSecret,
-		mode:                 engine.ModeDirectZeroHop,
-		isRelay:              true,
-		enableVQUIC:          true,
-		enableVTLS:           true,
-		disableRecordPadding: true,
-		mountedCIDRs:         mountedCIDRs,
-		policy:               policy,
-		ca:                   ca,
-	}, 1)
+	base := simEngineOpts{
+		meshID: meshID, netID: netID, partSecret: partSecret,
+		mode: engine.ModeDirectZeroHop, isRelay: true,
+		mountedCIDRs: mountedCIDRs, policy: policy, ca: ca,
+	}
+	optsA := base
+	optsA.enableVQUIC, optsA.enableVTLS, optsA.disableRecordPadding = true, true, true
+	simStartNodeEngine(t, ctx, nodeA, optsA, 1)
 	defer nodeA.eng.Close()
 
-	// Peer BRel: VTLS-only (UnreliableDatagrams=false, Rec=1280).
-	simStartNodeEngine(t, ctx, nodeBRel, simEngineOpts{
-		meshID:       meshID,
-		netID:        netID,
-		partSecret:   partSecret,
-		mode:         engine.ModeDirectZeroHop,
-		isRelay:      true,
-		enableVQUIC:  false,
-		enableVTLS:   true,
-		mountedCIDRs: mountedCIDRs,
-		policy:       policy,
-		ca:           ca,
-	}, 1)
+	optsRel := base
+	optsRel.enableVTLS = true
+	simStartNodeEngine(t, ctx, nodeBRel, optsRel, 1)
 	defer nodeBRel.eng.Close()
 
-	// Peer BDir: Direct Unshaped VQUIC (UnreliableDatagrams=true, Rec=1280).
-	simStartNodeEngine(t, ctx, nodeBDir, simEngineOpts{
-		meshID:               meshID,
-		netID:                netID,
-		partSecret:           partSecret,
-		mode:                 engine.ModeDirectZeroHop,
-		isRelay:              true,
-		enableVQUIC:          true,
-		enableVTLS:           false,
-		disableRecordPadding: true,
-		mountedCIDRs:         mountedCIDRs,
-		policy:               policy,
-		ca:                   ca,
-	}, 1)
+	optsDir := base
+	optsDir.enableVQUIC, optsDir.disableRecordPadding = true, true
+	simStartNodeEngine(t, ctx, nodeBDir, optsDir, 1)
 	defer nodeBDir.eng.Close()
 
 	simLinkPeers(t, ctx, nodeA, nodeBRel)
@@ -1076,152 +1056,86 @@ func TestSimPathShrinkAndRelayedToDirectPromotion(t *testing.T) {
 		}
 	}
 
-	waitBudget := func(eng *engine.Engine, peerID [16]byte, wantBudget int, wantUnreliable bool, wantRec int) engine.PeerStats {
-		dl := time.Now().Add(5 * time.Second)
-		for time.Now().Before(dl) {
-			st, ok := eng.PeerStats(peerID)
-			if ok && st.Path.EffectiveBudget == wantBudget &&
-				st.Path.Route.UnreliableDatagrams == wantUnreliable &&
-				st.Path.Route.RecommendedPayload == wantRec {
-				return st
-			}
-			time.Sleep(25 * time.Millisecond)
-		}
-		st, _ := eng.PeerStats(peerID)
-		t.Fatalf("PeerStats mismatch: got budget=%d unreliable=%v rec=%d, want budget=%d unreliable=%v rec=%d",
-			st.Path.EffectiveBudget, st.Path.Route.UnreliableDatagrams, st.Path.Route.RecommendedPayload,
-			wantBudget, wantUnreliable, wantRec)
-		return st
-	}
-
-	// Phase A: Relayed/VTLS path -> promoted-safe E=1252, MSS 1212 (IPv4) / 1192 (IPv6 inserted).
+	// Phase A: Relayed/VTLS path -> promoted-safe E=1252, MSS 1212/1192.
 	if err := nodeA.eng.InitiateHandshake(ctx, nodeBRel.id); err != nil {
 		t.Fatalf("Phase A handshake: %v", err)
 	}
-	simSendAndVerifyPacket(t, ctx, nodeA, nodeBRel, simBuildIPv4UDPDF(ipA4, ipBRel4, 50001, 50001, []byte("phase-a"), true), 10*time.Second, "Phase A warmup")
-	stPhaseA := waitBudget(nodeA.eng, nodeBRel.id, l3.UnshapedVQUICBudget, false, l3.UnshapedRecommended)
+	simSendAndVerifyPacket(t, ctx, simPacketCheck{
+		src: nodeA, dst: nodeBRel, pkt: simBuildIPv4UDPDF(nodeA.ip4, nodeBRel.ip4, 50001, 50001, []byte("phase-a"), true),
+		timeout: 10 * time.Second, label: "Phase A warmup",
+	})
+	stPhaseA := simWaitPathBudget(t, nodeA.eng, nodeBRel.id, l3.UnshapedVQUICBudget, false, l3.UnshapedRecommended)
+	verifyTCPSYNClampedMSS(t, ctx, nodeA, nodeBRel, buildTestTCPSYN(testTCPSYNSpec{ipv6: false, src: nodeA.ip4, dst: nodeBRel.ip4, sport: 51001, mss: 1460, includeMSS: true}), l3.UnshapedMSSIPv4)
+	verifyTCPSYNClampedMSS(t, ctx, nodeA, nodeBRel, buildTestTCPSYN(testTCPSYNSpec{ipv6: true, src: nodeA.ip6, dst: nodeBRel.ip6, sport: 51002, mss: 0, includeMSS: false}), l3.UnshapedMSSIPv6)
 
-	syn4A := buildTestTCPSYN(false, ipA4, ipBRel4, 51001, 443, 1460, true)
-	if err := nodeA.dev.InjectOutbound(ctx, syn4A); err != nil {
-		t.Fatal(err)
-	}
-	gotSyn4A, err := nodeBRel.dev.ReceiveInbound(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mss4, ok := simExtractTCPMSS(t, gotSyn4A); !ok || mss4 != l3.UnshapedMSSIPv4 {
-		t.Fatalf("Phase A IPv4 MSS = (%d, %v), want (%d, true)", mss4, ok, l3.UnshapedMSSIPv4)
-	}
-
-	syn6A := buildTestTCPSYN(true, ipA6, ipBRel6, 51002, 443, 0, false)
-	if err := nodeA.dev.InjectOutbound(ctx, syn6A); err != nil {
-		t.Fatal(err)
-	}
-	gotSyn6A, err := nodeBRel.dev.ReceiveInbound(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mss6, ok := simExtractTCPMSS(t, gotSyn6A); !ok || mss6 != l3.UnshapedMSSIPv6 {
-		t.Fatalf("Phase A IPv6 inserted MSS = (%d, %v), want (%d, true)", mss6, ok, l3.UnshapedMSSIPv6)
-	}
-
-	// Phase B: Direct Unshaped VQUIC (UnreliableDatagrams=true, Rec=1280 -> E=1252).
-	// Deliver a 1252-byte IPv6 packet (the exact max segment size for MSS=1192 negotiated while Relayed)
-	// proving zero IPv6 TCP-over-TCP trap on Relayed -> Direct VQUIC promotion!
+	// Phase B: Direct Unshaped VQUIC (E=1252, 1252B IPv6 segment passes cleanly).
 	if err := nodeA.eng.InitiateHandshake(ctx, nodeBDir.id); err != nil {
 		t.Fatalf("Phase B handshake: %v", err)
 	}
-	promotedV6Pkt := buildTestIPv6UDP(ipA6, ipBDir6, 52001, 443, bytes.Repeat([]byte{0xAB}, l3.UnshapedVQUICBudget-40-8))
+	promotedV6Pkt := buildTestIPv6UDP(nodeA.ip6, nodeBDir.ip6, 52001, 443, bytes.Repeat([]byte{0xAB}, l3.UnshapedVQUICBudget-40-8))
 	if len(promotedV6Pkt) != l3.UnshapedVQUICBudget {
 		t.Fatalf("promoted IPv6 packet len=%d want %d", len(promotedV6Pkt), l3.UnshapedVQUICBudget)
 	}
-	simSendAndVerifyPacket(t, ctx, nodeA, nodeBDir, promotedV6Pkt, 10*time.Second, "Phase B promoted 1252B IPv6 over Unshaped VQUIC")
-	stPhaseB := waitBudget(nodeA.eng, nodeBDir.id, l3.UnshapedVQUICBudget, true, l3.UnshapedRecommended)
+	simSendAndVerifyPacket(t, ctx, simPacketCheck{
+		src: nodeA, dst: nodeBDir, pkt: promotedV6Pkt,
+		timeout: 10 * time.Second, label: "Phase B promoted 1252B IPv6 over Unshaped VQUIC",
+	})
+	stPhaseB := simWaitPathBudget(t, nodeA.eng, nodeBDir.id, l3.UnshapedVQUICBudget, true, l3.UnshapedRecommended)
+	verifyTCPSYNClampedMSS(t, ctx, nodeA, nodeBDir, buildTestTCPSYN(testTCPSYNSpec{ipv6: false, src: nodeA.ip4, dst: nodeBDir.ip4, sport: 52101, mss: 1460, includeMSS: true}), l3.UnshapedMSSIPv4)
 
-	syn4B := buildTestTCPSYN(false, ipA4, ipBDir4, 52101, 443, 1460, true)
-	if err := nodeA.dev.InjectOutbound(ctx, syn4B); err != nil {
-		t.Fatal(err)
-	}
-	gotSyn4B, err := nodeBDir.dev.ReceiveInbound(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mss4, ok := simExtractTCPMSS(t, gotSyn4B); !ok || mss4 != l3.UnshapedMSSIPv4 {
-		t.Fatalf("Phase B Unshaped VQUIC IPv4 MSS = (%d, %v), want (%d, true)", mss4, ok, l3.UnshapedMSSIPv4)
-	}
+	return stPhaseA, stPhaseB
+}
 
-	// Phase C: Shaped VQUIC (UnreliableDatagrams=true, Rec=1074 -> E=1046):
-	// Verify MSS clamps to 1006/986 AND oversized DF IPv4 (1200 B) triggers local
-	// ICMPv4 Fragmentation Needed (MTU=1046) synthesis, while 1200 B Nested QUIC IPv6 still passes!
-	simStartNodeEngine(t, ctx, nodeAShp, simEngineOpts{
-		meshID:               meshID,
-		netID:                netID + 1,
-		partSecret:           partSecret,
-		mode:                 engine.ModeDirectZeroHop,
-		isRelay:              true,
-		enableVQUIC:          true,
-		enableVTLS:           false,
-		disableRecordPadding: false,
-		mountedCIDRs:         mountedCIDRs,
-		policy:               policy,
-		ca:                   ca,
-	}, 1)
+func verifyShapedVQUICPathPhase(
+	t *testing.T,
+	ctx context.Context,
+	ca *simCA,
+	policy *acl.CompiledPolicy,
+	mountedCIDRs []netip.Prefix,
+	ipAShp6 netip.Addr,
+) engine.PeerStats {
+	t.Helper()
+	const meshID = "sim-path-mesh"
+	const netID uint32 = 144
+	partSecret := []byte("sim-path-partition-secret")
+
+	var idAShp, idCShp [16]byte
+	idAShp[15], idCShp[15] = 0x31, 0x32
+	nodeAShp := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: idAShp, ip4: netip.MustParseAddr("10.240.3.30"), ip6: ipAShp6, tags: []string{"tag:mesh"}, serial: 30})
+	nodeCShp := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: idCShp, ip4: netip.MustParseAddr("10.240.3.31"), ip6: ipAShp6.Next(), tags: []string{"tag:mesh"}, serial: 31})
+	defer nodeAShp.destID.ReleaseSensitive()
+	defer nodeCShp.destID.ReleaseSensitive()
+
+	shpOpts := simEngineOpts{
+		meshID: meshID, netID: netID, partSecret: partSecret,
+		mode: engine.ModeDirectZeroHop, isRelay: true,
+		enableVQUIC: true, enableVTLS: false, disableRecordPadding: false,
+		mountedCIDRs: mountedCIDRs, policy: policy, ca: ca,
+	}
+	simStartNodeEngine(t, ctx, nodeAShp, shpOpts, 1)
 	defer nodeAShp.eng.Close()
-
-	simStartNodeEngine(t, ctx, nodeCShp, simEngineOpts{
-		meshID:               meshID,
-		netID:                netID + 1,
-		partSecret:           partSecret,
-		mode:                 engine.ModeDirectZeroHop,
-		isRelay:              true,
-		enableVQUIC:          true,
-		enableVTLS:           false,
-		disableRecordPadding: false,
-		mountedCIDRs:         mountedCIDRs,
-		policy:               policy,
-		ca:                   ca,
-	}, 1)
+	simStartNodeEngine(t, ctx, nodeCShp, shpOpts, 1)
 	defer nodeCShp.eng.Close()
 
 	simLinkPeers(t, ctx, nodeAShp, nodeCShp)
-	if err := nodeAShp.eng.WaitReady(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := nodeCShp.eng.WaitReady(ctx); err != nil {
-		t.Fatal(err)
+	for _, n := range []*simPeerNode{nodeAShp, nodeCShp} {
+		if err := n.eng.WaitReady(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := nodeAShp.eng.InitiateHandshake(ctx, nodeCShp.id); err != nil {
 		t.Fatalf("Phase C handshake: %v", err)
 	}
-	simSendAndVerifyPacket(t, ctx, nodeAShp, nodeCShp, simBuildIPv4UDPDF(ipAShp4, ipCShp4, 53001, 53001, []byte("phase-c"), true), 10*time.Second, "Phase C warmup")
-	stPhaseC := waitBudget(nodeAShp.eng, nodeCShp.id, l3.ShapedVQUICBudget, true, l3.ShapedVQUICRecommended)
+	simSendAndVerifyPacket(t, ctx, simPacketCheck{
+		src: nodeAShp, dst: nodeCShp, pkt: simBuildIPv4UDPDF(nodeAShp.ip4, nodeCShp.ip4, 53001, 53001, []byte("phase-c"), true),
+		timeout: 10 * time.Second, label: "Phase C warmup",
+	})
+	stPhaseC := simWaitPathBudget(t, nodeAShp.eng, nodeCShp.id, l3.ShapedVQUICBudget, true, l3.ShapedVQUICRecommended)
+	verifyTCPSYNClampedMSS(t, ctx, nodeAShp, nodeCShp, buildTestTCPSYN(testTCPSYNSpec{ipv6: false, src: nodeAShp.ip4, dst: nodeCShp.ip4, sport: 53101, mss: 1460, includeMSS: true}), l3.ShapedMSSIPv4)
+	verifyTCPSYNClampedMSS(t, ctx, nodeAShp, nodeCShp, buildTestTCPSYN(testTCPSYNSpec{ipv6: true, src: nodeAShp.ip6, dst: nodeCShp.ip6, sport: 53102, mss: 0, includeMSS: false}), l3.ShapedMSSIPv6)
 
-	syn4C := buildTestTCPSYN(false, ipAShp4, ipCShp4, 53101, 443, 1460, true)
-	if err := nodeAShp.dev.InjectOutbound(ctx, syn4C); err != nil {
-		t.Fatal(err)
-	}
-	gotSyn4C, err := nodeCShp.dev.ReceiveInbound(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mss4, ok := simExtractTCPMSS(t, gotSyn4C); !ok || mss4 != l3.ShapedMSSIPv4 {
-		t.Fatalf("Phase C Shaped IPv4 MSS = (%d, %v), want (%d, true)", mss4, ok, l3.ShapedMSSIPv4)
-	}
-
-	syn6C := buildTestTCPSYN(true, ipAShp6, ipCShp6, 53102, 443, 0, false)
-	if err := nodeAShp.dev.InjectOutbound(ctx, syn6C); err != nil {
-		t.Fatal(err)
-	}
-	gotSyn6C, err := nodeCShp.dev.ReceiveInbound(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mss6, ok := simExtractTCPMSS(t, gotSyn6C); !ok || mss6 != l3.ShapedMSSIPv6 {
-		t.Fatalf("Phase C Shaped IPv6 MSS = (%d, %v), want (%d, true)", mss6, ok, l3.ShapedMSSIPv6)
-	}
-
-	// Mid-flow shrink (1252 -> 1046): 1200 B DF IPv4 triggers local ICMPv4 Frag Needed MTU=1046!
-	oversizedDF := simBuildIPv4UDPDF(ipAShp4, ipCShp4, 53200, 9000, bytes.Repeat([]byte{0x77}, 1172), true)
+	// Mid-flow shrink (1252 -> 1046): 1200 B DF IPv4 triggers local ICMPv4 Frag Needed MTU=1046.
+	oversizedDF := simBuildIPv4UDPDF(nodeAShp.ip4, nodeCShp.ip4, 53200, 9000, bytes.Repeat([]byte{0x77}, 1172), true)
 	if err := nodeAShp.dev.InjectOutbound(ctx, oversizedDF); err != nil {
 		t.Fatal(err)
 	}
@@ -1242,9 +1156,33 @@ func TestSimPathShrinkAndRelayedToDirectPromotion(t *testing.T) {
 		t.Fatal("expected ICMPFragSynth > 0")
 	}
 
-	// 1200 B Nested QUIC IPv6 (1248 B <= 1261 B) still passes over Shaped VQUIC.
-	quicV6 := buildTestIPv6UDP(ipAShp6, ipCShp6, 53300, 443, bytes.Repeat([]byte{0xC3}, 1200))
-	simSendAndVerifyPacket(t, ctx, nodeAShp, nodeCShp, quicV6, 10*time.Second, "Phase C 1200B Nested QUIC IPv6 over Shaped VQUIC")
+	quicV6 := buildTestIPv6UDP(nodeAShp.ip6, nodeCShp.ip6, 53300, 443, bytes.Repeat([]byte{0xC3}, 1200))
+	simSendAndVerifyPacket(t, ctx, simPacketCheck{
+		src: nodeAShp, dst: nodeCShp, pkt: quicV6,
+		timeout: 10 * time.Second, label: "Phase C 1200B Nested QUIC IPv6 over Shaped VQUIC",
+	})
+	return stPhaseC
+}
+
+func TestSimPathShrinkAndRelayedToDirectPromotion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	verifyDeterministicPathBudgetMatrix(t)
+
+	const meshID = "sim-path-mesh"
+	ca := newSimCA(t, meshID, sign.SuiteMLDSA87Ed448)
+	policy := simAllowAllPolicy(t)
+	ulaPrefix, err := ipam.DeriveULAPrefix(ca.rootPub, []byte(meshID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ipA6 := netip.AddrFrom16(ulaPrefix.Addr().As16()).Next()
+	ipAShp6 := ipA6.Next().Next().Next()
+	mountedCIDRs := []netip.Prefix{netip.MustParsePrefix("10.240.0.0/16"), ulaPrefix}
+
+	stPhaseA, stPhaseB := verifyRelayedAndUnshapedPhases(t, ctx, ca, policy, mountedCIDRs, ipA6)
+	stPhaseC := verifyShapedVQUICPathPhase(t, ctx, ca, policy, mountedCIDRs, ipAShp6)
 
 	t.Logf("Scenario 3 PASS: Relayed(unrel=%v,E=%d)->UnshapedVQUIC(unrel=%v,E=%d)->ShapedVQUIC(unrel=%v,E=%d), MSS 1212/1192->1006/986, ICMPv4 FragNeeded MTU=%d",
 		stPhaseA.Path.Route.UnreliableDatagrams, stPhaseA.Path.EffectiveBudget,
@@ -1255,14 +1193,17 @@ func TestSimPathShrinkAndRelayedToDirectPromotion(t *testing.T) {
 
 // --- Scenario 4: Transient Control-Plane Outage, Multi-Homing Failover & Out-of-Band CRL Gossip ---
 
-func simDeriveCtrlMasterSecret(
-	meshID string,
-	sessionID [controlcrypto.SessionIDSize]byte,
-	kemSuiteID uint16,
-	aeadSuiteID uint16,
-	clientNonce []byte,
-	ssC, ssPQ []byte,
-) []byte {
+type simCtrlSecretInput struct {
+	meshID      string
+	sessionID   [controlcrypto.SessionIDSize]byte
+	kemSuiteID  uint16
+	aeadSuiteID uint16
+	clientNonce []byte
+	ssC         []byte
+	ssPQ        []byte
+}
+
+func simDeriveCtrlMasterSecret(in simCtrlSecretInput) []byte {
 	writeLen := func(w io.Writer, b []byte) {
 		var lb [4]byte
 		binary.BigEndian.PutUint32(lb[:], uint32(len(b)))
@@ -1272,17 +1213,17 @@ func simDeriveCtrlMasterSecret(
 	h := sha512.New()
 	h.Write([]byte("ivmesh-ctrl-chain-v1"))
 	var b [4]byte
-	binary.BigEndian.PutUint32(b[:], uint32(len(meshID)))
+	binary.BigEndian.PutUint32(b[:], uint32(len(in.meshID)))
 	h.Write(b[:])
-	h.Write([]byte(meshID))
-	h.Write(sessionID[:])
-	binary.BigEndian.PutUint16(b[:2], kemSuiteID)
+	h.Write([]byte(in.meshID))
+	h.Write(in.sessionID[:])
+	binary.BigEndian.PutUint16(b[:2], in.kemSuiteID)
 	h.Write(b[:2])
-	binary.BigEndian.PutUint16(b[:2], aeadSuiteID)
+	binary.BigEndian.PutUint16(b[:2], in.aeadSuiteID)
 	h.Write(b[:2])
-	h.Write(clientNonce)
-	writeLen(h, ssC)
-	writeLen(h, ssPQ)
+	h.Write(in.clientNonce)
+	writeLen(h, in.ssC)
+	writeLen(h, in.ssPQ)
 	return h.Sum(nil)
 }
 
@@ -1426,15 +1367,15 @@ func (ct *simControlTrust) signProtoNodeCert(t *testing.T, meshID string, nodeID
 	}
 }
 
-func simControlHandshakeNode(
-	t *testing.T,
-	ctx context.Context,
-	baseURL string,
-	meshID string,
-	signedNodeCert *v1alpha1.SignedNodeCert,
-	nodePriv []byte,
-	repPub []byte,
-) *controlcrypto.Session {
+type simCtrlHandshakeInput struct {
+	baseURL        string
+	meshID         string
+	signedNodeCert *v1alpha1.SignedNodeCert
+	nodePriv       []byte
+	repPub         []byte
+}
+
+func simControlHandshakeNode(t *testing.T, ctx context.Context, in simCtrlHandshakeInput) *controlcrypto.Session {
 	t.Helper()
 	k := kem.Default()
 	s := sign.Default()
@@ -1444,7 +1385,7 @@ func simControlHandshakeNode(
 	}
 	nonce := make([]byte, 32)
 	_, _ = rand.Read(nonce)
-	cSig, err := s.Sign(rand.Reader, nodePriv, simCtrlClientSignBytes(meshID, nonce, eKP.PubClassical, eKP.PubPQ))
+	cSig, err := s.Sign(rand.Reader, in.nodePriv, simCtrlClientSignBytes(in.meshID, nonce, eKP.PubClassical, eKP.PubPQ))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1452,23 +1393,23 @@ func simControlHandshakeNode(
 	codecOpt := connect.WithCodec(v1alpha1.VTProtoCodec{})
 	hsClient := connect.NewClient[v1alpha1.ControlHandshakeRequest, v1alpha1.ControlHandshakeResponse](
 		http.DefaultClient,
-		baseURL+v1alpha1.ProcedureControlAuthHandshake,
+		in.baseURL+v1alpha1.ProcedureControlAuthHandshake,
 		codecOpt,
 	)
 	resp, err := hsClient.CallUnary(ctx, connect.NewRequest(&v1alpha1.ControlHandshakeRequest{
 		ProtocolVersion:   v1alpha1.ProtocolVersion,
 		AuthMode:          v1alpha1.ControlAuthMode_CONTROL_AUTH_MODE_NODE,
-		MeshId:            meshID,
+		MeshId:            in.meshID,
 		KemSuiteId:        uint32(k.ID()),
 		OfferedAeads:      []uint32{uint32(v1alpha1.AEADSuiteAES256GCM)},
 		EphemPubClassical: eKP.PubClassical,
 		EphemPubPq:        eKP.PubPQ,
 		ClientNonce:       nonce,
-		NodeCert:          signedNodeCert.CloneVT(),
+		NodeCert:          in.signedNodeCert.CloneVT(),
 		ClientSignature:   cSig,
 	}))
 	if err != nil {
-		t.Fatalf("ControlAuthService.Handshake(%s): %v", baseURL, err)
+		t.Fatalf("ControlAuthService.Handshake(%s): %v", in.baseURL, err)
 	}
 
 	ssC, ssPQ, err := k.DecapsulateSplit(eKP.PrivClassical, eKP.PrivPQ, resp.Msg.CiphertextClassical, resp.Msg.CiphertextPq)
@@ -1477,7 +1418,15 @@ func simControlHandshakeNode(
 	}
 	var sid [controlcrypto.SessionIDSize]byte
 	copy(sid[:], resp.Msg.SessionId)
-	ms := simDeriveCtrlMasterSecret(meshID, sid, k.ID(), uint16(resp.Msg.SelectedAead), nonce, ssC, ssPQ)
+	ms := simDeriveCtrlMasterSecret(simCtrlSecretInput{
+		meshID:      in.meshID,
+		sessionID:   sid,
+		kemSuiteID:  k.ID(),
+		aeadSuiteID: uint16(resp.Msg.SelectedAead),
+		clientNonce: nonce,
+		ssC:         ssC,
+		ssPQ:        ssPQ,
+	})
 
 	mac := hmac.New(sha512.New, ms)
 	mac.Write([]byte("ivmesh-ctrl-confirm-v1"))
@@ -1486,7 +1435,7 @@ func simControlHandshakeNode(
 	if !bytes.Equal(mac.Sum(nil)[:32], resp.Msg.Confirm) {
 		t.Fatal("control handshake confirm MAC mismatch")
 	}
-	if !s.Verify(repPub, simCtrlReplicaSignBytes(meshID, sid, nonce, resp.Msg.CiphertextClassical, resp.Msg.CiphertextPq), resp.Msg.ReplicaSignature) {
+	if !s.Verify(in.repPub, simCtrlReplicaSignBytes(in.meshID, sid, nonce, resp.Msg.CiphertextClassical, resp.Msg.CiphertextPq), resp.Msg.ReplicaSignature) {
 		t.Fatal("control replica signature verify failed")
 	}
 
@@ -1559,11 +1508,12 @@ func simSeedControlSM(t *testing.T, meshID string, trust *simControlTrust, nodeI
 	return sm, submitFn
 }
 
+const simCtrlMeshID = "sim-ctrl-mesh"
+
 func simOpenSyncStreamFirstDelta(
 	ctx context.Context,
 	baseURL string,
 	sess *controlcrypto.Session,
-	meshID string,
 	nodeID []byte,
 ) (*v1alpha1.MeshDelta, error) {
 	codecOpt := connect.WithCodec(v1alpha1.VTProtoCodec{})
@@ -1572,7 +1522,7 @@ func simOpenSyncStreamFirstDelta(
 		baseURL+v1alpha1.ProcedureControlSyncStream,
 		codecOpt,
 	)
-	subReqBytes, err := (&v1alpha1.SyncStreamRequest{MeshId: meshID, NodeId: nodeID}).MarshalVT()
+	subReqBytes, err := (&v1alpha1.SyncStreamRequest{MeshId: simCtrlMeshID, NodeId: nodeID}).MarshalVT()
 	if err != nil {
 		return nil, err
 	}
@@ -1619,41 +1569,251 @@ func simOpenSyncStreamFirstDelta(
 	return &delta, nil
 }
 
+type simCtrlPair struct {
+	trust             *simControlTrust
+	signedProtoCertA  *v1alpha1.SignedNodeCert
+	ctrl1             *ctrlserver.ControlServer
+	ctrl2             *ctrlserver.ControlServer
+	ts1               *httptest.Server
+	ts2               *httptest.Server
+	freshStandby      *statemachine.StandbyFreshness
+	standbyCommitGap  atomic.Uint64
+	standbyFaultLevel atomic.Uint64
+}
+
+func newSimCtrlPair(t *testing.T, nodeA *simPeerNode) *simCtrlPair {
+	t.Helper()
+	p := &simCtrlPair{}
+	p.trust = newSimControlTrust(t, simCtrlMeshID)
+	p.signedProtoCertA = p.trust.signProtoNodeCert(t, simCtrlMeshID, nodeA.id[:], nodeA.pub, 10)
+	s := sign.Default()
+
+	sm1, submit1 := simSeedControlSM(t, simCtrlMeshID, p.trust, nodeA.id[:], nodeA.pub)
+	t.Cleanup(func() { sm1.Close() })
+	sm2, submit2 := simSeedControlSM(t, simCtrlMeshID, p.trust, nodeA.id[:], nodeA.pub)
+	t.Cleanup(func() { sm2.Close() })
+
+	freshPrimary := statemachine.NewStandbyFreshness(5*time.Second, 64)
+	freshPrimary.ObservePrimaryFrame()
+	var err error
+	p.ctrl1, err = ctrlserver.NewControlServer(ctrlserver.Config{
+		StateMachine: sm1,
+		Submit:       submit1,
+		Freshness:    freshPrimary,
+		ReplicaSnapshot: func() replication.ReplicaSnapshot {
+			return replication.ReplicaSnapshot{Status: replication.StatusNormal}
+		},
+		ReplicaMetrics: func() replication.ReplicaMetricSnapshot {
+			return replication.ReplicaMetricSnapshot{FaultDetectorLevel: 0}
+		},
+		IsPrimary:          func() bool { return true },
+		ReplicaSignSuiteID: s.ID(),
+		ReplicaSignPrivKey: p.trust.repPrivs[0],
+		SessionTTL:         2 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.ctrl1.CloseSessions() })
+
+	p.freshStandby = statemachine.NewStandbyFreshness(150*time.Millisecond, 16)
+	p.freshStandby.ObservePrimaryFrame()
+	p.ctrl2, err = ctrlserver.NewControlServer(ctrlserver.Config{
+		StateMachine: sm2,
+		Submit:       submit2,
+		Freshness:    p.freshStandby,
+		ReplicaSnapshot: func() replication.ReplicaSnapshot {
+			return replication.ReplicaSnapshot{
+				Status:    replication.StatusNormal,
+				CommitMin: 10,
+				CommitMax: protocol.Op(10 + p.standbyCommitGap.Load()),
+			}
+		},
+		ReplicaMetrics: func() replication.ReplicaMetricSnapshot {
+			return replication.ReplicaMetricSnapshot{FaultDetectorLevel: p.standbyFaultLevel.Load()}
+		},
+		IsPrimary:          func() bool { return false },
+		ReplicaSignSuiteID: s.ID(),
+		ReplicaSignPrivKey: p.trust.repPrivs[1],
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.ctrl2.CloseSessions() })
+
+	p.ts1 = httptest.NewServer(p.ctrl1.Handler())
+	p.ts2 = httptest.NewServer(p.ctrl2.Handler())
+	t.Cleanup(func() {
+		p.ts1.Close()
+		p.ts2.Close()
+	})
+	return p
+}
+
+func verifyControlFailoverAndFreshness(t *testing.T, ctx context.Context, cp *simCtrlPair, nodeA, nodeB, nodeC *simPeerNode) {
+	t.Helper()
+	// 1. Connect to Primary ctrl1 and receive encrypted MeshDelta.
+	hsStart := time.Now()
+	sess1 := simControlHandshakeNode(t, ctx, simCtrlHandshakeInput{
+		baseURL: cp.ts1.URL, meshID: simCtrlMeshID, signedNodeCert: cp.signedProtoCertA,
+		nodePriv: nodeA.priv, repPub: cp.trust.repPubs[0],
+	})
+	sctx1, scancel1 := context.WithTimeout(ctx, 3*time.Second)
+	delta1, err := simOpenSyncStreamFirstDelta(sctx1, cp.ts1.URL, sess1, nodeA.id[:])
+	scancel1()
+	if err != nil || !delta1.FullResync || len(delta1.NodesAdded) != 1 {
+		t.Fatalf("primary SyncStream failed: err=%v delta=%+v", err, delta1)
+	}
+
+	if rem := time.Until(hsStart.Add(2200 * time.Millisecond)); rem > 0 {
+		time.Sleep(rem)
+	}
+	sctxExp, scancelExp := context.WithTimeout(ctx, 2*time.Second)
+	_, expErr := simOpenSyncStreamFirstDelta(sctxExp, cp.ts1.URL, sess1, nodeA.id[:])
+	scancelExp()
+	if expErr == nil || connect.CodeOf(expErr) != connect.CodeUnauthenticated || !bytes.Contains([]byte(expErr.Error()), []byte(controlcrypto.ErrControlSessionExpired.Error())) {
+		t.Fatalf("expected ErrControlSessionExpired on expired session, got: %v", expErr)
+	}
+
+	// 2. Kill Primary control endpoint completely and verify data-plane continuity.
+	cp.ts1.Close()
+	cp.ctrl1.CloseSessions()
+	simSendAndVerifyPacket(t, ctx, simPacketCheck{src: nodeA, dst: nodeB, pkt: simBuildIPv4UDPDF(nodeA.ip4, nodeB.ip4, 40001, 50001, []byte("during-primary-outage-ab"), true), timeout: 5 * time.Second, label: "A->B during control outage"})
+	simSendAndVerifyPacket(t, ctx, simPacketCheck{src: nodeB, dst: nodeC, pkt: simBuildIPv4UDPDF(nodeB.ip4, nodeC.ip4, 40002, 50002, []byte("during-primary-outage-bc"), true), timeout: 5 * time.Second, label: "B->C during control outage"})
+
+	// 3. Multi-homing failover to Secondary (ctrl2).
+	cp.freshStandby.ObservePrimaryFrame()
+	sctxOld, scancelOld := context.WithTimeout(ctx, 2*time.Second)
+	_, oldSessErr := simOpenSyncStreamFirstDelta(sctxOld, cp.ts2.URL, sess1, nodeA.id[:])
+	scancelOld()
+	if oldSessErr == nil || connect.CodeOf(oldSessErr) != connect.CodeUnauthenticated {
+		t.Fatalf("expected secondary to reject primary session ID with Unauthenticated, got: %v", oldSessErr)
+	}
+	sess1.Close()
+
+	sess2 := simControlHandshakeNode(t, ctx, simCtrlHandshakeInput{
+		baseURL: cp.ts2.URL, meshID: simCtrlMeshID, signedNodeCert: cp.signedProtoCertA,
+		nodePriv: nodeA.priv, repPub: cp.trust.repPubs[1],
+	})
+	defer sess2.Close()
+	cp.freshStandby.ObservePrimaryFrame()
+	sctx2, scancel2 := context.WithTimeout(ctx, 3*time.Second)
+	delta2, err := simOpenSyncStreamFirstDelta(sctx2, cp.ts2.URL, sess2, nodeA.id[:])
+	scancel2()
+	if err != nil || !delta2.FullResync || len(delta2.NodesAdded) != 1 {
+		t.Fatalf("secondary failover SyncStream failed: err=%v delta=%+v", err, delta2)
+	}
+
+	verifyStandbyFreshnessSignals(t, ctx, cp, sess2, nodeA.id[:])
+}
+
+func verifyStandbyFreshnessSignals(t *testing.T, ctx context.Context, cp *simCtrlPair, sess2 *controlcrypto.Session, nodeID []byte) {
+	t.Helper()
+	// (a) CommitGap > maxCommitGap (16)
+	cp.standbyCommitGap.Store(32)
+	cp.freshStandby.ObservePrimaryFrame()
+	sctx1, scancel1 := context.WithTimeout(ctx, 2*time.Second)
+	_, errGap := simOpenSyncStreamFirstDelta(sctx1, cp.ts2.URL, sess2, nodeID)
+	scancel1()
+	if errGap == nil || connect.CodeOf(errGap) != connect.CodeUnavailable {
+		t.Fatalf("expected CodeUnavailable (ErrStaleStandby) on commit gap > 16, got: %v", errGap)
+	}
+	cp.standbyCommitGap.Store(0)
+
+	// (b) FaultDetectorLevel != 0
+	cp.standbyFaultLevel.Store(2)
+	cp.freshStandby.ObservePrimaryFrame()
+	sctx2, scancel2 := context.WithTimeout(ctx, 2*time.Second)
+	_, errFault := simOpenSyncStreamFirstDelta(sctx2, cp.ts2.URL, sess2, nodeID)
+	scancel2()
+	if errFault == nil || connect.CodeOf(errFault) != connect.CodeUnavailable {
+		t.Fatalf("expected CodeUnavailable (ErrStaleStandby) on FaultDetectorLevel > 0, got: %v", errFault)
+	}
+	cp.standbyFaultLevel.Store(0)
+
+	// (c) Monotonic lag > 150ms without primary heartbeat
+	time.Sleep(200 * time.Millisecond)
+	sctx3, scancel3 := context.WithTimeout(ctx, 2*time.Second)
+	_, errLag := simOpenSyncStreamFirstDelta(sctx3, cp.ts2.URL, sess2, nodeID)
+	scancel3()
+	if errLag == nil || connect.CodeOf(errLag) != connect.CodeUnavailable {
+		t.Fatalf("expected CodeUnavailable (ErrStaleStandby) on partitioned stale lag, got: %v", errLag)
+	}
+}
+
+func verifyOfflineP2PCRLGossip(t *testing.T, ctx context.Context, ca *simCA, nodeA, nodeB, nodeC *simPeerNode) {
+	t.Helper()
+	revCRL := ca.signCRL(t, 2, []uint64{nodeC.cert.Serial}, [][16]byte{nodeC.id})
+	if err := nodeA.eng.ApplyCRL(revCRL); err != nil {
+		t.Fatalf("nodeA.ApplyCRL: %v", err)
+	}
+	if _, ok := nodeA.eng.PeerStats(nodeC.id); ok {
+		t.Fatal("revoked peer C still present on nodeA")
+	}
+	simSendAndVerifyPacket(t, ctx, simPacketCheck{
+		src: nodeC, dst: nodeB, pkt: simBuildIPv4UDPDF(nodeC.ip4, nodeB.ip4, 41111, 51111, []byte("before-crl-gossip"), true),
+		timeout: 5 * time.Second, label: "C->B before CRL gossip",
+	})
+
+	crlConn, err := nodeB.eng.Destination().DialContext(ctx, engine.IVNPNetworkHandle, fmt.Sprintf("%s:%d", nodeA.ep.IVNPDestB32, engine.IVNPControlPort))
+	if err != nil {
+		t.Fatalf("DialContext B->A for CRLSync: %v", err)
+	}
+	defer crlConn.Close()
+	if err := handshake.WriteCRLSyncReq(crlConn, handshake.CRLSyncReq{MeshID: simCtrlMeshID, HaveEpoch: 0}); err != nil {
+		t.Fatalf("WriteCRLSyncReq: %v", err)
+	}
+	crlResp, err := handshake.ReadCRLSyncResp(crlConn)
+	if err != nil || crlResp.CRL == nil || crlResp.CRL.CRLEpoch != 2 {
+		t.Fatalf("ReadCRLSyncResp: err=%v crl=%+v", err, crlResp.CRL)
+	}
+	if err := nodeB.eng.ApplyCRL(crlResp.CRL); err != nil {
+		t.Fatalf("nodeB.ApplyCRL(gossiped): %v", err)
+	}
+
+	if _, ok := nodeB.eng.PeerStats(nodeC.id); ok {
+		t.Fatal("revoked peer C still present on nodeB after P2P CRL gossip")
+	}
+	if err := nodeC.dev.InjectOutbound(ctx, simBuildIPv4UDPDF(nodeC.ip4, nodeB.ip4, 41112, 51112, []byte("after-crl-gossip-drop"), true)); err != nil {
+		t.Fatal(err)
+	}
+	dropCtx, dropCancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	if leaked, err := nodeB.dev.ReceiveInbound(dropCtx); err == nil {
+		dropCancel()
+		t.Fatalf("revoked peer C packet leaked to nodeB after P2P CRL gossip (%d B)", len(leaked))
+	}
+	dropCancel()
+
+	simSendAndVerifyPacket(t, ctx, simPacketCheck{
+		src: nodeA, dst: nodeB, pkt: simBuildIPv4UDPDF(nodeA.ip4, nodeB.ip4, 49901, 59901, []byte("ab-alive-no-control"), true),
+		timeout: 5 * time.Second, label: "A->B during total control outage",
+	})
+}
+
 func TestSimControlOutageMultiHomingAndCRLGossip(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
-	const meshID = "sim-ctrl-mesh"
 	const netID uint32 = 144
-	ca := newSimCA(t, meshID, sign.SuiteMLDSA87Ed448, sign.SuiteMLDSA87Ed448)
+	ca := newSimCA(t, simCtrlMeshID, sign.SuiteMLDSA87Ed448)
 	policy := simAllowAllPolicy(t)
 	partSecret := []byte("sim-ctrl-partition-secret")
 	mountedCIDRs := []netip.Prefix{netip.MustParsePrefix("10.240.0.0/16")}
 
 	var idA, idB, idC [16]byte
-	idA[15] = 0x0A
-	idB[15] = 0x0B
-	idC[15] = 0x0C
-
-	nodeA := simCreateNodeIdentity(t, ca, idA, netip.MustParseAddr("10.240.4.10"), netip.Addr{}, []string{"tag:mesh"}, 10)
-	nodeB := simCreateNodeIdentity(t, ca, idB, netip.MustParseAddr("10.240.4.20"), netip.Addr{}, []string{"tag:mesh"}, 20)
-	nodeC := simCreateNodeIdentity(t, ca, idC, netip.MustParseAddr("10.240.4.30"), netip.Addr{}, []string{"tag:mesh"}, 30)
+	idA[15], idB[15], idC[15] = 0x0A, 0x0B, 0x0C
+	nodeA := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: idA, ip4: netip.MustParseAddr("10.240.4.10"), tags: []string{"tag:mesh"}, serial: 10})
+	nodeB := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: idB, ip4: netip.MustParseAddr("10.240.4.20"), tags: []string{"tag:mesh"}, serial: 20})
+	nodeC := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: idC, ip4: netip.MustParseAddr("10.240.4.30"), tags: []string{"tag:mesh"}, serial: 30})
 	defer nodeA.destID.ReleaseSensitive()
 	defer nodeB.destID.ReleaseSensitive()
 	defer nodeC.destID.ReleaseSensitive()
 
-	// Spin up 3 live mesh data-plane peers A, B, C.
 	dpOpts := simEngineOpts{
-		meshID:       meshID,
-		netID:        netID,
-		partSecret:   partSecret,
-		mode:         engine.ModeDirectZeroHop,
-		isRelay:      true,
-		enableVQUIC:  true,
-		enableVTLS:   true,
-		mountedCIDRs: mountedCIDRs,
-		policy:       policy,
-		ca:           ca,
+		meshID: simCtrlMeshID, netID: netID, partSecret: partSecret,
+		mode: engine.ModeDirectZeroHop, isRelay: true,
+		enableVQUIC: true, enableVTLS: true,
+		mountedCIDRs: mountedCIDRs, policy: policy, ca: ca,
 	}
 	simStartNodeEngine(t, ctx, nodeA, dpOpts, 1)
 	defer nodeA.eng.Close()
@@ -1670,210 +1830,20 @@ func TestSimControlOutageMultiHomingAndCRLGossip(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := nodeA.eng.InitiateHandshake(ctx, nodeB.id); err != nil {
-		t.Fatal(err)
-	}
-	if err := nodeA.eng.InitiateHandshake(ctx, nodeC.id); err != nil {
-		t.Fatal(err)
-	}
-	if err := nodeB.eng.InitiateHandshake(ctx, nodeC.id); err != nil {
-		t.Fatal(err)
-	}
-	simWaitPeerSession(t, nodeB.eng, nodeA.id, 3*time.Second)
-	simWaitPeerSession(t, nodeC.eng, nodeA.id, 3*time.Second)
-	simWaitPeerSession(t, nodeC.eng, nodeB.id, 3*time.Second)
-
-	// Spin up 2 live ControlServers: Primary (ctrl1) and Standby/Secondary (ctrl2).
-	ctrlTrust := newSimControlTrust(t, meshID)
-	signedProtoCertA := ctrlTrust.signProtoNodeCert(t, meshID, nodeA.id[:], nodeA.pub, 10)
-	s := sign.Default()
-
-	sm1, submit1 := simSeedControlSM(t, meshID, ctrlTrust, nodeA.id[:], nodeA.pub)
-	defer sm1.Close()
-	sm2, submit2 := simSeedControlSM(t, meshID, ctrlTrust, nodeA.id[:], nodeA.pub)
-	defer sm2.Close()
-
-	freshPrimary := statemachine.NewStandbyFreshness(5*time.Second, 64)
-	freshPrimary.ObservePrimaryFrame()
-	ctrl1, err := ctrlserver.NewControlServer(ctrlserver.Config{
-		StateMachine:       sm1,
-		Submit:             submit1,
-		Freshness:          freshPrimary,
-		ReplicaSnapshot:    func() replication.ReplicaSnapshot { return replication.ReplicaSnapshot{Status: replication.StatusNormal} },
-		ReplicaMetrics:     func() replication.ReplicaMetricSnapshot { return replication.ReplicaMetricSnapshot{FaultDetectorLevel: 0} },
-		IsPrimary:          func() bool { return true },
-		ReplicaSignSuiteID: s.ID(),
-		ReplicaSignPrivKey: ctrlTrust.repPrivs[0],
-		SessionTTL:         2 * time.Second, // generous for -race handshake+SyncStream before expiry check
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ctrl1.CloseSessions()
-
-	var standbyCommitGap atomic.Uint64
-	var standbyFaultLevel atomic.Uint64
-	freshStandby := statemachine.NewStandbyFreshness(150*time.Millisecond, 16)
-	freshStandby.ObservePrimaryFrame()
-
-	ctrl2, err := ctrlserver.NewControlServer(ctrlserver.Config{
-		StateMachine: sm2,
-		Submit:       submit2,
-		Freshness:    freshStandby,
-		ReplicaSnapshot: func() replication.ReplicaSnapshot {
-			return replication.ReplicaSnapshot{
-				Status:    replication.StatusNormal,
-				CommitMin: 10,
-				CommitMax: protocol.Op(10 + standbyCommitGap.Load()),
-			}
-		},
-		ReplicaMetrics: func() replication.ReplicaMetricSnapshot {
-			return replication.ReplicaMetricSnapshot{FaultDetectorLevel: standbyFaultLevel.Load()}
-		},
-		IsPrimary:          func() bool { return false },
-		ReplicaSignSuiteID: s.ID(),
-		ReplicaSignPrivKey: ctrlTrust.repPrivs[1],
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ctrl2.CloseSessions()
-
-	ts1 := httptest.NewServer(ctrl1.Handler())
-	ts2 := httptest.NewServer(ctrl2.Handler())
-	defer ts2.Close()
-
-	// 1. Connect to Primary ctrl1 and receive encrypted MeshDelta.
-	hsStart := time.Now()
-	sess1 := simControlHandshakeNode(t, ctx, ts1.URL, meshID, signedProtoCertA, nodeA.priv, ctrlTrust.repPubs[0])
-	sctx1, scancel1 := context.WithTimeout(ctx, 3*time.Second)
-	delta1, err := simOpenSyncStreamFirstDelta(sctx1, ts1.URL, sess1, meshID, nodeA.id[:])
-	scancel1()
-	if err != nil || !delta1.FullResync || len(delta1.NodesAdded) != 1 {
-		t.Fatalf("primary SyncStream failed: err=%v delta=%+v", err, delta1)
+	for _, p := range [][2]*simPeerNode{{nodeA, nodeB}, {nodeA, nodeC}, {nodeB, nodeC}} {
+		if err := p[0].eng.InitiateHandshake(ctx, p[1].id); err != nil {
+			t.Fatal(err)
+		}
+		simWaitPeerSession(t, p[1].eng, p[0].id, 3*time.Second)
 	}
 
-	// Verify session expiry triggers ErrControlSessionExpired on Primary before killing Primary.
-	if rem := time.Until(hsStart.Add(2200 * time.Millisecond)); rem > 0 {
-		time.Sleep(rem)
-	}
-	sctxExp, scancelExp := context.WithTimeout(ctx, 2*time.Second)
-	_, expErr := simOpenSyncStreamFirstDelta(sctxExp, ts1.URL, sess1, meshID, nodeA.id[:])
-	scancelExp()
-	if expErr == nil || connect.CodeOf(expErr) != connect.CodeUnauthenticated || !bytes.Contains([]byte(expErr.Error()), []byte(controlcrypto.ErrControlSessionExpired.Error())) {
-		t.Fatalf("expected ErrControlSessionExpired on expired session, got: %v", expErr)
-	}
+	cp := newSimCtrlPair(t, nodeA)
+	verifyControlFailoverAndFreshness(t, ctx, cp, nodeA, nodeB, nodeC)
 
-	// 2. Kill Primary control endpoint completely.
-	ts1.Close()
-	ctrl1.CloseSessions()
-
-	// Verify data plane continues forwarding uninterrupted during Primary outage.
-	simSendAndVerifyPacket(t, ctx, nodeA, nodeB, simBuildIPv4UDPDF(nodeA.ip4, nodeB.ip4, 40001, 50001, []byte("during-primary-outage-ab"), true), 5*time.Second, "A->B during control outage")
-	simSendAndVerifyPacket(t, ctx, nodeB, nodeC, simBuildIPv4UDPDF(nodeB.ip4, nodeC.ip4, 40002, 50002, []byte("during-primary-outage-bc"), true), 5*time.Second, "B->C during control outage")
-
-	// 3. Multi-homing failover to Secondary (ctrl2):
-	// Reusing sess1 on ctrl2 must fail unauthenticated (triggering clean re-handshake).
-	freshStandby.ObservePrimaryFrame()
-	sctxOld, scancelOld := context.WithTimeout(ctx, 2*time.Second)
-	_, oldSessErr := simOpenSyncStreamFirstDelta(sctxOld, ts2.URL, sess1, meshID, nodeA.id[:])
-	scancelOld()
-	if oldSessErr == nil || connect.CodeOf(oldSessErr) != connect.CodeUnauthenticated {
-		t.Fatalf("expected secondary to reject primary session ID with Unauthenticated, got: %v", oldSessErr)
-	}
-	sess1.Close()
-
-	// Clean re-handshake on Secondary (ctrl2) and verify SyncStream succeeds while fresh.
-	sess2 := simControlHandshakeNode(t, ctx, ts2.URL, meshID, signedProtoCertA, nodeA.priv, ctrlTrust.repPubs[1])
-	defer sess2.Close()
-	freshStandby.ObservePrimaryFrame()
-	sctx2, scancel2 := context.WithTimeout(ctx, 3*time.Second)
-	delta2, err := simOpenSyncStreamFirstDelta(sctx2, ts2.URL, sess2, meshID, nodeA.id[:])
-	scancel2()
-	if err != nil || !delta2.FullResync || len(delta2.NodesAdded) != 1 {
-		t.Fatalf("secondary failover SyncStream failed: err=%v delta=%+v", err, delta2)
-	}
-
-	// 4. Partition Secondary standby -> verify StandbyFreshness circuit-breaker trips on all 3 signals:
-	// (a) CommitGap > maxCommitGap (16)
-	standbyCommitGap.Store(32)
-	freshStandby.ObservePrimaryFrame()
-	sctxStale1, scancelStale1 := context.WithTimeout(ctx, 2*time.Second)
-	_, errGap := simOpenSyncStreamFirstDelta(sctxStale1, ts2.URL, sess2, meshID, nodeA.id[:])
-	scancelStale1()
-	if errGap == nil || connect.CodeOf(errGap) != connect.CodeUnavailable {
-		t.Fatalf("expected CodeUnavailable (ErrStaleStandby) on commit gap > 16, got: %v", errGap)
-	}
-	standbyCommitGap.Store(0)
-
-	// (b) FaultDetectorLevel != 0
-	standbyFaultLevel.Store(2)
-	freshStandby.ObservePrimaryFrame()
-	sctxStale2, scancelStale2 := context.WithTimeout(ctx, 2*time.Second)
-	_, errFault := simOpenSyncStreamFirstDelta(sctxStale2, ts2.URL, sess2, meshID, nodeA.id[:])
-	scancelStale2()
-	if errFault == nil || connect.CodeOf(errFault) != connect.CodeUnavailable {
-		t.Fatalf("expected CodeUnavailable (ErrStaleStandby) on FaultDetectorLevel > 0, got: %v", errFault)
-	}
-	standbyFaultLevel.Store(0)
-
-	// (c) Monotonic lag > 150ms without primary heartbeat
-	time.Sleep(200 * time.Millisecond)
-	sctxStale3, scancelStale3 := context.WithTimeout(ctx, 2*time.Second)
-	_, errLag := simOpenSyncStreamFirstDelta(sctxStale3, ts2.URL, sess2, meshID, nodeA.id[:])
-	scancelStale3()
-	if errLag == nil || connect.CodeOf(errLag) != connect.CodeUnavailable {
-		t.Fatalf("expected CodeUnavailable (ErrStaleStandby) on partitioned stale lag, got: %v", errLag)
-	}
-
-	// 5. Kill Secondary too (total control outage) and verify peer-to-peer CRLSyncReq/CRLSyncResp gossip!
-	ts2.Close()
-	ctrl2.CloseSessions()
-
-	// Quorum-signed CRL revoking Peer C arrives on Peer A (epoch 2); Peer B is still at epoch 0.
-	revCRL := ca.signCRL(t, 2, []uint64{nodeC.cert.Serial}, [][16]byte{nodeC.id})
-	if err := nodeA.eng.ApplyCRL(revCRL); err != nil {
-		t.Fatalf("nodeA.ApplyCRL: %v", err)
-	}
-	if _, ok := nodeA.eng.PeerStats(nodeC.id); ok {
-		t.Fatal("revoked peer C still present on nodeA")
-	}
-	// Peer B does NOT know about CRL epoch 2 yet; C can still talk to B before gossip.
-	simSendAndVerifyPacket(t, ctx, nodeC, nodeB, simBuildIPv4UDPDF(nodeC.ip4, nodeB.ip4, 41111, 51111, []byte("before-crl-gossip"), true), 5*time.Second, "C->B before CRL gossip")
-
-	// Peer B dials Peer A on port-1 IVNP control stream and pulls CRL via CRLSyncReq/CRLSyncResp.
-	crlConn, err := nodeB.eng.Destination().DialContext(ctx, engine.IVNPNetworkHandle, fmt.Sprintf("%s:%d", nodeA.ep.IVNPDestB32, engine.IVNPControlPort))
-	if err != nil {
-		t.Fatalf("DialContext B->A for CRLSync: %v", err)
-	}
-	defer crlConn.Close()
-	if err := handshake.WriteCRLSyncReq(crlConn, handshake.CRLSyncReq{MeshID: meshID, HaveEpoch: 0}); err != nil {
-		t.Fatalf("WriteCRLSyncReq: %v", err)
-	}
-	crlResp, err := handshake.ReadCRLSyncResp(crlConn)
-	if err != nil || crlResp.CRL == nil || crlResp.CRL.CRLEpoch != 2 {
-		t.Fatalf("ReadCRLSyncResp: err=%v crl=%+v", err, crlResp.CRL)
-	}
-	if err := nodeB.eng.ApplyCRL(crlResp.CRL); err != nil {
-		t.Fatalf("nodeB.ApplyCRL(gossiped): %v", err)
-	}
-
-	// Peer C must now be evicted immediately on Peer B even while all control servers are offline!
-	if _, ok := nodeB.eng.PeerStats(nodeC.id); ok {
-		t.Fatal("revoked peer C still present on nodeB after P2P CRL gossip")
-	}
-	if err := nodeC.dev.InjectOutbound(ctx, simBuildIPv4UDPDF(nodeC.ip4, nodeB.ip4, 41112, 51112, []byte("after-crl-gossip-drop"), true)); err != nil {
-		t.Fatal(err)
-	}
-	dropCtx, dropCancel := context.WithTimeout(ctx, 400*time.Millisecond)
-	if leaked, err := nodeB.dev.ReceiveInbound(dropCtx); err == nil {
-		dropCancel()
-		t.Fatalf("revoked peer C packet leaked to nodeB after P2P CRL gossip (%d B)", len(leaked))
-	}
-	dropCancel()
-
-	// Healthy A <-> B data plane keeps running uninterrupted during total control outage.
-	simSendAndVerifyPacket(t, ctx, nodeA, nodeB, simBuildIPv4UDPDF(nodeA.ip4, nodeB.ip4, 49901, 59901, []byte("ab-alive-no-control"), true), 5*time.Second, "A->B during total control outage")
+	// Kill Secondary too (total control outage) and verify peer-to-peer CRLSyncReq/CRLSyncResp gossip.
+	cp.ts2.Close()
+	cp.ctrl2.CloseSessions()
+	verifyOfflineP2PCRLGossip(t, ctx, ca, nodeA, nodeB, nodeC)
 	t.Logf("Scenario 4 PASS: primary outage data continuity, ErrControlSessionExpired->failover, StandbyFreshness tripped on gap/fault/lag, P2P CRLSyncReq/Resp evicted C offline")
 }
 
@@ -1918,6 +1888,262 @@ func newDropCommitProxy() (*dropCommitProxy, net.Conn, net.Conn) {
 	return p, iClient, rClient
 }
 
+func verifyPrePromotionOldSessionOverlap(t *testing.T, sessA, sessB *handshake.SessionState, inFlightOld []byte) {
+	t.Helper()
+	if envelope.RekeyOverlapTime != 15*time.Second {
+		t.Fatalf("RekeyOverlapTime=%v want 15s", envelope.RekeyOverlapTime)
+	}
+	if idx, ok := envelope.PeekReceiverIndex(inFlightOld); !ok || idx != 200 {
+		t.Fatalf("expected old SessionID=200, got %d", idx)
+	}
+	if _, oldPT, _, err := sessB.Cipher.OpenFrame(nil, inFlightOld); err != nil || !bytes.Equal(oldPT, []byte("in-flight-old-session-pkt")) {
+		t.Fatalf("in-flight old-SessionID packet rejected during overlap window: err=%v", err)
+	}
+	prePromoteReply, _, err := sessB.Cipher.SealFrame(nil, envelope.FrameData, []byte("responder-pre-promote-old-tx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx, _ := envelope.PeekReceiverIndex(prePromoteReply); idx != 100 {
+		t.Fatalf("expected pre-promotion reply on old SessionID=100, got %d", idx)
+	}
+	if _, pt, _, err := sessA.Cipher.OpenFrame(nil, prePromoteReply); err != nil || !bytes.Equal(pt, []byte("responder-pre-promote-old-tx")) {
+		t.Fatalf("Initiator failed to accept old-SessionID packet during 15s overlap: err=%v", err)
+	}
+}
+
+func verifyDroppedRekeyOverlapAndPromotion(
+	t *testing.T,
+	sessA, sessB, nextA, prov *handshake.SessionState,
+	inFlightOld []byte,
+) {
+	t.Helper()
+	verifyPrePromotionOldSessionOverlap(t, sessA, sessB, inFlightOld)
+
+	// 2. First authenticated packet from Initiator under NewSessionID_R (201) promotes Responder TxKey.
+	firstNew, _, err := nextA.Cipher.SealFrame(nil, envelope.FrameData, []byte("first-new-session-packet"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx, ok := envelope.PeekReceiverIndex(firstNew); !ok || idx != 201 {
+		t.Fatalf("expected NewSessionID_R=201 on first new packet, got %d", idx)
+	}
+	if _, newPT, _, err := prov.Cipher.OpenFrame(nil, firstNew); err != nil || !bytes.Equal(newPT, []byte("first-new-session-packet")) {
+		t.Fatalf("Responder failed to open first packet under NewSessionID_R: err=%v", err)
+	}
+	prov.ConfirmProvisional()
+
+	replyNew, _, err := prov.Cipher.SealFrame(nil, envelope.FrameData, []byte("responder-promoted-tx-reply"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx, _ := envelope.PeekReceiverIndex(replyNew); idx != 101 {
+		t.Fatalf("expected promoted TxKey reply on NewSessionID_I=101, got %d", idx)
+	}
+	if _, repPT, _, err := nextA.Cipher.OpenFrame(nil, replyNew); err != nil || !bytes.Equal(repPT, []byte("responder-promoted-tx-reply")) {
+		t.Fatalf("Initiator failed to open Responder promoted-TxKey reply: err=%v", err)
+	}
+
+	// 3. Delayed in-flight packet under old SessionID (200) still opens during 15s overlap.
+	inFlightOld2, _, err := sessA.Cipher.SealFrame(nil, envelope.FrameData, []byte("second-in-flight-old-pkt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, oldPT2, _, err := sessB.Cipher.OpenFrame(nil, inFlightOld2); err != nil || !bytes.Equal(oldPT2, []byte("second-in-flight-old-pkt")) {
+		t.Fatalf("delayed old-SessionID packet rejected during 15s overlap: err=%v", err)
+	}
+}
+
+func runDroppedRekeyCommitSubtest(t *testing.T) {
+	t.Helper()
+	const meshID = "sim-rekey-drop-mesh"
+	ca := newSimCA(t, meshID, sign.SuiteMLDSA87Ed448)
+	var idA, idB [16]byte
+	idA[15], idB[15] = 0xAA, 0xBB
+
+	nodeA := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: idA, ip4: netip.MustParseAddr("10.240.6.10"), tags: []string{"tag:mesh"}, serial: 10})
+	nodeB := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: idB, ip4: netip.MustParseAddr("10.240.6.20"), tags: []string{"tag:mesh"}, serial: 20})
+	defer nodeA.destID.ReleaseSensitive()
+	defer nodeB.destID.ReleaseSensitive()
+
+	cfgA := handshake.Config{
+		MeshID: meshID, KEMSuiteID: kem.SuiteP521MLKEM1024,
+		OfferedAEADs: []uint16{aead.SuiteAES256GCM}, PreferredAEADs: []uint16{aead.SuiteAES256GCM},
+		LocalCert: nodeA.cert, LocalPrivKey: nodeA.priv, TrustBundle: ca.trustBundle,
+	}
+	var provMu sync.Mutex
+	var provisionalB *handshake.SessionState
+	cfgB := handshake.Config{
+		MeshID: meshID, KEMSuiteID: kem.SuiteP521MLKEM1024,
+		OfferedAEADs: []uint16{aead.SuiteAES256GCM}, PreferredAEADs: []uint16{aead.SuiteAES256GCM},
+		LocalCert: nodeB.cert, LocalPrivKey: nodeB.priv, TrustBundle: ca.trustBundle,
+		OnProvisionalRekey: func(prov *handshake.SessionState) {
+			provMu.Lock()
+			provisionalB = prov
+			provMu.Unlock()
+		},
+	}
+
+	c1, c2 := net.Pipe()
+	var sessA, sessB *handshake.SessionState
+	var errA, errB error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sessB, errB = handshake.Respond(c2, cfgB, 200)
+	}()
+	sessA, errA = handshake.Initiate(c1, cfgA, 100)
+	<-done
+	_ = c1.Close()
+	_ = c2.Close()
+	if errA != nil || errB != nil {
+		t.Fatalf("initial handshake failed: A=%v B=%v", errA, errB)
+	}
+	defer sessA.Clear()
+	defer sessB.Clear()
+
+	inFlightOld, _, err := sessA.Cipher.SealFrame(nil, envelope.FrameData, []byte("in-flight-old-session-pkt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxy, initConn, respConn := newDropCommitProxy()
+	var nextA, nextB *handshake.SessionState
+	var rkErrA, rkErrB error
+	rkDone := make(chan struct{})
+	go func() {
+		defer close(rkDone)
+		nextB, rkErrB = handshake.RespondRekey(respConn, cfgB, sessB, 201, nil)
+	}()
+	nextA, rkErrA = handshake.InitiateRekey(initConn, cfgA, sessA, 101, nil)
+	<-rkDone
+	_ = initConn.Close()
+	_ = respConn.Close()
+
+	if !proxy.dropped.Load() {
+		t.Fatal("test bug: dropCommitProxy did not intercept MsgRekeyCommit")
+	}
+	if rkErrA != nil || nextA == nil {
+		t.Fatalf("Initiator rekey should succeed after sending RekeyCommit: err=%v", rkErrA)
+	}
+	defer nextA.Clear()
+	if !errors.Is(rkErrB, handshake.ErrRekeyCommitDropped) || nextB != nil {
+		t.Fatalf("expected ErrRekeyCommitDropped with nil committed state, got state=%v err=%v", nextB, rkErrB)
+	}
+	provMu.Lock()
+	prov := provisionalB
+	provMu.Unlock()
+	if prov == nil || prov.Cipher == nil || prov.Cipher.LocalRxIndex() != 201 {
+		t.Fatalf("expected provisional session on NewSessionID_R=201, got %+v", prov)
+	}
+	defer prov.Clear()
+
+	verifyDroppedRekeyOverlapAndPromotion(t, sessA, sessB, nextA, prov, inFlightOld)
+	t.Logf("DroppedRekeyCommit subtest PASS: OnProvisionalRekey promoted TxKey on first NewSessionID_R packet while preserving 15s old-SessionID overlap")
+}
+
+func newSimBurstCipherPair(t *testing.T) (*envelope.SessionCipher, *envelope.SessionCipher) {
+	t.Helper()
+	var txKey, rxKey [32]byte
+	var txIV, rxIV [12]byte
+	_, _ = rand.Read(txKey[:])
+	_, _ = rand.Read(rxKey[:])
+	_, _ = rand.Read(txIV[:])
+	_, _ = rand.Read(rxIV[:])
+
+	sender, err := envelope.NewSessionCipher(envelope.SessionKeys{
+		SuiteID: aead.SuiteAES256GCM, LocalRxIndex: 1001, RemoteRxIndex: 2002,
+		TxKey: txKey[:], TxIV: txIV[:], RxKey: rxKey[:], RxIV: rxIV[:],
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver, err := envelope.NewSessionCipher(envelope.SessionKeys{
+		SuiteID: aead.SuiteAES256GCM, LocalRxIndex: 2002, RemoteRxIndex: 1001,
+		TxKey: rxKey[:], TxIV: rxIV[:], RxKey: txKey[:], RxIV: txIV[:],
+	})
+	if err != nil {
+		sender.Close()
+		t.Fatal(err)
+	}
+	return sender, receiver
+}
+
+func verifyReplayWindow2048Boundary(t *testing.T, sender, receiver *envelope.SessionCipher, startCtr int) {
+	t.Helper()
+	var pktTooOld, pktAtEdge, pktJump []byte
+	for c := startCtr; c <= 2248; c++ {
+		wire, ctr, err := sender.SealFrame(nil, envelope.FrameData, fmt.Appendf(nil, "advance-%d", c))
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch ctr {
+		case 200:
+			pktTooOld = wire
+		case 201:
+			pktAtEdge = wire
+		case 2248:
+			pktJump = wire
+		}
+	}
+	if _, _, _, err := receiver.OpenFrame(nil, pktJump); err != nil {
+		t.Fatalf("window advance ctr=2248 failed: %v", err)
+	}
+	if _, _, _, err := receiver.OpenFrame(nil, pktTooOld); !errors.Is(err, envelope.ErrReplayDetected) {
+		t.Fatalf("ctr=200 (2048 behind 2248) must be rejected as ErrReplayDetected, got %v", err)
+	}
+	if _, _, ctr, err := receiver.OpenFrame(nil, pktAtEdge); err != nil || ctr != 201 {
+		t.Fatalf("ctr=201 (window edge) must be accepted, got ctr=%d err=%v", ctr, err)
+	}
+	if _, _, _, err := receiver.OpenFrame(nil, pktAtEdge); !errors.Is(err, envelope.ErrReplayDetected) {
+		t.Fatalf("replayed window-edge ctr=201 must be rejected, got %v", err)
+	}
+}
+
+func runBurst128AntiReplaySubtest(t *testing.T) {
+	t.Helper()
+	sender, receiver := newSimBurstCipherPair(t)
+	defer sender.Close()
+	defer receiver.Close()
+
+	const burstN = 128
+	type sealedItem struct {
+		ctr     uint64
+		payload []byte
+		wire    []byte
+	}
+	burst := make([]sealedItem, burstN)
+	for i := range burstN {
+		pl := fmt.Appendf(nil, "burst-packet-seq-%04d", i)
+		wire, ctr, err := sender.SealFrame(nil, envelope.FrameData, pl)
+		if err != nil {
+			t.Fatalf("SealFrame(%d): %v", i, err)
+		}
+		burst[i] = sealedItem{ctr: ctr, payload: pl, wire: wire}
+	}
+
+	rng := mathrand.New(mathrand.NewPCG(20261226, 128))
+	order := rng.Perm(burstN)
+
+	for _, idx := range order {
+		item := burst[idx]
+		ft, pt, ctr, err := receiver.OpenFrame(nil, item.wire)
+		if err != nil {
+			t.Fatalf("out-of-order burst packet ctr=%d falsely rejected: %v", item.ctr, err)
+		}
+		if ft != envelope.FrameData || ctr != item.ctr || !bytes.Equal(pt, item.payload) {
+			t.Fatalf("burst packet ctr=%d payload/meta mismatch", item.ctr)
+		}
+	}
+	for _, idx := range order {
+		if _, _, _, err := receiver.OpenFrame(nil, burst[idx].wire); !errors.Is(err, envelope.ErrReplayDetected) {
+			t.Fatalf("duplicate packet ctr=%d not rejected as ErrReplayDetected: got %v", burst[idx].ctr, err)
+		}
+	}
+
+	verifyReplayWindow2048Boundary(t, sender, receiver, burstN)
+	t.Logf("Burst128 subtest PASS: 128/128 shuffled packets delivered, 128/128 duplicates rejected, >2048-old rejected, edge accepted")
+}
+
 func TestSimGlareDroppedRekeyCommitAndBurstReorder(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -1926,7 +2152,7 @@ func TestSimGlareDroppedRekeyCommitAndBurstReorder(t *testing.T) {
 	t.Run("ConcurrentBilateralDialGlare", func(t *testing.T) {
 		const meshID = "sim-glare-mesh"
 		const netID uint32 = 145
-		ca := newSimCA(t, meshID, sign.SuiteMLDSA87Ed448, sign.SuiteMLDSA87Ed448)
+		ca := newSimCA(t, meshID, sign.SuiteMLDSA87Ed448)
 		policy := simAllowAllPolicy(t)
 		partSecret := []byte("sim-glare-partition-secret")
 		mountedCIDRs := []netip.Prefix{netip.MustParsePrefix("10.240.0.0/16")}
@@ -1938,8 +2164,8 @@ func TestSimGlareDroppedRekeyCommitAndBurstReorder(t *testing.T) {
 			t.Fatal("ShouldKeepDial violated lexicographically greater NodeID rule")
 		}
 
-		nodeLow := simCreateNodeIdentity(t, ca, idLow, netip.MustParseAddr("10.240.5.10"), netip.Addr{}, []string{"tag:mesh"}, 10)
-		nodeHigh := simCreateNodeIdentity(t, ca, idHigh, netip.MustParseAddr("10.240.5.20"), netip.Addr{}, []string{"tag:mesh"}, 20)
+		nodeLow := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: idLow, ip4: netip.MustParseAddr("10.240.5.10"), tags: []string{"tag:mesh"}, serial: 10})
+		nodeHigh := simCreateNodeIdentity(t, ca, simNodeSpec{nodeID: idHigh, ip4: netip.MustParseAddr("10.240.5.20"), tags: []string{"tag:mesh"}, serial: 20})
 		defer nodeLow.destID.ReleaseSensitive()
 		defer nodeHigh.destID.ReleaseSensitive()
 
@@ -1968,7 +2194,6 @@ func TestSimGlareDroppedRekeyCommitAndBurstReorder(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Launch simultaneous bilateral dials from a barrier.
 		start := make(chan struct{})
 		var errLow, errHigh error
 		var wg sync.WaitGroup
@@ -1986,17 +2211,15 @@ func TestSimGlareDroppedRekeyCommitAndBurstReorder(t *testing.T) {
 		close(start)
 		wg.Wait()
 
-		// Lexicographically greater NodeID (nodeHigh) must succeed without deadlock.
 		if errHigh != nil {
 			t.Fatalf("glare winner (high NodeID) handshake failed: %v (lowErr=%v)", errHigh, errLow)
 		}
 
-		// Wait for responder side (nodeLow) to finish verifying HandshakeCommit and install session.
 		simWaitPeerSession(t, nodeHigh.eng, nodeLow.id, 3*time.Second)
 		simWaitPeerSession(t, nodeLow.eng, nodeHigh.id, 3*time.Second)
 
-		simSendAndVerifyPacket(t, ctx, nodeLow, nodeHigh, simBuildIPv4UDPDF(nodeLow.ip4, nodeHigh.ip4, 51001, 61001, []byte("post-glare-low-to-high"), true), 10*time.Second, "post-glare low->high")
-		simSendAndVerifyPacket(t, ctx, nodeHigh, nodeLow, simBuildIPv4UDPDF(nodeHigh.ip4, nodeLow.ip4, 61001, 51001, []byte("post-glare-high-to-low"), true), 10*time.Second, "post-glare high->low")
+		simSendAndVerifyPacket(t, ctx, simPacketCheck{src: nodeLow, dst: nodeHigh, pkt: simBuildIPv4UDPDF(nodeLow.ip4, nodeHigh.ip4, 51001, 61001, []byte("post-glare-low-to-high"), true), timeout: 10 * time.Second, label: "post-glare low->high"})
+		simSendAndVerifyPacket(t, ctx, simPacketCheck{src: nodeHigh, dst: nodeLow, pkt: simBuildIPv4UDPDF(nodeHigh.ip4, nodeLow.ip4, 61001, 51001, []byte("post-glare-high-to-low"), true), timeout: 10 * time.Second, label: "post-glare high->low"})
 		if rtt, err := nodeHigh.eng.PingPeer(ctx, nodeLow.id); err != nil || rtt < 0 {
 			t.Fatalf("post-glare PingPeer failed: rtt=%v err=%v", rtt, err)
 		}
@@ -2004,271 +2227,8 @@ func TestSimGlareDroppedRekeyCommitAndBurstReorder(t *testing.T) {
 	})
 
 	// --- Subtest 2: Mid-Rekey Dropped RekeyCommit Frame ---
-	t.Run("DroppedRekeyCommitPromotesOnFirstNewSessionPacket", func(t *testing.T) {
-		const meshID = "sim-rekey-drop-mesh"
-		ca := newSimCA(t, meshID, sign.SuiteMLDSA87Ed448, sign.SuiteMLDSA87Ed448)
-		var idA, idB [16]byte
-		idA[15] = 0xAA
-		idB[15] = 0xBB
-
-		nodeA := simCreateNodeIdentity(t, ca, idA, netip.MustParseAddr("10.240.6.10"), netip.Addr{}, []string{"tag:mesh"}, 10)
-		nodeB := simCreateNodeIdentity(t, ca, idB, netip.MustParseAddr("10.240.6.20"), netip.Addr{}, []string{"tag:mesh"}, 20)
-		defer nodeA.destID.ReleaseSensitive()
-		defer nodeB.destID.ReleaseSensitive()
-
-		cfgA := handshake.Config{
-			MeshID: meshID, KEMSuiteID: kem.SuiteP521MLKEM1024,
-			OfferedAEADs: []uint16{aead.SuiteAES256GCM}, PreferredAEADs: []uint16{aead.SuiteAES256GCM},
-			LocalCert: nodeA.cert, LocalPrivKey: nodeA.priv, TrustBundle: ca.trustBundle,
-		}
-		var provMu sync.Mutex
-		var provisionalB *handshake.SessionState
-		cfgB := handshake.Config{
-			MeshID: meshID, KEMSuiteID: kem.SuiteP521MLKEM1024,
-			OfferedAEADs: []uint16{aead.SuiteAES256GCM}, PreferredAEADs: []uint16{aead.SuiteAES256GCM},
-			LocalCert: nodeB.cert, LocalPrivKey: nodeB.priv, TrustBundle: ca.trustBundle,
-			OnProvisionalRekey: func(prov *handshake.SessionState) {
-				provMu.Lock()
-				provisionalB = prov
-				provMu.Unlock()
-			},
-		}
-
-		// Initial 3-flight handshake.
-		c1, c2 := net.Pipe()
-		var sessA, sessB *handshake.SessionState
-		var errA, errB error
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			sessB, errB = handshake.Respond(c2, cfgB, 200)
-		}()
-		sessA, errA = handshake.Initiate(c1, cfgA, 100)
-		<-done
-		_ = c1.Close()
-		_ = c2.Close()
-		if errA != nil || errB != nil {
-			t.Fatalf("initial handshake failed: A=%v B=%v", errA, errB)
-		}
-		defer sessA.Clear()
-		defer sessB.Clear()
-
-		// Seal an in-flight packet under OLD SessionID (200) BEFORE initiator rekeys.
-		inFlightOld, _, err := sessA.Cipher.SealFrame(nil, envelope.FrameData, []byte("in-flight-old-session-pkt"))
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		// Run soft rekey through dropCommitProxy that DROPS MsgRekeyCommit!
-		proxy, initConn, respConn := newDropCommitProxy()
-		var nextA, nextB *handshake.SessionState
-		var rkErrA, rkErrB error
-		rkDone := make(chan struct{})
-		go func() {
-			defer close(rkDone)
-			nextB, rkErrB = handshake.RespondRekey(respConn, cfgB, sessB, 201, nil)
-		}()
-		nextA, rkErrA = handshake.InitiateRekey(initConn, cfgA, sessA, 101, nil)
-		<-rkDone
-		_ = initConn.Close()
-		_ = respConn.Close()
-
-		if !proxy.dropped.Load() {
-			t.Fatal("test bug: dropCommitProxy did not intercept MsgRekeyCommit")
-		}
-		if rkErrA != nil || nextA == nil {
-			t.Fatalf("Initiator rekey should succeed after sending RekeyCommit: err=%v", rkErrA)
-		}
-		defer nextA.Clear()
-
-		// Responder returns ErrRekeyCommitDropped while keeping provisional (NewSessionID_R, NewRxKey)
-		// installed for first-packet TxKey promotion!
-		if !errors.Is(rkErrB, handshake.ErrRekeyCommitDropped) || nextB != nil {
-			t.Fatalf("expected ErrRekeyCommitDropped with nil committed state, got state=%v err=%v", nextB, rkErrB)
-		}
-		provMu.Lock()
-		prov := provisionalB
-		provMu.Unlock()
-		if prov == nil || prov.Cipher == nil || prov.Cipher.LocalRxIndex() != 201 {
-			t.Fatalf("expected provisional session on NewSessionID_R=201, got %+v", prov)
-		}
-		defer prov.Clear()
-
-		// Simulate Responder's dual-session RX table: active (old 200) + provisional (new 201),
-		// with Responder still transmitting on activeTx = sessB until first authenticated packet on 201!
-		activeTxB := sessB
-		if envelope.RekeyOverlapTime != 15*time.Second {
-			t.Fatalf("RekeyOverlapTime=%v want 15s", envelope.RekeyOverlapTime)
-		}
-
-		// 1. In-flight packet under old SessionID (200) still opens during 15s overlap window,
-		// and does NOT prematurely promote TxKey.
-		if idx, ok := envelope.PeekReceiverIndex(inFlightOld); !ok || idx != 200 {
-			t.Fatalf("expected old SessionID=200, got %d", idx)
-		}
-		_, oldPT, _, err := sessB.Cipher.OpenFrame(nil, inFlightOld)
-		if err != nil || !bytes.Equal(oldPT, []byte("in-flight-old-session-pkt")) {
-			t.Fatalf("in-flight old-SessionID packet rejected during overlap window: err=%v", err)
-		}
-		// Responder reply before promotion still uses old SessionID (100), which Initiator accepts in overlap.
-		prePromoteReply, _, err := activeTxB.Cipher.SealFrame(nil, envelope.FrameData, []byte("responder-pre-promote-old-tx"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if idx, _ := envelope.PeekReceiverIndex(prePromoteReply); idx != 100 {
-			t.Fatalf("expected pre-promotion reply on old SessionID=100, got %d", idx)
-		}
-		if _, pt, _, err := sessA.Cipher.OpenFrame(nil, prePromoteReply); err != nil || !bytes.Equal(pt, []byte("responder-pre-promote-old-tx")) {
-			t.Fatalf("Initiator failed to accept old-SessionID packet during 15s overlap: err=%v", err)
-		}
-
-		// 2. First authenticated packet from Initiator under NewSessionID_R (201) decrypts on Responder
-		// and promotes Responder's outbound TxKey to NewSessionID_I (101)!
-		firstNew, _, err := nextA.Cipher.SealFrame(nil, envelope.FrameData, []byte("first-new-session-packet"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if idx, ok := envelope.PeekReceiverIndex(firstNew); !ok || idx != 201 {
-			t.Fatalf("expected NewSessionID_R=201 on first new packet, got %d", idx)
-		}
-		_, newPT, _, err := prov.Cipher.OpenFrame(nil, firstNew)
-		if err != nil || !bytes.Equal(newPT, []byte("first-new-session-packet")) {
-			t.Fatalf("Responder failed to open first packet under NewSessionID_R: err=%v", err)
-		}
-		prov.ConfirmProvisional()
-		activeTxB = prov
-
-		// Responder now transmits on promoted TxKey (NewSessionID_I = 101).
-		replyNew, _, err := activeTxB.Cipher.SealFrame(nil, envelope.FrameData, []byte("responder-promoted-tx-reply"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if idx, _ := envelope.PeekReceiverIndex(replyNew); idx != 101 {
-			t.Fatalf("expected promoted TxKey reply on NewSessionID_I=101, got %d", idx)
-		}
-		_, repPT, _, err := nextA.Cipher.OpenFrame(nil, replyNew)
-		if err != nil || !bytes.Equal(repPT, []byte("responder-promoted-tx-reply")) {
-			t.Fatalf("Initiator failed to open Responder promoted-TxKey reply: err=%v", err)
-		}
-
-		// 3. Another delayed in-flight packet under old SessionID (200) STILL opens during the 15s overlap window.
-		inFlightOld2, _, err := sessA.Cipher.SealFrame(nil, envelope.FrameData, []byte("second-in-flight-old-pkt"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, oldPT2, _, err := sessB.Cipher.OpenFrame(nil, inFlightOld2); err != nil || !bytes.Equal(oldPT2, []byte("second-in-flight-old-pkt")) {
-			t.Fatalf("delayed old-SessionID packet rejected during 15s overlap: err=%v", err)
-		}
-		t.Logf("DroppedRekeyCommit subtest PASS: OnProvisionalRekey promoted TxKey on first NewSessionID_R packet while preserving 15s old-SessionID overlap")
-	})
+	t.Run("DroppedRekeyCommitPromotesOnFirstNewSessionPacket", runDroppedRekeyCommitSubtest)
 
 	// --- Subtest 3: 128-Packet Burst Reordering & RFC 6479 2048-Packet Anti-Replay ---
-	t.Run("Burst128OutOfOrderAndAntiReplay", func(t *testing.T) {
-		var txKey, rxKey [32]byte
-		var txIV, rxIV [12]byte
-		_, _ = rand.Read(txKey[:])
-		_, _ = rand.Read(rxKey[:])
-		_, _ = rand.Read(txIV[:])
-		_, _ = rand.Read(rxIV[:])
-
-		sender, err := envelope.NewSessionCipher(envelope.SessionKeys{
-			SuiteID:       aead.SuiteAES256GCM,
-			LocalRxIndex:  1001,
-			RemoteRxIndex: 2002,
-			TxKey:         txKey[:],
-			TxIV:          txIV[:],
-			RxKey:         rxKey[:],
-			RxIV:          rxIV[:],
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer sender.Close()
-
-		receiver, err := envelope.NewSessionCipher(envelope.SessionKeys{
-			SuiteID:       aead.SuiteAES256GCM,
-			LocalRxIndex:  2002,
-			RemoteRxIndex: 1001,
-			TxKey:         rxKey[:],
-			TxIV:          rxIV[:],
-			RxKey:         txKey[:],
-			RxIV:          txIV[:],
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer receiver.Close()
-
-		// Seal 128-packet burst (counters 0..127).
-		const burstN = 128
-		type sealedItem struct {
-			ctr     uint64
-			payload []byte
-			wire    []byte
-		}
-		burst := make([]sealedItem, burstN)
-		for i := range burstN {
-			pl := fmt.Appendf(nil, "burst-packet-seq-%04d", i)
-			wire, ctr, err := sender.SealFrame(nil, envelope.FrameData, pl)
-			if err != nil {
-				t.Fatalf("SealFrame(%d): %v", i, err)
-			}
-			burst[i] = sealedItem{ctr: ctr, payload: pl, wire: wire}
-		}
-
-		// Deterministically shuffle all 128 sealed envelopes.
-		rng := mathrand.New(mathrand.NewPCG(20261226, 128))
-		order := rng.Perm(burstN)
-
-		// Deliver all 128 packets completely out-of-order -> assert 100% delivery, zero false replay drops.
-		for _, idx := range order {
-			item := burst[idx]
-			ft, pt, ctr, err := receiver.OpenFrame(nil, item.wire)
-			if err != nil {
-				t.Fatalf("out-of-order burst packet ctr=%d falsely rejected: %v", item.ctr, err)
-			}
-			if ft != envelope.FrameData || ctr != item.ctr || !bytes.Equal(pt, item.payload) {
-				t.Fatalf("burst packet ctr=%d payload/meta mismatch", item.ctr)
-			}
-		}
-
-		// Re-delivering ANY packet from the 128-packet burst must be rejected as replay!
-		for _, idx := range order {
-			if _, _, _, err := receiver.OpenFrame(nil, burst[idx].wire); !errors.Is(err, envelope.ErrReplayDetected) {
-				t.Fatalf("duplicate packet ctr=%d not rejected as ErrReplayDetected: got %v", burst[idx].ctr, err)
-			}
-		}
-
-		// Advance window past 2048 packets: seal counters 128..2248, hold back
-		// ctr=200 (2048 behind 2248 -> outside window) and ctr=201 (2047 behind -> window edge).
-		var pktTooOld, pktAtEdge []byte
-		var pktJump []byte
-		for c := burstN; c <= 2248; c++ {
-			wire, ctr, err := sender.SealFrame(nil, envelope.FrameData, fmt.Appendf(nil, "advance-%d", c))
-			if err != nil {
-				t.Fatal(err)
-			}
-			switch ctr {
-			case 200:
-				pktTooOld = wire
-			case 201:
-				pktAtEdge = wire
-			case 2248:
-				pktJump = wire
-			}
-		}
-		if _, _, _, err := receiver.OpenFrame(nil, pktJump); err != nil {
-			t.Fatalf("window advance ctr=2248 failed: %v", err)
-		}
-		if _, _, _, err := receiver.OpenFrame(nil, pktTooOld); !errors.Is(err, envelope.ErrReplayDetected) {
-			t.Fatalf("ctr=200 (2048 behind 2248) must be rejected as ErrReplayDetected, got %v", err)
-		}
-		if _, _, ctr, err := receiver.OpenFrame(nil, pktAtEdge); err != nil || ctr != 201 {
-			t.Fatalf("ctr=201 (window edge) must be accepted, got ctr=%d err=%v", ctr, err)
-		}
-		if _, _, _, err := receiver.OpenFrame(nil, pktAtEdge); !errors.Is(err, envelope.ErrReplayDetected) {
-			t.Fatalf("replayed window-edge ctr=201 must be rejected, got %v", err)
-		}
-		t.Logf("Burst128 subtest PASS: 128/128 shuffled packets delivered, 128/128 duplicates rejected, >2048-old rejected, edge accepted")
-	})
+	t.Run("Burst128OutOfOrderAndAntiReplay", runBurst128AntiReplaySubtest)
 }

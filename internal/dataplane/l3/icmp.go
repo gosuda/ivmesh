@@ -18,6 +18,29 @@ func isEligibleICMPv4Addr(addr netip.Addr) bool {
 	return true
 }
 
+func validateICMPv4FragNeededInput(origPkt []byte, origInfo PacketInfo) error {
+	if origInfo.IPVersion != 4 || !origInfo.DF {
+		return ErrNotICMPError
+	}
+	// RFC 1122/1812: never send an ICMP error in response to non-initial IPv4 fragments.
+	if origInfo.FragOffset != 0 || (len(origPkt) >= 8 && (binary.BigEndian.Uint16(origPkt[6:8])&0x1fff) != 0) {
+		return ErrNotICMPError
+	}
+	// RFC 1122/1812: never send an ICMP error in response to ICMP errors or
+	// non-echo ICMP messages (such as Redirect type 5).
+	if origInfo.Proto == ProtoICMP && origInfo.ICMPType != 8 && origInfo.ICMPType != 0 {
+		return ErrNotICMPError
+	}
+	// RFC 1122/1812: never send an ICMP error for multicast/broadcast/unspecified addresses.
+	if !isEligibleICMPv4Addr(origInfo.DstIP) || !isEligibleICMPv4Addr(origInfo.SrcIP) {
+		return ErrNotICMPError
+	}
+	if origInfo.TotalLen < origInfo.IPHeaderLen || origInfo.TotalLen > len(origPkt) {
+		return ErrMalformedIPHeader
+	}
+	return nil
+}
+
 // SynthesizeICMPv4FragNeeded builds a local ICMPv4 Destination Unreachable /
 // Fragmentation Needed (Type 3, Code 4) packet advertising nextHopMTU back to
 // the sender of an oversized DF IPv4 packet.
@@ -27,30 +50,11 @@ func isEligibleICMPv4Addr(addr netip.Addr) bool {
 // If routerIP is a valid IPv4 address it is used as the ICMP source IP; otherwise
 // origInfo.DstIP is used.
 func SynthesizeICMPv4FragNeeded(dstBuf, origPkt []byte, origInfo PacketInfo, routerIP netip.Addr, nextHopMTU uint16) ([]byte, error) {
-	if origInfo.IPVersion != 4 || !origInfo.DF {
-		return nil, ErrNotICMPError
-	}
-	// RFC 1122/1812: never send an ICMP error in response to non-initial IPv4 fragments.
-	if origInfo.FragOffset != 0 || (len(origPkt) >= 8 && (binary.BigEndian.Uint16(origPkt[6:8])&0x1fff) != 0) {
-		return nil, ErrNotICMPError
-	}
-	// RFC 1122/1812: never send an ICMP error in response to ICMP errors or
-	// non-echo ICMP messages (such as Redirect type 5).
-	if origInfo.Proto == ProtoICMP && origInfo.ICMPType != 8 && origInfo.ICMPType != 0 {
-		return nil, ErrNotICMPError
-	}
-	// RFC 1122/1812: never send an ICMP error for multicast/broadcast/unspecified addresses.
-	if !isEligibleICMPv4Addr(origInfo.DstIP) || !isEligibleICMPv4Addr(origInfo.SrcIP) {
-		return nil, ErrNotICMPError
-	}
-	if origInfo.TotalLen < origInfo.IPHeaderLen || origInfo.TotalLen > len(origPkt) {
-		return nil, ErrMalformedIPHeader
+	if err := validateICMPv4FragNeededInput(origPkt, origInfo); err != nil {
+		return nil, err
 	}
 
-	quoteLen := origInfo.IPHeaderLen + 8
-	if quoteLen > origInfo.TotalLen {
-		quoteLen = origInfo.TotalLen
-	}
+	quoteLen := min(origInfo.IPHeaderLen+8, origInfo.TotalLen)
 	totalLen := 20 + 8 + quoteLen
 
 	var out []byte

@@ -254,7 +254,7 @@ func (b *Bus) HandleInboundReplicaFrame(from protocol.ReplicaIndex, wire []byte)
 		member, raw, err = b.cfg.Auth.OpenFromReplica(from, wire)
 		if err != nil {
 			b.authFailures.Add(1)
-			return fmt.Errorf("%w: %v", ErrAuthFailed, err)
+			return fmt.Errorf("%w: %w", ErrAuthFailed, err)
 		}
 	} else {
 		// Deterministic test fallback member ID (never used in production without Auth).
@@ -316,7 +316,7 @@ func (b *Bus) HandleInboundClientFrame(wire []byte) error {
 		_, raw, err = b.cfg.Auth.OpenFromClient(wire)
 		if err != nil {
 			b.authFailures.Add(1)
-			return fmt.Errorf("%w: %v", ErrAuthFailed, err)
+			return fmt.Errorf("%w: %w", ErrAuthFailed, err)
 		}
 	}
 	frame, err := b.pool.AcquireEncoded(raw)
@@ -349,32 +349,30 @@ func (b *Bus) runPeerWorker(_ protocol.ReplicaIndex, q chan queuedReplicaFrame) 
 	for {
 		select {
 		case item := <-q:
-			raw, err := item.frame.Bytes()
-			if err == nil && b.cfg.Transport != nil {
-				wire := raw
-				if b.cfg.Auth != nil {
-					if sealed, serr := b.cfg.Auth.SealToReplica(item.to, raw); serr == nil {
-						wire = sealed
-					} else {
-						b.authFailures.Add(1)
-						item.frame.Release()
-						continue
-					}
-				}
-				_ = b.cfg.Transport.WriteReplica(item.to, wire)
-			}
-			item.frame.Release()
+			b.processPeerFrame(item)
 		case <-b.ctx.Done():
-			for {
-				select {
-				case item := <-q:
-					item.frame.Release()
-				default:
-					return
-				}
-			}
+			drainPeerQueue(q)
+			return
 		}
 	}
+}
+
+func (b *Bus) processPeerFrame(item queuedReplicaFrame) {
+	defer item.frame.Release()
+	raw, err := item.frame.Bytes()
+	if err != nil || b.cfg.Transport == nil {
+		return
+	}
+	wire := raw
+	if b.cfg.Auth != nil {
+		sealed, serr := b.cfg.Auth.SealToReplica(item.to, raw)
+		if serr != nil {
+			b.authFailures.Add(1)
+			return
+		}
+		wire = sealed
+	}
+	_ = b.cfg.Transport.WriteReplica(item.to, wire)
 }
 
 func (b *Bus) runClientWorker() {
@@ -382,45 +380,46 @@ func (b *Bus) runClientWorker() {
 	for {
 		select {
 		case item := <-b.clientQ:
-			raw, err := item.frame.Bytes()
-			if err == nil {
-				// Copy raw bytes synchronously before releasing frame so async
-				// ManagedClient delivery never touches pooled memory.
-				cp := make([]byte, len(raw))
-				copy(cp, raw)
-				item.frame.Release()
-
-				b.mu.RLock()
-				cb := b.clients[item.to]
-				b.mu.RUnlock()
-				if cb != nil {
-					cb(b.cfg.LocalIndex, cp)
-				} else if b.cfg.Transport != nil {
-					wire := cp
-					if b.cfg.Auth != nil {
-						if sealed, serr := b.cfg.Auth.SealToClient(item.to, cp); serr == nil {
-							wire = sealed
-						} else {
-							b.authFailures.Add(1)
-							continue
-						}
-					}
-					_ = b.cfg.Transport.WriteClient(item.to, wire)
-				}
-			} else {
-				item.frame.Release()
-			}
+			b.processClientFrame(item)
 		case <-b.ctx.Done():
-			for {
-				select {
-				case item := <-b.clientQ:
-					item.frame.Release()
-				default:
-					return
-				}
-			}
+			drainClientQueue(b.clientQ)
+			return
 		}
 	}
+}
+
+func (b *Bus) processClientFrame(item queuedClientFrame) {
+	raw, err := item.frame.Bytes()
+	if err != nil {
+		item.frame.Release()
+		return
+	}
+	// Copy raw bytes synchronously before releasing frame so async
+	// ManagedClient delivery never touches pooled memory.
+	cp := make([]byte, len(raw))
+	copy(cp, raw)
+	item.frame.Release()
+
+	b.mu.RLock()
+	cb := b.clients[item.to]
+	b.mu.RUnlock()
+	if cb != nil {
+		cb(b.cfg.LocalIndex, cp)
+		return
+	}
+	if b.cfg.Transport == nil {
+		return
+	}
+	wire := cp
+	if b.cfg.Auth != nil {
+		sealed, serr := b.cfg.Auth.SealToClient(item.to, cp)
+		if serr != nil {
+			b.authFailures.Add(1)
+			return
+		}
+		wire = sealed
+	}
+	_ = b.cfg.Transport.WriteClient(item.to, wire)
 }
 
 func (b *Bus) runClientOutboundWorker() {
@@ -431,23 +430,27 @@ func (b *Bus) runClientOutboundWorker() {
 			if b.ctx.Err() != nil {
 				return
 			}
-			if b.cfg.Transport == nil {
-				continue
-			}
-			wire := item.raw
-			if b.cfg.Auth != nil {
-				sealed, err := b.cfg.Auth.SealToReplica(item.to, item.raw)
-				if err != nil {
-					b.authFailures.Add(1)
-					continue
-				}
-				wire = sealed
-			}
-			_ = b.cfg.Transport.WriteReplica(item.to, wire)
+			b.sendClientOutbound(item)
 		case <-b.ctx.Done():
 			return
 		}
 	}
+}
+
+func (b *Bus) sendClientOutbound(item queuedClientOutbound) {
+	if b.cfg.Transport == nil {
+		return
+	}
+	wire := item.raw
+	if b.cfg.Auth != nil {
+		sealed, err := b.cfg.Auth.SealToReplica(item.to, item.raw)
+		if err != nil {
+			b.authFailures.Add(1)
+			return
+		}
+		wire = sealed
+	}
+	_ = b.cfg.Transport.WriteReplica(item.to, wire)
 }
 
 // ClientBus returns a replication.MessageBus suitable for a local ManagedClient

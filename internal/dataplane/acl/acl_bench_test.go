@@ -13,7 +13,7 @@ func buildBenchPolicy128(b *testing.B) *CompiledPolicy {
 	rules := make([]RuleSpec, 0, 128)
 
 	// 16 explicit deny rules (explicit-deny-overrides-allow).
-	for i := 0; i < 16; i++ {
+	for i := range 16 {
 		rules = append(rules, RuleSpec{
 			ID:     fmt.Sprintf("deny-%03d", i),
 			Src:    []string{fmt.Sprintf("tag:svc-%02d", i)},
@@ -25,7 +25,7 @@ func buildBenchPolicy128(b *testing.B) *CompiledPolicy {
 	}
 
 	// 112 allow rules covering tags, prefixes, protocols, and port ranges.
-	for i := 0; i < 110; i++ {
+	for i := range 110 {
 		rules = append(rules, RuleSpec{
 			ID:     fmt.Sprintf("allow-%03d", i),
 			Src:    []string{fmt.Sprintf("tag:tier-%02d", i%32)},

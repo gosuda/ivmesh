@@ -19,14 +19,14 @@ const (
 	KEMSuiteP521Classical  uint16 = 0x0003
 
 	// NIST Category 5 signature wire suite IDs.
-	SignSuiteMLDSA87Ed448   uint16 = 0x0101
+	SignSuiteMLDSA87Ed448    uint16 = 0x0101
 	SignSuiteSLHDSASHAKE256s uint16 = 0x0102
 	SignSuiteSLHDSASHAKE256f uint16 = 0x0103
 	SignSuiteSLHDSASHA2256s  uint16 = 0x0104
 	SignSuiteSLHDSASHA2256f  uint16 = 0x0105
 
 	// 256-bit AEAD wire suite IDs.
-	AEADSuiteAES256GCM        uint16 = 0x0201
+	AEADSuiteAES256GCM         uint16 = 0x0201
 	AEADSuiteXChaCha20Poly1305 uint16 = 0x0202
 
 	// Network and addressing defaults.

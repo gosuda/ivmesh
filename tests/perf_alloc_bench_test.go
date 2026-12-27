@@ -129,7 +129,16 @@ func newPerfTestCA(tb testing.TB, meshID string) *perfTestCA {
 	}
 }
 
-func (ca *perfTestCA) issueNodeCert(tb testing.TB, nodeID [16]byte, destHash ivnp.Hash, ipv4, ipv6 string, tags []string, serial uint64) (*cert.NodeCert, []byte) {
+type perfNodeCertSpec struct {
+	nodeID   [16]byte
+	destHash ivnp.Hash
+	ipv4     string
+	ipv6     string
+	tags     []string
+	serial   uint64
+}
+
+func (ca *perfTestCA) issueNodeCert(tb testing.TB, spec perfNodeCertSpec) (*cert.NodeCert, []byte) {
 	tb.Helper()
 	sigSuite := sign.Default()
 	pub, priv, err := sigSuite.GenerateKey(rand.Reader)
@@ -139,16 +148,16 @@ func (ca *perfTestCA) issueNodeCert(tb testing.TB, nodeID [16]byte, destHash ivn
 	now := time.Now().Unix()
 	nc := &cert.NodeCert{
 		MeshID:          ca.meshID,
-		NodeID:          nodeID,
+		NodeID:          spec.nodeID,
 		IdentitySuiteID: sign.SuiteMLDSA87Ed448,
 		IdentityPubKey:  pub,
-		IVNPDestHash:    [32]byte(destHash),
-		MeshIPv4:        ipv4,
-		MeshIPv6:        ipv6,
-		Tags:            tags,
+		IVNPDestHash:    [32]byte(spec.destHash),
+		MeshIPv4:        spec.ipv4,
+		MeshIPv6:        spec.ipv6,
+		Tags:            spec.tags,
 		NotBefore:       now - 60,
 		NotAfter:        now + 86400,
-		Serial:          serial,
+		Serial:          spec.serial,
 		KeyEpoch:        1,
 	}
 	s1, err := cert.SignNodeCert(rand.Reader, nc, ca.rep1ID, sign.SuiteMLDSA87Ed448, ca.rep1Priv)
@@ -201,6 +210,101 @@ type liveEnginePair struct {
 	cleanup func()
 }
 
+type perfEngineSpec struct {
+	meshID       string
+	netID        uint32
+	partSecret   []byte
+	profile      engine.ResourceProfile
+	id           *ivnp.Identity
+	bind         netip.AddrPort
+	dev          *device.ChannelPacketDevice
+	nodeCert     *cert.NodeCert
+	nodePriv     []byte
+	trustBundle  *cert.ReplicaTrustBundle
+	policy       *acl.CompiledPolicy
+	mountedCIDRs []netip.Prefix
+	logger       *slog.Logger
+}
+
+func newPerfEngine(ctx context.Context, spec perfEngineSpec) (*engine.Engine, error) {
+	return engine.New(ctx, engine.EngineConfig{
+		IVNP: engine.IVNPOptions{
+			MeshID:          spec.meshID,
+			NetID:           spec.netID,
+			PartitionSecret: spec.partSecret,
+			Mode:            engine.ModeDirectZeroHop,
+			Profile:         spec.profile,
+			IsRelay:         true,
+			Identity:        spec.id,
+			EnableVQUIC:     true,
+			DisableVTLS:     true,
+			VQUICBind:       spec.bind,
+			VQUICAdvertised: spec.bind,
+			VQUICSNIs:       []string{"fonts.gstatic.com"},
+			Logger:          spec.logger,
+		},
+		Device: spec.dev,
+		Handshake: handshake.Config{
+			MeshID:         spec.meshID,
+			KEMSuiteID:     kem.SuiteP521MLKEM1024,
+			OfferedAEADs:   []uint16{aead.SuiteAES256GCM, aead.SuiteXChaCha20Poly1305},
+			PreferredAEADs: []uint16{aead.SuiteAES256GCM},
+			LocalCert:      spec.nodeCert,
+			LocalPrivKey:   spec.nodePriv,
+			TrustBundle:    spec.trustBundle,
+		},
+		Policy:       spec.policy,
+		LocalContext: cryptokey.LocalContext{MountedMeshCIDRs: spec.mountedCIDRs},
+		Logger:       spec.logger,
+	})
+}
+
+func signPerfEndpoints(tb testing.TB, meshID string, nodeID [16]byte, eng *engine.Engine, priv []byte) *cert.NodeEndpoints {
+	tb.Helper()
+	ri, err := eng.ExportLocalRouterInfo()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	ep := &cert.NodeEndpoints{
+		MeshID:             meshID,
+		NodeID:             nodeID,
+		Seq:                1,
+		ExpiresAt:          time.Now().Unix() + 3600,
+		IVNPRouterHash:     [32]byte(eng.Router().Hash()),
+		IVNPDestB32:        eng.Destination().B32(),
+		IVNPRouterInfoWire: ri,
+	}
+	if err := cert.SignNodeEndpoints(rand.Reader, ep, sign.SuiteMLDSA87Ed448, priv); err != nil {
+		tb.Fatal(err)
+	}
+	return ep
+}
+
+func warmupLiveEnginePair(tb testing.TB, ctx context.Context, pair *liveEnginePair) {
+	tb.Helper()
+	warmupA := buildPerfIPv4UDP(pair.ipA4, pair.ipB4, 41000, 9000, []byte("warmup-a-to-b"))
+	if err := pair.devA.InjectOutbound(ctx, warmupA); err != nil {
+		tb.Fatal(err)
+	}
+	wCtx, wCancel := context.WithTimeout(ctx, 15*time.Second)
+	gotWarmup, err := pair.devB.ReceiveInbound(wCtx)
+	wCancel()
+	if err != nil || !bytes.Equal(gotWarmup, warmupA) {
+		tb.Fatalf("warmup A->B failed: err=%v len=%d", err, len(gotWarmup))
+	}
+
+	warmupB := buildPerfIPv4UDP(pair.ipB4, pair.ipA4, 9000, 41000, []byte("warmup-b-to-a"))
+	if err := pair.devB.InjectOutbound(ctx, warmupB); err != nil {
+		tb.Fatal(err)
+	}
+	wCtx2, wCancel2 := context.WithTimeout(ctx, 10*time.Second)
+	gotWarmupB, err := pair.devA.ReceiveInbound(wCtx2)
+	wCancel2()
+	if err != nil || !bytes.Equal(gotWarmupB, warmupB) {
+		tb.Fatalf("warmup B->A failed: err=%v len=%d", err, len(gotWarmupB))
+	}
+}
+
 func startLiveEnginePair(tb testing.TB, ctx context.Context, meshID string, netID uint32, profile engine.ResourceProfile) *liveEnginePair {
 	tb.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -223,27 +327,29 @@ func startLiveEnginePair(tb testing.TB, ctx context.Context, meshID string, netI
 	ipA6 := netip.MustParseAddr("fd11:2233:4455::10")
 	ipB6 := netip.MustParseAddr("fd11:2233:4455::20")
 
-	certA, privA := ca.issueNodeCert(tb, nodeIDA, ivnp.Hash(idA.Hash()), ipA4.String(), ipA6.String(), []string{"tag:node"}, 100)
-	certB, privB := ca.issueNodeCert(tb, nodeIDB, ivnp.Hash(idB.Hash()), ipB4.String(), ipB6.String(), []string{"tag:node"}, 200)
+	certA, privA := ca.issueNodeCert(tb, perfNodeCertSpec{
+		nodeID: nodeIDA, destHash: ivnp.Hash(idA.Hash()),
+		ipv4: ipA4.String(), ipv6: ipA6.String(), tags: []string{"tag:node"}, serial: 100,
+	})
+	certB, privB := ca.issueNodeCert(tb, perfNodeCertSpec{
+		nodeID: nodeIDB, destHash: ivnp.Hash(idB.Hash()),
+		ipv4: ipB4.String(), ipv6: ipB6.String(), tags: []string{"tag:node"}, serial: 200,
+	})
 
 	policy, err := acl.Compile(acl.PolicySpec{
 		DefaultAction: acl.ActionDeny,
-		Rules: []acl.RuleSpec{
-			{
-				ID:     "allow-nodes",
-				Src:    []string{"tag:node"},
-				Dst:    []string{"tag:node"},
-				Proto:  "any",
-				Action: acl.ActionAllow,
-			},
-		},
+		Rules: []acl.RuleSpec{{
+			ID:     "allow-nodes",
+			Src:    []string{"tag:node"},
+			Dst:    []string{"tag:node"},
+			Proto:  "any",
+			Action: acl.ActionAllow,
+		}},
 	})
 	if err != nil {
 		tb.Fatal(err)
 	}
 
-	bindA := reservePerfLoopbackUDP(tb)
-	bindB := reservePerfLoopbackUDP(tb)
 	batchSize := 64
 	if profile == engine.ProfileMobile {
 		batchSize = device.MobileBatchSize
@@ -251,82 +357,32 @@ func startLiveEnginePair(tb testing.TB, ctx context.Context, meshID string, netI
 	devA := device.NewChannelPacketDevice("perf-a", l3.DefaultTUNMTU, 128, batchSize)
 	devB := device.NewChannelPacketDevice("perf-b", l3.DefaultTUNMTU, 128, batchSize)
 
-	partSecret := []byte("perf-loopback-partition-secret")
-	mountedCIDRs := []netip.Prefix{
-		netip.MustParsePrefix("10.240.0.0/16"),
-		netip.MustParsePrefix("fd11:2233:4455::/48"),
+	baseSpec := perfEngineSpec{
+		meshID:      meshID,
+		netID:       netID,
+		partSecret:  []byte("perf-loopback-partition-secret"),
+		profile:     profile,
+		trustBundle: ca.trustBundle,
+		policy:      policy,
+		mountedCIDRs: []netip.Prefix{
+			netip.MustParsePrefix("10.240.0.0/16"),
+			netip.MustParsePrefix("fd11:2233:4455::/48"),
+		},
+		logger: logger,
 	}
 
-	engA, err := engine.New(ctx, engine.EngineConfig{
-		IVNP: engine.IVNPOptions{
-			MeshID:          meshID,
-			NetID:           netID,
-			PartitionSecret: partSecret,
-			Mode:            engine.ModeDirectZeroHop,
-			Profile:         profile,
-			IsRelay:         true,
-			Identity:        idA,
-			EnableVQUIC:     true,
-			DisableVTLS:     true,
-			VQUICBind:       bindA,
-			VQUICAdvertised: bindA,
-			VQUICSNIs:       []string{"fonts.gstatic.com"},
-			Logger:          logger,
-		},
-		Device: devA,
-		Handshake: handshake.Config{
-			MeshID:         meshID,
-			KEMSuiteID:     kem.SuiteP521MLKEM1024,
-			OfferedAEADs:   []uint16{aead.SuiteAES256GCM, aead.SuiteXChaCha20Poly1305},
-			PreferredAEADs: []uint16{aead.SuiteAES256GCM},
-			LocalCert:      certA,
-			LocalPrivKey:   privA,
-			TrustBundle:    ca.trustBundle,
-		},
-		Policy: policy,
-		LocalContext: cryptokey.LocalContext{
-			MountedMeshCIDRs: mountedCIDRs,
-		},
-		Logger: logger,
-	})
+	specA := baseSpec
+	specA.id, specA.bind, specA.dev, specA.nodeCert, specA.nodePriv = idA, reservePerfLoopbackUDP(tb), devA, certA, privA
+	engA, err := newPerfEngine(ctx, specA)
 	if err != nil {
 		idA.ReleaseSensitive()
 		idB.ReleaseSensitive()
 		tb.Fatalf("engine.New(A): %v", err)
 	}
 
-	engB, err := engine.New(ctx, engine.EngineConfig{
-		IVNP: engine.IVNPOptions{
-			MeshID:          meshID,
-			NetID:           netID,
-			PartitionSecret: partSecret,
-			Mode:            engine.ModeDirectZeroHop,
-			Profile:         profile,
-			IsRelay:         true,
-			Identity:        idB,
-			EnableVQUIC:     true,
-			DisableVTLS:     true,
-			VQUICBind:       bindB,
-			VQUICAdvertised: bindB,
-			VQUICSNIs:       []string{"fonts.gstatic.com"},
-			Logger:          logger,
-		},
-		Device: devB,
-		Handshake: handshake.Config{
-			MeshID:         meshID,
-			KEMSuiteID:     kem.SuiteP521MLKEM1024,
-			OfferedAEADs:   []uint16{aead.SuiteAES256GCM, aead.SuiteXChaCha20Poly1305},
-			PreferredAEADs: []uint16{aead.SuiteAES256GCM},
-			LocalCert:      certB,
-			LocalPrivKey:   privB,
-			TrustBundle:    ca.trustBundle,
-		},
-		Policy: policy,
-		LocalContext: cryptokey.LocalContext{
-			MountedMeshCIDRs: mountedCIDRs,
-		},
-		Logger: logger,
-	})
+	specB := baseSpec
+	specB.id, specB.bind, specB.dev, specB.nodeCert, specB.nodePriv = idB, reservePerfLoopbackUDP(tb), devB, certB, privB
+	engB, err := newPerfEngine(ctx, specB)
 	if err != nil {
 		_ = engA.Close()
 		idA.ReleaseSensitive()
@@ -334,39 +390,8 @@ func startLiveEnginePair(tb testing.TB, ctx context.Context, meshID string, netI
 		tb.Fatalf("engine.New(B): %v", err)
 	}
 
-	riA, err := engA.ExportLocalRouterInfo()
-	if err != nil {
-		tb.Fatal(err)
-	}
-	riB, err := engB.ExportLocalRouterInfo()
-	if err != nil {
-		tb.Fatal(err)
-	}
-	epA := &cert.NodeEndpoints{
-		MeshID:             meshID,
-		NodeID:             nodeIDA,
-		Seq:                1,
-		ExpiresAt:          time.Now().Unix() + 3600,
-		IVNPRouterHash:     [32]byte(engA.Router().Hash()),
-		IVNPDestB32:        engA.Destination().B32(),
-		IVNPRouterInfoWire: riA,
-	}
-	if err := cert.SignNodeEndpoints(rand.Reader, epA, sign.SuiteMLDSA87Ed448, privA); err != nil {
-		tb.Fatal(err)
-	}
-	epB := &cert.NodeEndpoints{
-		MeshID:             meshID,
-		NodeID:             nodeIDB,
-		Seq:                1,
-		ExpiresAt:          time.Now().Unix() + 3600,
-		IVNPRouterHash:     [32]byte(engB.Router().Hash()),
-		IVNPDestB32:        engB.Destination().B32(),
-		IVNPRouterInfoWire: riB,
-	}
-	if err := cert.SignNodeEndpoints(rand.Reader, epB, sign.SuiteMLDSA87Ed448, privB); err != nil {
-		tb.Fatal(err)
-	}
-
+	epA := signPerfEndpoints(tb, meshID, nodeIDA, engA, privA)
+	epB := signPerfEndpoints(tb, meshID, nodeIDB, engB, privB)
 	if err := engA.UpsertPeer(ctx, engine.PeerConfig{Cert: certB, Endpoints: epB}); err != nil {
 		tb.Fatalf("engA.UpsertPeer(B): %v", err)
 	}
@@ -380,39 +405,7 @@ func startLiveEnginePair(tb testing.TB, ctx context.Context, meshID string, netI
 		tb.Fatalf("engB.WaitReady: %v", err)
 	}
 
-	// Warm up Cat-5 handshake and bidirectional path before returning.
-	warmupA := buildPerfIPv4UDP(ipA4, ipB4, 41000, 9000, []byte("warmup-a-to-b"))
-	if err := devA.InjectOutbound(ctx, warmupA); err != nil {
-		tb.Fatal(err)
-	}
-	wCtx, wCancel := context.WithTimeout(ctx, 15*time.Second)
-	gotWarmup, err := devB.ReceiveInbound(wCtx)
-	wCancel()
-	if err != nil || !bytes.Equal(gotWarmup, warmupA) {
-		tb.Fatalf("warmup A->B failed: err=%v len=%d", err, len(gotWarmup))
-	}
-
-	warmupB := buildPerfIPv4UDP(ipB4, ipA4, 9000, 41000, []byte("warmup-b-to-a"))
-	if err := devB.InjectOutbound(ctx, warmupB); err != nil {
-		tb.Fatal(err)
-	}
-	wCtx2, wCancel2 := context.WithTimeout(ctx, 10*time.Second)
-	gotWarmupB, err := devA.ReceiveInbound(wCtx2)
-	wCancel2()
-	if err != nil || !bytes.Equal(gotWarmupB, warmupB) {
-		tb.Fatalf("warmup B->A failed: err=%v len=%d", err, len(gotWarmupB))
-	}
-
-	cleanup := func() {
-		_ = engA.Close()
-		_ = engB.Close()
-		_ = devA.Close()
-		_ = devB.Close()
-		idA.ReleaseSensitive()
-		idB.ReleaseSensitive()
-	}
-
-	return &liveEnginePair{
+	pair := &liveEnginePair{
 		engA:    engA,
 		engB:    engB,
 		devA:    devA,
@@ -421,7 +414,42 @@ func startLiveEnginePair(tb testing.TB, ctx context.Context, meshID string, netI
 		nodeIDB: nodeIDB,
 		ipA4:    ipA4,
 		ipB4:    ipB4,
-		cleanup: cleanup,
+		cleanup: func() {
+			_ = engA.Close()
+			_ = engB.Close()
+			_ = devA.Close()
+			_ = devB.Close()
+			idA.ReleaseSensitive()
+			idB.ReleaseSensitive()
+		},
+	}
+	warmupLiveEnginePair(tb, ctx, pair)
+	return pair
+}
+
+func runPerfBurstRoundTrip(b *testing.B, ctx context.Context, pair *liveEnginePair, pktA, pktB []byte, burst int) {
+	b.Helper()
+	for range burst {
+		if err := pair.devA.InjectOutbound(ctx, pktA); err != nil {
+			b.Fatalf("InjectOutbound A->B: %v", err)
+		}
+	}
+	for range burst {
+		gotB, err := pair.devB.ReceiveInbound(ctx)
+		if err != nil || len(gotB) != len(pktA) {
+			b.Fatalf("ReceiveInbound B: len=%d err=%v", len(gotB), err)
+		}
+	}
+	for range burst {
+		if err := pair.devB.InjectOutbound(ctx, pktB); err != nil {
+			b.Fatalf("InjectOutbound B->A: %v", err)
+		}
+	}
+	for range burst {
+		gotA, err := pair.devA.ReceiveInbound(ctx)
+		if err != nil || len(gotA) != len(pktB) {
+			b.Fatalf("ReceiveInbound A: len=%d err=%v", len(gotA), err)
+		}
 	}
 }
 
@@ -444,28 +472,7 @@ func BenchmarkDataplaneEngineThroughput(b *testing.B) {
 	b.SetBytes(roundTripBytes)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		for j := 0; j < burst; j++ {
-			if err := pair.devA.InjectOutbound(ctx, pktA); err != nil {
-				b.Fatalf("InjectOutbound A->B: %v", err)
-			}
-		}
-		for j := 0; j < burst; j++ {
-			gotB, err := pair.devB.ReceiveInbound(ctx)
-			if err != nil || len(gotB) != len(pktA) {
-				b.Fatalf("ReceiveInbound B: len=%d err=%v", len(gotB), err)
-			}
-		}
-		for j := 0; j < burst; j++ {
-			if err := pair.devB.InjectOutbound(ctx, pktB); err != nil {
-				b.Fatalf("InjectOutbound B->A: %v", err)
-			}
-		}
-		for j := 0; j < burst; j++ {
-			gotA, err := pair.devA.ReceiveInbound(ctx)
-			if err != nil || len(gotA) != len(pktB) {
-				b.Fatalf("ReceiveInbound A: len=%d err=%v", len(gotA), err)
-			}
-		}
+		runPerfBurstRoundTrip(b, ctx, pair, pktA, pktB, burst)
 	}
 	b.StopTimer()
 }
@@ -628,18 +635,8 @@ func waitForGoroutinesNear(t *testing.T, baseline, tolerance int, timeout time.D
 	return cur
 }
 
-func TestMobileMemoryCeilingAndGoroutineStability(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-
-	// Record clean goroutine and heap baseline.
-	runtime.GC()
-	runtime.GC()
-	baselineGoroutines := runtime.NumGoroutine()
-	var baseMem runtime.MemStats
-	runtime.ReadMemStats(&baseMem)
-
-	// 1. Exercise pkg/mobile.Controller with a real ProfileMobile EngineConfig.
+func exerciseMobileController(t *testing.T, ctx context.Context) {
+	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	ca := newPerfTestCA(t, "mobile-ctrl-mesh")
 	mobID, err := ivnp.GenerateIdentity()
@@ -648,7 +645,10 @@ func TestMobileMemoryCeilingAndGoroutineStability(t *testing.T) {
 	}
 	defer mobID.ReleaseSensitive()
 	mobNodeID := [16]byte{0x44, 0x55, 0x66, 0x77}
-	mobCert, mobPriv := ca.issueNodeCert(t, mobNodeID, ivnp.Hash(mobID.Hash()), "10.240.0.50", "fd11:2233:4455::50", []string{"tag:mobile"}, 50)
+	mobCert, mobPriv := ca.issueNodeCert(t, perfNodeCertSpec{
+		nodeID: mobNodeID, destHash: ivnp.Hash(mobID.Hash()),
+		ipv4: "10.240.0.50", ipv6: "fd11:2233:4455::50", tags: []string{"tag:mobile"}, serial: 50,
+	})
 	mobDev := device.NewChannelPacketDevice("utun-mobile-test", mobile.DefaultMobileMTU, 32, device.MobileBatchSize)
 	ctrl := mobile.NewController()
 	if err := ctrl.Start(ctx, mobile.TunnelConfig{
@@ -690,22 +690,15 @@ func TestMobileMemoryCeilingAndGoroutineStability(t *testing.T) {
 	if err := ctrl.Stop(); err != nil {
 		t.Fatalf("mobile.Controller.Stop: %v", err)
 	}
+}
 
-	// 2. Run a live ProfileMobile dataplane pair with burst encrypted traffic + repeated soft rekeys.
-	pair := startLiveEnginePair(t, ctx, "mobile-dp-mesh", 113, engine.ProfileMobile)
-
-	// Measure steady-state heap right after mobile engine initialization and warmup
-	// (excluding one-time global crypto tables and IVNP router baseline structures).
-	runtime.GC()
-	runtime.GC()
-	var steadyBaseMem runtime.MemStats
-	runtime.ReadMemStats(&steadyBaseMem)
-
+func runMobileTrafficAndRekeyRounds(t *testing.T, ctx context.Context, pair *liveEnginePair) {
+	t.Helper()
 	pkt := buildPerfIPv4UDP(pair.ipA4, pair.ipB4, 44000, 9000, bytes.Repeat([]byte{0x3c}, 900))
 	const rounds = 2
 	const pktsPerRound = 32
-	for round := 0; round < rounds; round++ {
-		for i := 0; i < pktsPerRound; i++ {
+	for round := range rounds {
+		for i := range pktsPerRound {
 			if err := pair.devA.InjectOutbound(ctx, pkt); err != nil {
 				t.Fatalf("round %d pkt %d InjectOutbound: %v", round, i, err)
 			}
@@ -723,6 +716,33 @@ func TestMobileMemoryCeilingAndGoroutineStability(t *testing.T) {
 		}
 		rkCancel()
 	}
+}
+
+func TestMobileMemoryCeilingAndGoroutineStability(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	// Record clean goroutine and heap baseline.
+	runtime.GC()
+	runtime.GC()
+	baselineGoroutines := runtime.NumGoroutine()
+	var baseMem runtime.MemStats
+	runtime.ReadMemStats(&baseMem)
+
+	// 1. Exercise pkg/mobile.Controller with a real ProfileMobile EngineConfig.
+	exerciseMobileController(t, ctx)
+
+	// 2. Run a live ProfileMobile dataplane pair with burst encrypted traffic + repeated soft rekeys.
+	pair := startLiveEnginePair(t, ctx, "mobile-dp-mesh", 113, engine.ProfileMobile)
+
+	// Measure steady-state heap right after mobile engine initialization and warmup
+	// (excluding one-time global crypto tables and IVNP router baseline structures).
+	runtime.GC()
+	runtime.GC()
+	var steadyBaseMem runtime.MemStats
+	runtime.ReadMemStats(&steadyBaseMem)
+
+	runMobileTrafficAndRekeyRounds(t, ctx, pair)
 
 	// Verify:
 	// (a) Traffic + soft-rekey dataplane heap growth stays well below the 4 MiB dataplane budget.

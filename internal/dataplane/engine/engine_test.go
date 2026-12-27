@@ -5,8 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
-	"io"
-	"log/slog"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -17,14 +15,9 @@ import (
 	"gosuda.org/ivnp/veil"
 
 	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
-	"gosuda.org/ivmesh/internal/crypto/aead"
 	"gosuda.org/ivmesh/internal/crypto/cert"
 	"gosuda.org/ivmesh/internal/crypto/envelope"
-	"gosuda.org/ivmesh/internal/crypto/handshake"
-	"gosuda.org/ivmesh/internal/crypto/kem"
 	"gosuda.org/ivmesh/internal/crypto/sign"
-	"gosuda.org/ivmesh/internal/dataplane/acl"
-	"gosuda.org/ivmesh/internal/dataplane/cryptokey"
 	"gosuda.org/ivmesh/internal/dataplane/device"
 	"gosuda.org/ivmesh/internal/dataplane/l3"
 )
@@ -126,7 +119,16 @@ func newTestCA(t *testing.T, meshID string) *testCA {
 	}
 }
 
-func (ca *testCA) issueNodeCert(t *testing.T, nodeID [16]byte, destHash ivnp.Hash, ipv4, ipv6 string, tags []string, serial uint64) (*cert.NodeCert, []byte) {
+type testNodeCertSpec struct {
+	nodeID   [16]byte
+	destHash ivnp.Hash
+	ipv4     string
+	ipv6     string
+	tags     []string
+	serial   uint64
+}
+
+func (ca *testCA) issueNodeCert(t *testing.T, spec testNodeCertSpec) (*cert.NodeCert, []byte) {
 	t.Helper()
 	sigSuite, err := sign.Lookup(sign.SuiteMLDSA87Ed448)
 	if err != nil {
@@ -139,16 +141,16 @@ func (ca *testCA) issueNodeCert(t *testing.T, nodeID [16]byte, destHash ivnp.Has
 	now := time.Now().Unix()
 	nc := &cert.NodeCert{
 		MeshID:          ca.meshID,
-		NodeID:          nodeID,
+		NodeID:          spec.nodeID,
 		IdentitySuiteID: sign.SuiteMLDSA87Ed448,
 		IdentityPubKey:  pub,
-		IVNPDestHash:    [32]byte(destHash),
-		MeshIPv4:        ipv4,
-		MeshIPv6:        ipv6,
-		Tags:            tags,
+		IVNPDestHash:    [32]byte(spec.destHash),
+		MeshIPv4:        spec.ipv4,
+		MeshIPv6:        spec.ipv6,
+		Tags:            spec.tags,
 		NotBefore:       now - 60,
 		NotAfter:        now + 86400,
-		Serial:          serial,
+		Serial:          spec.serial,
 		KeyEpoch:        1,
 	}
 	s1, err := cert.SignNodeCert(rand.Reader, nc, ca.rep1ID, ca.repSuite, ca.rep1Priv)
@@ -186,15 +188,13 @@ func (ca *testCA) issueCRL(t *testing.T, epoch uint64, serials []uint64, nodeIDs
 	return c
 }
 
-func buildTestIPv4UDP(src, dst netip.Addr, sport, dport uint16, payload []byte, df bool) []byte {
+func buildTestIPv4UDP(src, dst netip.Addr, sport, dport uint16, payload []byte) []byte {
 	udpLen := 8 + len(payload)
 	totalLen := 20 + udpLen
 	pkt := make([]byte, totalLen)
 	pkt[0] = 0x45
 	binary.BigEndian.PutUint16(pkt[2:4], uint16(totalLen))
-	if df {
-		binary.BigEndian.PutUint16(pkt[6:8], 0x4000)
-	}
+	binary.BigEndian.PutUint16(pkt[6:8], 0x4000)
 	pkt[8] = 64
 	pkt[9] = l3.ProtoUDP
 	s4 := src.As4()
@@ -325,7 +325,13 @@ func extractTCPMSS(t *testing.T, pkt []byte) (uint16, bool) {
 }
 
 func TestIVNPConfigPresetsAndCoDelQueues(t *testing.T) {
-	// Verify desktop dedicated + direct-first preset.
+	assertDesktopIVNPPreset(t)
+	assertMobileIVNPPreset(t)
+	assertCoDelStagingAndRateLimiter(t)
+}
+
+func assertDesktopIVNPPreset(t *testing.T) {
+	t.Helper()
 	deskCfg, err := BuildIVNPRouterConfig(IVNPOptions{
 		MeshID:          "ops-mesh",
 		NetID:           107,
@@ -344,17 +350,16 @@ func TestIVNPConfigPresetsAndCoDelQueues(t *testing.T) {
 	if nc.NTCP2.Enabled || nc.SSU2.Enabled || !nc.VTLS.Enabled || !nc.VQUIC.Enabled {
 		t.Fatalf("expected Veil-only transports: ntcp2=%v ssu2=%v vtls=%v vquic=%v", nc.NTCP2.Enabled, nc.SSU2.Enabled, nc.VTLS.Enabled, nc.VQUIC.Enabled)
 	}
-	if !nc.NetDB.DisableBucketSubnetQuota || nc.NetDB.MinRouters != 2 || nc.NetDB.RouterInfoFloodfillK != 2 {
-		t.Fatalf("unexpected NetDBConfig: %+v", nc.NetDB)
-	}
-	if nc.PartitionKey == ([32]byte{}) {
-		t.Fatal("expected non-zero PartitionKey")
+	if !nc.NetDB.DisableBucketSubnetQuota || nc.NetDB.MinRouters != 2 || nc.NetDB.RouterInfoFloodfillK != 2 || nc.PartitionKey == ([32]byte{}) {
+		t.Fatalf("unexpected NetDBConfig or zero PartitionKey: %+v", nc.NetDB)
 	}
 	if deskCfg.Limits != DesktopRouterLimits() {
 		t.Fatalf("desktop limits mismatch: %+v", deskCfg.Limits)
 	}
+}
 
-	// Verify mobile outbound-only client preset (WithOutboundOnly placed after WithVTLS/WithVQUIC, MaxSessions=16).
+func assertMobileIVNPPreset(t *testing.T) {
+	t.Helper()
 	mobCfg, err := BuildIVNPRouterConfig(IVNPOptions{
 		MeshID:          "ops-mesh",
 		NetID:           108,
@@ -369,18 +374,16 @@ func TestIVNPConfigPresetsAndCoDelQueues(t *testing.T) {
 	if !mnc.VTLS.OutboundOnly || !mnc.VQUIC.OutboundOnly || mnc.VQUIC.MaxSessions != 16 || mnc.Participation != ivnp.ParticipationClient {
 		t.Fatalf("unexpected mobile client config: vtls=%+v vquic=%+v part=%v", mnc.VTLS, mnc.VQUIC, mnc.Participation)
 	}
-	if mobCfg.Limits != MobileRouterLimits() {
-		t.Fatalf("mobile limits mismatch: %+v", mobCfg.Limits)
-	}
 	mobDest := BuildIVNPDestinationConfig(IVNPOptions{Mode: ModeClientOutboundOnly, Profile: ProfileMobile}, nil)
-	if mobDest.Tunnels.Path.Mode != ivnp.PathDirectOutbound || mobDest.PacketQueue != MobilePacketQueue() {
-		t.Fatalf("mobile dest config mismatch: path=%v pq=%+v", mobDest.Tunnels.Path, mobDest.PacketQueue)
+	if mobCfg.Limits != MobileRouterLimits() || mobDest.Tunnels.Path.Mode != ivnp.PathDirectOutbound || mobDest.PacketQueue != MobilePacketQueue() {
+		t.Fatalf("mobile limits/dest config mismatch: limits=%+v path=%v pq=%+v", mobCfg.Limits, mobDest.Tunnels.Path, mobDest.PacketQueue)
 	}
+}
 
-	// CoDel queue bounded capacity + sojourn dropping + 16-packet staging + 1/s rate limiter.
+func assertCoDelStagingAndRateLimiter(t *testing.T) {
+	t.Helper()
 	q := NewCoDelQueue(4)
-	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	now := baseTime
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	q.now = func() time.Time { return now }
 	for i := range 6 {
 		q.Enqueue([]byte{byte(i)})
@@ -388,11 +391,10 @@ func TestIVNPConfigPresetsAndCoDelQueues(t *testing.T) {
 	if q.Len() != 4 || q.OverflowDrops() != 2 {
 		t.Fatalf("CoDel bounded cap: len=%d overflow=%d", q.Len(), q.OverflowDrops())
 	}
-	// Advance beyond interval + target so standing queue triggers CoDel drop.
 	now = now.Add(20 * time.Millisecond)
-	_, _ = q.Dequeue() // sets firstAboveTime = now + 100ms
+	_, _ = q.Dequeue()
 	now = now.Add(150 * time.Millisecond)
-	_, _ = q.Dequeue() // triggers CoDel drop
+	_, _ = q.Dequeue()
 	if q.CoDelDrops() == 0 {
 		t.Fatal("expected CoDel sojourn drop under sustained standing queue")
 	}
@@ -401,21 +403,15 @@ func TestIVNPConfigPresetsAndCoDelQueues(t *testing.T) {
 	for i := range 20 {
 		sq.Push([]byte{byte(i)})
 	}
-	if sq.Len() != 16 || sq.Drops() != 4 {
-		t.Fatalf("StagingQueue len=%d drops=%d, want 16, 4", sq.Len(), sq.Drops())
-	}
 	flushed := sq.FlushAll()
-	if len(flushed) != 16 || flushed[0][0] != 4 || flushed[15][0] != 19 {
-		t.Fatalf("StagingQueue FIFO order unexpected: first=%v last=%v", flushed[0], flushed[len(flushed)-1])
+	if sq.Drops() != 4 || len(flushed) != 16 || flushed[0][0] != 4 || flushed[15][0] != 19 {
+		t.Fatalf("StagingQueue unexpected state: drops=%d len=%d", sq.Drops(), len(flushed))
 	}
 
 	rl := NewHandshakeRateLimiter(time.Second)
 	rl.now = func() time.Time { return now }
-	if !rl.Allow() {
-		t.Fatal("first Allow should succeed")
-	}
-	if rl.Allow() {
-		t.Fatal("second Allow within 1s should be rate-limited")
+	if !rl.Allow() || rl.Allow() {
+		t.Fatal("rate limiter should allow first and reject immediate second")
 	}
 	now = now.Add(time.Second)
 	if !rl.Allow() {
@@ -424,8 +420,14 @@ func TestIVNPConfigPresetsAndCoDelQueues(t *testing.T) {
 }
 
 func TestIVNPOptionsFromMeshProfileAndControlSpec(t *testing.T) {
-	// 1. MeshProfileSpec translation with full Veil knobs, SNI classes, all 7
-	// denied providers, fallback addrs, and BuildIVNPRouterConfig propagation.
+	assertIVNPOptionsFromMeshProfile(t)
+	assertIVNPOptionsFromMeshProfileErrors(t)
+	assertIVNPOptionsFromControlSpec(t)
+	assertIVNPOptionsFromControlIPv6Binds(t)
+}
+
+func assertIVNPOptionsFromMeshProfile(t *testing.T) {
+	t.Helper()
 	prof := &v1alpha1.MeshProfileSpec{
 		MeshId:          "prod-mesh",
 		IvnpNetId:       112,
@@ -468,7 +470,11 @@ func TestIVNPOptionsFromMeshProfileAndControlSpec(t *testing.T) {
 	if opts.VTLSFallbackAddr != "example.com:443" || opts.VQUICFallbackAddr != "example.org:443" || opts.ShortID != "a1b2c3d4" || !opts.DisableAutoPin || !opts.AllowMITMBypass || !opts.SharePort {
 		t.Fatalf("Veil knobs mismatch: %+v", opts)
 	}
+	assertRouterConfigVeilPropagation(t, opts, wantClasses, wantDenied)
+}
 
+func assertRouterConfigVeilPropagation(t *testing.T, opts IVNPOptions, wantClasses veil.SNIClassMask, wantDenied veil.SNIProviderMask) {
+	t.Helper()
 	rcfg, err := BuildIVNPRouterConfig(opts)
 	if err != nil {
 		t.Fatalf("BuildIVNPRouterConfig: %v", err)
@@ -486,84 +492,64 @@ func TestIVNPOptionsFromMeshProfileAndControlSpec(t *testing.T) {
 	if nc.VTLS.SNIClasses != wantClasses || nc.VQUIC.SNIClasses != wantClasses || nc.VTLS.DeniedProviders != wantDenied || nc.VQUIC.DeniedProviders != wantDenied {
 		t.Fatalf("SNIClasses/DeniedProviders not wired onto both transports")
 	}
+}
 
-	// 2. Logical-OR disable flags between top-level MeshProfileSpec and nested Veil spec.
+func assertIVNPOptionsFromMeshProfileErrors(t *testing.T) {
+	t.Helper()
 	orTop, err := IVNPOptionsFromMeshProfile(&v1alpha1.MeshProfileSpec{
-		MeshId:               "or-top",
-		DisableVquic:         true,
-		DisableRecordPadding: true,
-		Veil:                 &v1alpha1.VeilTransportSpec{},
+		MeshId: "or-top", DisableVquic: true, DisableRecordPadding: true, Veil: &v1alpha1.VeilTransportSpec{},
 	})
 	if err != nil || !orTop.DisableVQUIC || !orTop.DisableRecordPadding {
 		t.Fatalf("logical-OR top-level flags failed: opts=%+v err=%v", orTop, err)
 	}
 	orNested, err := IVNPOptionsFromMeshProfile(&v1alpha1.MeshProfileSpec{
-		MeshId: "or-nested",
-		Veil: &v1alpha1.VeilTransportSpec{
-			DisableVquic:         true,
-			DisableRecordPadding: true,
-		},
+		MeshId: "or-nested", Veil: &v1alpha1.VeilTransportSpec{DisableVquic: true, DisableRecordPadding: true},
 	})
 	if err != nil || !orNested.DisableVQUIC || !orNested.DisableRecordPadding {
 		t.Fatalf("logical-OR nested Veil flags failed: opts=%+v err=%v", orNested, err)
 	}
 
-	// Reject invalid MeshProfile inputs.
-	if _, err := IVNPOptionsFromMeshProfile(nil); err == nil {
-		t.Fatal("expected error for nil MeshProfileSpec")
+	invalidSpecs := []*v1alpha1.MeshProfileSpec{
+		nil,
+		{MeshId: "both-off", DisableVquic: true, Veil: &v1alpha1.VeilTransportSpec{DisableVtls: true}},
+		{MeshId: "bad-class", Veil: &v1alpha1.VeilTransportSpec{SniClasses: []string{" "}}},
+		{MeshId: "bad-provider", Veil: &v1alpha1.VeilTransportSpec{DeniedProviders: []string{"unknown-cdn"}}},
 	}
-	if _, err := IVNPOptionsFromMeshProfile(&v1alpha1.MeshProfileSpec{
-		MeshId:       "both-off",
-		DisableVquic: true,
-		Veil:         &v1alpha1.VeilTransportSpec{DisableVtls: true},
-	}); err == nil {
-		t.Fatal("expected error when both VQUIC and VTLS are disabled")
+	for i, spec := range invalidSpecs {
+		if _, err := IVNPOptionsFromMeshProfile(spec); err == nil {
+			t.Fatalf("invalid MeshProfileSpec case %d unexpectedly succeeded", i)
+		}
 	}
-	if _, err := IVNPOptionsFromMeshProfile(&v1alpha1.MeshProfileSpec{
-		MeshId: "bad-class",
-		Veil:   &v1alpha1.VeilTransportSpec{SniClasses: []string{" "}},
-	}); err == nil {
-		t.Fatal("expected error for whitespace sni_classes element")
-	}
-	if _, err := IVNPOptionsFromMeshProfile(&v1alpha1.MeshProfileSpec{
-		MeshId: "bad-provider",
-		Veil:   &v1alpha1.VeilTransportSpec{DeniedProviders: []string{"unknown-cdn"}},
-	}); err == nil {
-		t.Fatal("expected error for unknown denied_providers element")
-	}
+}
 
-	// 3. ControlServerSpec translation: mesh ID default, StateDir default,
-	// and independent per-transport bind address defaulting.
+func assertIVNPOptionsFromControlSpec(t *testing.T) {
+	t.Helper()
+	assertControlPartialBindOptions(t)
+	assertControlSingleTransportOptions(t)
+}
+
+func assertControlPartialBindOptions(t *testing.T) {
+	t.Helper()
 	ctrlBase := &v1alpha1.ControlServerSpec{
 		ClusterId:           42,
 		DataDir:             filepath.Join("var", "lib", "ivmesh-ctrl"),
 		IvnpPartitionSecret: []byte("ctrl-secret"),
-		IvnpBootstrapPeers: []*v1alpha1.BootstrapPeer{
-			{Name: "seed-1", RouterInfoWire: []byte{0xaa, 0xbb}},
-		},
+		IvnpBootstrapPeers:  []*v1alpha1.BootstrapPeer{{Name: "seed-1", RouterInfoWire: []byte{0xaa, 0xbb}}},
 		Veil: &v1alpha1.VeilTransportSpec{
-			VtlsBindAddr:     "127.0.0.1:4443",
-			VtlsFallbackAddr: "127.0.0.1:8443",
-			SniClasses:       []string{"default"},
-			DeniedProviders:  []string{"cloudflare"},
+			VtlsBindAddr: "127.0.0.1:4443", VtlsFallbackAddr: "127.0.0.1:8443",
+			SniClasses: []string{"default"}, DeniedProviders: []string{"cloudflare"},
 		},
 	}
 	ctrlOpts, err := IVNPOptionsFromControlSpec(ctrlBase)
 	if err != nil {
 		t.Fatalf("IVNPOptionsFromControlSpec(partial bind): %v", err)
 	}
-	if ctrlOpts.MeshID != "cluster-42" {
-		t.Fatalf("default control MeshID = %q, want cluster-42", ctrlOpts.MeshID)
-	}
 	wantStateDir := filepath.Join("var", "lib", "ivmesh-ctrl", "ivnp")
-	if ctrlOpts.StateDir != wantStateDir {
-		t.Fatalf("control StateDir = %q, want %q", ctrlOpts.StateDir, wantStateDir)
+	if ctrlOpts.MeshID != "cluster-42" || ctrlOpts.StateDir != wantStateDir {
+		t.Fatalf("control mesh/stateDir mismatch: mesh=%q stateDir=%q", ctrlOpts.MeshID, ctrlOpts.StateDir)
 	}
-	if ctrlOpts.VTLSBind != netip.MustParseAddrPort("127.0.0.1:4443") {
-		t.Fatalf("explicit VTLSBind overwritten: got %v", ctrlOpts.VTLSBind)
-	}
-	if ctrlOpts.VQUICBind != netip.MustParseAddrPort("0.0.0.0:0") {
-		t.Fatalf("unset VQUICBind = %v, want 0.0.0.0:0", ctrlOpts.VQUICBind)
+	if ctrlOpts.VTLSBind != netip.MustParseAddrPort("127.0.0.1:4443") || ctrlOpts.VQUICBind != netip.MustParseAddrPort("0.0.0.0:0") {
+		t.Fatalf("unexpected partial binds: vtls=%v vquic=%v", ctrlOpts.VTLSBind, ctrlOpts.VQUICBind)
 	}
 	if ctrlOpts.Mode != ModeDedicatedDirectFirst || ctrlOpts.IsRelay || len(ctrlOpts.BootstrapRouterInfos) != 1 {
 		t.Fatalf("unexpected control mode/bootstrap: %+v", ctrlOpts)
@@ -571,67 +557,46 @@ func TestIVNPOptionsFromMeshProfileAndControlSpec(t *testing.T) {
 	if _, err := BuildIVNPRouterConfig(ctrlOpts); err != nil {
 		t.Fatalf("BuildIVNPRouterConfig(ctrlOpts): %v", err)
 	}
+}
 
-	// Partial bind in the other direction (VQUIC explicit, VTLS unset -> defaults to 0.0.0.0:0).
+func assertControlSingleTransportOptions(t *testing.T) {
+	t.Helper()
 	ctrlQuicOnlyBind, err := IVNPOptionsFromControlSpec(&v1alpha1.ControlServerSpec{
-		ClusterId:           7,
-		IvnpMeshId:          "custom-ctrl-mesh",
-		IvnpPartitionSecret: []byte("ctrl-secret"),
-		Veil: &v1alpha1.VeilTransportSpec{
-			VquicBindAddr: "127.0.0.1:5555",
-		},
+		ClusterId: 7, IvnpMeshId: "custom-ctrl-mesh", IvnpPartitionSecret: []byte("ctrl-secret"),
+		Veil: &v1alpha1.VeilTransportSpec{VquicBindAddr: "127.0.0.1:5555"},
 	})
-	if err != nil {
-		t.Fatalf("IVNPOptionsFromControlSpec(quic explicit): %v", err)
-	}
-	if ctrlQuicOnlyBind.MeshID != "custom-ctrl-mesh" || ctrlQuicOnlyBind.StateDir != "" {
-		t.Fatalf("unexpected mesh/stateDir: mesh=%q stateDir=%q", ctrlQuicOnlyBind.MeshID, ctrlQuicOnlyBind.StateDir)
-	}
-	if ctrlQuicOnlyBind.VTLSBind != netip.MustParseAddrPort("0.0.0.0:0") || ctrlQuicOnlyBind.VQUICBind != netip.MustParseAddrPort("127.0.0.1:5555") {
-		t.Fatalf("unexpected binds: vtls=%v vquic=%v", ctrlQuicOnlyBind.VTLSBind, ctrlQuicOnlyBind.VQUICBind)
+	if err != nil || ctrlQuicOnlyBind.MeshID != "custom-ctrl-mesh" || ctrlQuicOnlyBind.StateDir != "" ||
+		ctrlQuicOnlyBind.VTLSBind != netip.MustParseAddrPort("0.0.0.0:0") || ctrlQuicOnlyBind.VQUICBind != netip.MustParseAddrPort("127.0.0.1:5555") {
+		t.Fatalf("quic-explicit control opts mismatch: opts=%+v err=%v", ctrlQuicOnlyBind, err)
 	}
 
-	// Disabled VQUIC leaves VQUICBind unset while defaulting VTLSBind to 0.0.0.0:0.
 	ctrlVTLSOnly, err := IVNPOptionsFromControlSpec(&v1alpha1.ControlServerSpec{
-		ClusterId:           8,
-		IvnpPartitionSecret: []byte("ctrl-secret"),
-		Veil:                &v1alpha1.VeilTransportSpec{DisableVquic: true},
+		ClusterId: 8, IvnpPartitionSecret: []byte("ctrl-secret"),
+		Veil: &v1alpha1.VeilTransportSpec{DisableVquic: true},
 	})
-	if err != nil {
-		t.Fatalf("IVNPOptionsFromControlSpec(vtls-only): %v", err)
+	if err != nil || ctrlVTLSOnly.VTLSBind != netip.MustParseAddrPort("0.0.0.0:0") || ctrlVTLSOnly.VQUICBind.IsValid() {
+		t.Fatalf("vtls-only binds unexpected: opts=%+v err=%v", ctrlVTLSOnly, err)
 	}
-	if ctrlVTLSOnly.VTLSBind != netip.MustParseAddrPort("0.0.0.0:0") || ctrlVTLSOnly.VQUICBind.IsValid() {
-		t.Fatalf("vtls-only binds unexpected: vtls=%v vquic=%v", ctrlVTLSOnly.VTLSBind, ctrlVTLSOnly.VQUICBind)
-	}
+}
 
-	// IPv6 Advertised address with unset Bind defaults Bind to [::]:0 in both
-	// IVNPOptionsFromControlSpec and BuildIVNPRouterConfig (non-outbound-only),
-	// while IPv4/unset Advertised defaults Bind to 0.0.0.0:0.
+func assertIVNPOptionsFromControlIPv6Binds(t *testing.T) {
+	t.Helper()
 	ctrlIPv6Adv, err := IVNPOptionsFromControlSpec(&v1alpha1.ControlServerSpec{
-		ClusterId:           9,
-		IvnpPartitionSecret: []byte("ctrl-secret"),
+		ClusterId: 9, IvnpPartitionSecret: []byte("ctrl-secret"),
 		Veil: &v1alpha1.VeilTransportSpec{
-			VtlsAdvertisedAddr:  "[2001:db8::10]:443",
-			VquicAdvertisedAddr: "203.0.113.20:8443",
+			VtlsAdvertisedAddr: "[2001:db8::10]:443", VquicAdvertisedAddr: "203.0.113.20:8443",
 		},
 	})
 	if err != nil {
 		t.Fatalf("IVNPOptionsFromControlSpec(ipv6 advertised): %v", err)
 	}
-	if ctrlIPv6Adv.VTLSBind != netip.MustParseAddrPort("[::]:0") {
-		t.Fatalf("IPv6 VTLSAdvertised default VTLSBind = %v, want [::]:0", ctrlIPv6Adv.VTLSBind)
-	}
-	if ctrlIPv6Adv.VQUICBind != netip.MustParseAddrPort("0.0.0.0:0") {
-		t.Fatalf("IPv4 VQUICAdvertised default VQUICBind = %v, want 0.0.0.0:0", ctrlIPv6Adv.VQUICBind)
+	if ctrlIPv6Adv.VTLSBind != netip.MustParseAddrPort("[::]:0") || ctrlIPv6Adv.VQUICBind != netip.MustParseAddrPort("0.0.0.0:0") {
+		t.Fatalf("default binds mismatch: vtls=%v vquic=%v", ctrlIPv6Adv.VTLSBind, ctrlIPv6Adv.VQUICBind)
 	}
 
 	rcfgIPv6, err := BuildIVNPRouterConfig(IVNPOptions{
-		MeshID:          "ipv6-default-bind",
-		NetID:           114,
-		PartitionSecret: []byte("secret"),
-		Mode:            ModeDedicatedDirectFirst,
-		VTLSAdvertised:  netip.MustParseAddrPort("[2001:db8::1]:443"),
-		VQUICAdvertised: netip.MustParseAddrPort("[::1]:8443"),
+		MeshID: "ipv6-default-bind", NetID: 114, PartitionSecret: []byte("secret"), Mode: ModeDedicatedDirectFirst,
+		VTLSAdvertised: netip.MustParseAddrPort("[2001:db8::1]:443"), VQUICAdvertised: netip.MustParseAddrPort("[::1]:8443"),
 	})
 	if err != nil {
 		t.Fatalf("BuildIVNPRouterConfig(ipv6 advertised): %v", err)
@@ -641,7 +606,6 @@ func TestIVNPOptionsFromMeshProfileAndControlSpec(t *testing.T) {
 		t.Fatalf("BuildIVNPRouterConfig IPv6 default binds mismatch: vtls=%v vquic=%v", ncIPv6.VTLS.Bind, ncIPv6.VQUIC.Bind)
 	}
 
-	// Reject missing partition secret or nil ControlServerSpec.
 	if _, err := IVNPOptionsFromControlSpec(nil); err == nil {
 		t.Fatal("expected error for nil ControlServerSpec")
 	}
@@ -650,246 +614,128 @@ func TestIVNPOptionsFromMeshProfileAndControlSpec(t *testing.T) {
 	}
 }
 
-func TestLiveLoopbackTwoNodeIVNPTunnelEndToEnd(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+type twoNodeLoopbackEnv struct {
+	ca        *testCA
+	engA      *Engine
+	engB      *Engine
+	devA      *device.ChannelPacketDevice
+	devB      *device.ChannelPacketDevice
+	nodeIDA   [16]byte
+	nodeIDB   [16]byte
+	certA     *cert.NodeCert
+	destHashB ivnp.Hash
+	ipA4      netip.Addr
+	ipB4      netip.Addr
+	ipA6      netip.Addr
+	ipB6      netip.Addr
+}
 
+func setupTwoNodeLoopbackEnv(t *testing.T, ctx context.Context) *twoNodeLoopbackEnv {
+	t.Helper()
 	const meshID = "mesh-live-test"
 	const netID uint32 = 109
-	ca := newTestCA(t, meshID)
 
-	idA, err := ivnp.GenerateIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer idA.ReleaseSensitive()
-	idB, err := ivnp.GenerateIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer idB.ReleaseSensitive()
+	fxA := newSingleEngineFixture(t, singleEngineSpec{meshID: meshID, netID: netID, nodeID: [16]byte{0x01, 0x02, 0x03, 0x04}, ipv4: "10.240.0.10", ipv6: "fd11:2233:4455::10"})
+	fxB := newSingleEngineFixture(t, singleEngineSpec{meshID: meshID, netID: netID, nodeID: [16]byte{0x09, 0x0a, 0x0b, 0x0c}, ipv4: "10.240.0.20", ipv6: "fd11:2233:4455::20", ca: fxA.ca})
 
-	nodeIDA := [16]byte{0x01, 0x02, 0x03, 0x04}
-	nodeIDB := [16]byte{0x09, 0x0a, 0x0b, 0x0c}
-	ipA4 := netip.MustParseAddr("10.240.0.10")
-	ipB4 := netip.MustParseAddr("10.240.0.20")
-	ipA6 := netip.MustParseAddr("fd11:2233:4455::10")
-	ipB6 := netip.MustParseAddr("fd11:2233:4455::20")
-
-	destHashA := ivnp.Hash(idA.Hash())
-	destHashB := ivnp.Hash(idB.Hash())
-	certA, privA := ca.issueNodeCert(t, nodeIDA, destHashA, ipA4.String(), ipA6.String(), []string{"tag:node"}, 100)
-	certB, privB := ca.issueNodeCert(t, nodeIDB, destHashB, ipB4.String(), ipB6.String(), []string{"tag:node"}, 200)
-
-	policy, err := acl.Compile(acl.PolicySpec{
-		DefaultAction: acl.ActionDeny,
-		Rules: []acl.RuleSpec{
-			{
-				ID:     "allow-nodes",
-				Src:    []string{"tag:node"},
-				Dst:    []string{"tag:node"},
-				Proto:  "any",
-				Action: acl.ActionAllow,
-			},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	bindA := reserveLoopbackUDP(t)
-	bindB := reserveLoopbackUDP(t)
-	devA := device.NewChannelPacketDevice("sim-a", l3.DefaultTUNMTU, 64, 16)
-	devB := device.NewChannelPacketDevice("sim-b", l3.DefaultTUNMTU, 64, 16)
-
-	partSecret := []byte("loopback-mesh-partition-secret")
-	mountedCIDRs := []netip.Prefix{
-		netip.MustParsePrefix("10.240.0.0/16"),
-		netip.MustParsePrefix("fd11:2233:4455::/48"),
-	}
-
-	engA, err := New(ctx, EngineConfig{
-		IVNP: IVNPOptions{
-			MeshID:          meshID,
-			NetID:           netID,
-			PartitionSecret: partSecret,
-			Mode:            ModeDirectZeroHop,
-			Profile:         ProfileDesktop,
-			IsRelay:         true,
-			Identity:        idA,
-			EnableVQUIC:     true,
-			DisableVTLS:     true,
-			VQUICBind:       bindA,
-			VQUICAdvertised: bindA,
-			VQUICSNIs:       []string{"fonts.gstatic.com"},
-			Logger:          logger,
-		},
-		Device: devA,
-		Handshake: handshake.Config{
-			MeshID:         meshID,
-			KEMSuiteID:     kem.SuiteP521MLKEM1024,
-			OfferedAEADs:   []uint16{aead.SuiteAES256GCM, aead.SuiteXChaCha20Poly1305},
-			PreferredAEADs: []uint16{aead.SuiteAES256GCM},
-			LocalCert:      certA,
-			LocalPrivKey:   privA,
-			TrustBundle:    ca.trustBundle,
-		},
-		Policy: policy,
-		LocalContext: cryptokey.LocalContext{
-			MountedMeshCIDRs: mountedCIDRs,
-		},
-		Logger: logger,
-	})
-	if err != nil {
-		t.Fatalf("New engine A: %v", err)
-	}
-	defer engA.Close()
-
-	engB, err := New(ctx, EngineConfig{
-		IVNP: IVNPOptions{
-			MeshID:          meshID,
-			NetID:           netID,
-			PartitionSecret: partSecret,
-			Mode:            ModeDirectZeroHop,
-			Profile:         ProfileDesktop,
-			IsRelay:         true,
-			Identity:        idB,
-			EnableVQUIC:     true,
-			DisableVTLS:     true,
-			VQUICBind:       bindB,
-			VQUICAdvertised: bindB,
-			VQUICSNIs:       []string{"fonts.gstatic.com"},
-			Logger:          logger,
-		},
-		Device: devB,
-		Handshake: handshake.Config{
-			MeshID:         meshID,
-			KEMSuiteID:     kem.SuiteP521MLKEM1024,
-			OfferedAEADs:   []uint16{aead.SuiteAES256GCM, aead.SuiteXChaCha20Poly1305},
-			PreferredAEADs: []uint16{aead.SuiteAES256GCM},
-			LocalCert:      certB,
-			LocalPrivKey:   privB,
-			TrustBundle:    ca.trustBundle,
-		},
-		Policy: policy,
-		LocalContext: cryptokey.LocalContext{
-			MountedMeshCIDRs: mountedCIDRs,
-		},
-		Logger: logger,
-	})
-	if err != nil {
-		t.Fatalf("New engine B: %v", err)
-	}
-	defer engB.Close()
-
-	// Exchange self-signed SignedNodeEndpoints (including RouterInfo wire bytes).
-	riA, err := engA.ExportLocalRouterInfo()
-	if err != nil {
-		t.Fatal(err)
-	}
-	riB, err := engB.ExportLocalRouterInfo()
-	if err != nil {
-		t.Fatal(err)
-	}
-	epA := &cert.NodeEndpoints{
-		MeshID:             meshID,
-		NodeID:             nodeIDA,
-		Seq:                1,
-		ExpiresAt:          time.Now().Unix() + 3600,
-		IVNPRouterHash:     [32]byte(engA.Router().Hash()),
-		IVNPDestB32:        engA.Destination().B32(),
-		IVNPRouterInfoWire: riA,
-	}
-	if err := cert.SignNodeEndpoints(rand.Reader, epA, sign.SuiteMLDSA87Ed448, privA); err != nil {
-		t.Fatal(err)
-	}
-	epB := &cert.NodeEndpoints{
-		MeshID:             meshID,
-		NodeID:             nodeIDB,
-		Seq:                1,
-		ExpiresAt:          time.Now().Unix() + 3600,
-		IVNPRouterHash:     [32]byte(engB.Router().Hash()),
-		IVNPDestB32:        engB.Destination().B32(),
-		IVNPRouterInfoWire: riB,
-	}
-	if err := cert.SignNodeEndpoints(rand.Reader, epB, sign.SuiteMLDSA87Ed448, privB); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := engA.UpsertPeer(ctx, PeerConfig{Cert: certB, Endpoints: epB}); err != nil {
+	if err := fxA.eng.UpsertPeer(ctx, PeerConfig{Cert: fxB.cert, Endpoints: fxB.makeSignedEndpoints(t, 1, nil)}); err != nil {
 		t.Fatalf("engA.UpsertPeer(B): %v", err)
 	}
-	if err := engB.UpsertPeer(ctx, PeerConfig{Cert: certA, Endpoints: epA}); err != nil {
+	if err := fxB.eng.UpsertPeer(ctx, PeerConfig{Cert: fxA.cert, Endpoints: fxA.makeSignedEndpoints(t, 1, nil)}); err != nil {
 		t.Fatalf("engB.UpsertPeer(A): %v", err)
 	}
-	if err := engA.WaitReady(ctx); err != nil {
+	if err := fxA.eng.WaitReady(ctx); err != nil {
 		t.Fatalf("engA.WaitReady: %v", err)
 	}
-	if err := engB.WaitReady(ctx); err != nil {
+	if err := fxB.eng.WaitReady(ctx); err != nil {
 		t.Fatalf("engB.WaitReady: %v", err)
 	}
 
-	// 1. Cat-5 encrypted L3 IPv4 packet triggers automatic port-1 handshake + staging flush!
-	helloPayload := []byte("cat5-encrypted-ipv4-tunnel-payload")
-	pktV4 := buildTestIPv4UDP(ipA4, ipB4, 41000, 9000, helloPayload, true)
-	if err := devA.InjectOutbound(ctx, pktV4); err != nil {
+	return &twoNodeLoopbackEnv{
+		ca:        fxA.ca,
+		engA:      fxA.eng,
+		engB:      fxB.eng,
+		devA:      fxA.dev,
+		devB:      fxB.dev,
+		nodeIDA:   fxA.nodeID,
+		nodeIDB:   fxB.nodeID,
+		certA:     fxA.cert,
+		destHashB: ivnp.Hash(fxB.id.Hash()),
+		ipA4:      netip.MustParseAddr("10.240.0.10"),
+		ipB4:      netip.MustParseAddr("10.240.0.20"),
+		ipA6:      netip.MustParseAddr("fd11:2233:4455::10"),
+		ipB6:      netip.MustParseAddr("fd11:2233:4455::20"),
+	}
+}
+
+func TestLiveLoopbackTwoNodeIVNPTunnelEndToEnd(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	env := setupTwoNodeLoopbackEnv(t, ctx)
+	assertTwoNodeIPv4AndNestedQUIC(t, ctx, env)
+	assertTwoNodeMSSAndICMPFrag(t, ctx, env)
+	assertTwoNodePingAndSpoofDrop(t, ctx, env)
+	assertTwoNodeSoftRekeyAndRevocation(t, ctx, env)
+}
+
+func assertTwoNodeIPv4AndNestedQUIC(t *testing.T, ctx context.Context, env *twoNodeLoopbackEnv) {
+	t.Helper()
+	pktV4 := buildTestIPv4UDP(env.ipA4, env.ipB4, 41000, 9000, []byte("cat5-encrypted-ipv4-tunnel-payload"))
+	if err := env.devA.InjectOutbound(ctx, pktV4); err != nil {
 		t.Fatal(err)
 	}
 	recvCtx, recvCancel := context.WithTimeout(ctx, 20*time.Second)
-	gotV4, err := devB.ReceiveInbound(recvCtx)
+	gotV4, err := env.devB.ReceiveInbound(recvCtx)
 	recvCancel()
-	if err != nil {
-		stA, _ := engA.PeerStats(nodeIDB)
-		stB, _ := engB.PeerStats(nodeIDA)
-		t.Fatalf("devB.ReceiveInbound(v4): %v\nengA.Stats=%+v engB.Stats=%+v\nstA=%+v\nstB=%+v",
-			err, engA.Stats(), engB.Stats(), stA, stB)
-	}
-	if !bytes.Equal(gotV4, pktV4) {
-		t.Fatalf("IPv4 tunnel payload mismatch: got %d bytes, want %d", len(gotV4), len(pktV4))
+	if err != nil || !bytes.Equal(gotV4, pktV4) {
+		stA, _ := env.engA.PeerStats(env.nodeIDB)
+		stB, _ := env.engB.PeerStats(env.nodeIDA)
+		t.Fatalf("devB.ReceiveInbound(v4): err=%v len=%d/%d\nengA.Stats=%+v engB.Stats=%+v\nstA=%+v\nstB=%+v",
+			err, len(gotV4), len(pktV4), env.engA.Stats(), env.engB.Stats(), stA, stB)
 	}
 
-	// Verify WithOnPeerPathChanged populated shaped VQUIC budget (E = 1046).
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		st, ok := engA.PeerStats(nodeIDB)
-		if ok && st.Path.EffectiveBudget == l3.ShapedVQUICBudget {
+		if st, ok := env.engA.PeerStats(env.nodeIDB); ok && st.Path.EffectiveBudget == l3.ShapedVQUICBudget {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	stA, _ := engA.PeerStats(nodeIDB)
-	if stA.Path.EffectiveBudget != l3.ShapedVQUICBudget {
+	if stA, _ := env.engA.PeerStats(env.nodeIDB); stA.Path.EffectiveBudget != l3.ShapedVQUICBudget {
 		t.Fatalf("expected shaped VQUIC EffectiveBudget=%d, got %+v", l3.ShapedVQUICBudget, stA.Path)
 	}
 
-	// 2. 1200-byte Nested QUIC Initial (1248 B IPv6 UDP + 28 B Cat-5 + 131 B IVNP = 1407 B <= 1420 B)
-	// must pass through end-to-end over shaped VQUIC!
-	quicInitial := bytes.Repeat([]byte{0xc3, 0x00, 0x00, 0x00, 0x01}, 240) // 1200 bytes
-	pktQuicV6 := buildTestIPv6UDP(ipA6, ipB6, 51000, 443, quicInitial)
+	quicInitial := bytes.Repeat([]byte{0xc3, 0x00, 0x00, 0x00, 0x01}, 240)
+	pktQuicV6 := buildTestIPv6UDP(env.ipA6, env.ipB6, 51000, 443, quicInitial)
 	if len(pktQuicV6) != 1248 {
 		t.Fatalf("expected 1248 B IPv6 Nested QUIC packet, got %d", len(pktQuicV6))
 	}
-	if err := devA.InjectOutbound(ctx, pktQuicV6); err != nil {
+	if err := env.devA.InjectOutbound(ctx, pktQuicV6); err != nil {
 		t.Fatal(err)
 	}
 	recvCtx2, recvCancel2 := context.WithTimeout(ctx, 10*time.Second)
-	gotQuicV6, err := devB.ReceiveInbound(recvCtx2)
+	gotQuicV6, err := env.devB.ReceiveInbound(recvCtx2)
 	recvCancel2()
-	if err != nil {
-		t.Fatalf("devB.ReceiveInbound(Nested QUIC 1200B): %v", err)
+	if err != nil || !bytes.Equal(gotQuicV6, pktQuicV6) {
+		t.Fatalf("Nested QUIC 1200B delivery failed: err=%v len=%d/%d", err, len(gotQuicV6), len(pktQuicV6))
 	}
-	if !bytes.Equal(gotQuicV6, pktQuicV6) {
-		t.Fatalf("Nested QUIC 1200B payload mismatch: got %d bytes, want %d", len(gotQuicV6), len(pktQuicV6))
-	}
+}
 
-	// 3. Dynamic TCP MSS clamping on shaped VQUIC (E = 1046 -> IPv4 MSS 1006, IPv6 MSS 986 inserted!).
-	synV4 := buildTestIPv4TCPSYN(ipA4, ipB4, 42000, 443, 1460)
-	if err := devA.InjectOutbound(ctx, synV4); err != nil {
+func assertTwoNodeMSSAndICMPFrag(t *testing.T, ctx context.Context, env *twoNodeLoopbackEnv) {
+	t.Helper()
+	assertTwoNodeTCPMSSClamping(t, ctx, env)
+	assertTwoNodeICMPv4FragNeeded(t, ctx, env)
+}
+
+func assertTwoNodeTCPMSSClamping(t *testing.T, ctx context.Context, env *twoNodeLoopbackEnv) {
+	t.Helper()
+	synV4 := buildTestIPv4TCPSYN(env.ipA4, env.ipB4, 42000, 443, 1460)
+	if err := env.devA.InjectOutbound(ctx, synV4); err != nil {
 		t.Fatal(err)
 	}
 	recvCtx3, recvCancel3 := context.WithTimeout(ctx, 10*time.Second)
-	gotSynV4, err := devB.ReceiveInbound(recvCtx3)
+	gotSynV4, err := env.devB.ReceiveInbound(recvCtx3)
 	recvCancel3()
 	if err != nil {
 		t.Fatalf("devB.ReceiveInbound(SYN v4): %v", err)
@@ -898,12 +744,12 @@ func TestLiveLoopbackTwoNodeIVNPTunnelEndToEnd(t *testing.T) {
 		t.Fatalf("IPv4 SYN clamped MSS = (%d, %v), want (%d, true)", mss4, ok, l3.ShapedMSSIPv4)
 	}
 
-	synV6NoMSS := buildTestIPv6TCPSYNNoMSS(ipA6, ipB6, 42001, 443)
-	if err := devA.InjectOutbound(ctx, synV6NoMSS); err != nil {
+	synV6NoMSS := buildTestIPv6TCPSYNNoMSS(env.ipA6, env.ipB6, 42001, 443)
+	if err := env.devA.InjectOutbound(ctx, synV6NoMSS); err != nil {
 		t.Fatal(err)
 	}
 	recvCtx4, recvCancel4 := context.WithTimeout(ctx, 10*time.Second)
-	gotSynV6, err := devB.ReceiveInbound(recvCtx4)
+	gotSynV6, err := env.devB.ReceiveInbound(recvCtx4)
 	recvCancel4()
 	if err != nil {
 		t.Fatalf("devB.ReceiveInbound(SYN v6): %v", err)
@@ -911,14 +757,16 @@ func TestLiveLoopbackTwoNodeIVNPTunnelEndToEnd(t *testing.T) {
 	if mss6, ok := extractTCPMSS(t, gotSynV6); !ok || mss6 != l3.ShapedMSSIPv6 {
 		t.Fatalf("IPv6 SYN inserted MSS = (%d, %v), want (%d, true)", mss6, ok, l3.ShapedMSSIPv6)
 	}
+}
 
-	// 4. Local ICMPv4 Fragmentation Needed (MTU = 1046) synthesis for oversized DF IPv4 packet.
-	oversizedV4 := buildTestIPv4UDP(ipA4, ipB4, 43000, 9000, bytes.Repeat([]byte{0x55}, 1150), true)
-	if err := devA.InjectOutbound(ctx, oversizedV4); err != nil {
+func assertTwoNodeICMPv4FragNeeded(t *testing.T, ctx context.Context, env *twoNodeLoopbackEnv) {
+	t.Helper()
+	oversizedV4 := buildTestIPv4UDP(env.ipA4, env.ipB4, 43000, 9000, bytes.Repeat([]byte{0x55}, 1150))
+	if err := env.devA.InjectOutbound(ctx, oversizedV4); err != nil {
 		t.Fatal(err)
 	}
 	icmpCtx, icmpCancel := context.WithTimeout(ctx, 5*time.Second)
-	gotICMP, err := devA.ReceiveInbound(icmpCtx)
+	gotICMP, err := env.devA.ReceiveInbound(icmpCtx)
 	icmpCancel()
 	if err != nil {
 		t.Fatalf("expected local ICMPv4 Frag Needed on devA: %v", err)
@@ -930,24 +778,21 @@ func TestLiveLoopbackTwoNodeIVNPTunnelEndToEnd(t *testing.T) {
 	if gotMTU := binary.BigEndian.Uint16(gotICMP[26:28]); gotMTU != l3.ShapedVQUICBudget {
 		t.Fatalf("synthesized ICMPv4 Next-Hop MTU = %d, want %d", gotMTU, l3.ShapedVQUICBudget)
 	}
+}
 
-	// 5. Direct PingProbe (0x02) over live Cat-5 session.
+func assertTwoNodePingAndSpoofDrop(t *testing.T, ctx context.Context, env *twoNodeLoopbackEnv) {
+	t.Helper()
 	pingCtx, pingCancel := context.WithTimeout(ctx, 5*time.Second)
-	rtt, err := engA.PingPeer(pingCtx, nodeIDB)
+	rtt, err := env.engA.PingPeer(pingCtx, env.nodeIDB)
 	pingCancel()
-	if err != nil {
-		t.Fatalf("PingPeer: %v", err)
-	}
-	if rtt < 0 || rtt > 5*time.Second {
-		t.Fatalf("unexpected PingPeer RTT: %v", rtt)
+	if err != nil || rtt < 0 || rtt > 5*time.Second {
+		t.Fatalf("PingPeer failed or invalid RTT: rtt=%v err=%v", rtt, err)
 	}
 
-	// 6. Ingress Cryptokey Routing anti-spoofing over live encrypted Cat-5 session:
-	// Craft a packet with forged srcIP (10.240.0.99 != A's MeshIP) sealed under A's real Cat-5 session.
-	spoofedInner := buildTestIPv4UDP(netip.MustParseAddr("10.240.0.99"), ipB4, 55555, 9000, []byte("spoofed"), true)
-	engA.peersMu.RLock()
-	peerBEntry := engA.peersByID[nodeIDB]
-	engA.peersMu.RUnlock()
+	spoofedInner := buildTestIPv4UDP(netip.MustParseAddr("10.240.0.99"), env.ipB4, 55555, 9000, []byte("spoofed"))
+	env.engA.peersMu.RLock()
+	peerBEntry := env.engA.peersByID[env.nodeIDB]
+	env.engA.peersMu.RUnlock()
 	peerBEntry.mu.Lock()
 	activeCipher := peerBEntry.active.Cipher
 	peerBEntry.mu.Unlock()
@@ -955,62 +800,57 @@ func TestLiveLoopbackTwoNodeIVNPTunnelEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := engA.shards[0].conn.WriteToAddr(sealedSpoof, ivnp.Addr{Hash: destHashB, Port: IVNPDataPort}); err != nil {
+	if _, err := env.engA.shards[0].conn.WriteToAddr(sealedSpoof, ivnp.Addr{Hash: env.destHashB, Port: IVNPDataPort}); err != nil {
 		t.Fatal(err)
 	}
 	spoofDeadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(spoofDeadline) && engB.Stats().SpoofDrops == 0 {
+	for time.Now().Before(spoofDeadline) && env.engB.Stats().SpoofDrops == 0 {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if engB.Stats().SpoofDrops == 0 {
+	if env.engB.Stats().SpoofDrops == 0 {
 		t.Fatal("expected engB SpoofDrops > 0 for forged peer srcIP")
 	}
-	if leaked, ok := devB.TryReceiveInbound(); ok {
+	if leaked, ok := env.devB.TryReceiveInbound(); ok {
 		t.Fatalf("spoofed packet leaked into devB: %x", leaked)
 	}
+}
 
-	// 7. Hitless soft rekeying over port-1 control stream!
+func assertTwoNodeSoftRekeyAndRevocation(t *testing.T, ctx context.Context, env *twoNodeLoopbackEnv) {
+	t.Helper()
 	rekeyCtx, rekeyCancel := context.WithTimeout(ctx, 10*time.Second)
-	if err := engA.TriggerSoftRekey(rekeyCtx, nodeIDB, nil); err != nil {
+	if err := env.engA.TriggerSoftRekey(rekeyCtx, env.nodeIDB, nil); err != nil {
 		rekeyCancel()
 		t.Fatalf("TriggerSoftRekey: %v", err)
 	}
 	rekeyCancel()
-	stAfterRekey, _ := engA.PeerStats(nodeIDB)
-	if stAfterRekey.RekeyEpoch != 1 {
+	if stAfterRekey, _ := env.engA.PeerStats(env.nodeIDB); stAfterRekey.RekeyEpoch != 1 {
 		t.Fatalf("RekeyEpoch after soft rekey = %d, want 1", stAfterRekey.RekeyEpoch)
 	}
-	postRekeyPkt := buildTestIPv4UDP(ipA4, ipB4, 44000, 9000, []byte("post-rekey-ok"), true)
-	if err := devA.InjectOutbound(ctx, postRekeyPkt); err != nil {
+	postRekeyPkt := buildTestIPv4UDP(env.ipA4, env.ipB4, 44000, 9000, []byte("post-rekey-ok"))
+	if err := env.devA.InjectOutbound(ctx, postRekeyPkt); err != nil {
 		t.Fatal(err)
 	}
 	prCtx, prCancel := context.WithTimeout(ctx, 10*time.Second)
-	gotPostRekey, err := devB.ReceiveInbound(prCtx)
+	gotPostRekey, err := env.devB.ReceiveInbound(prCtx)
 	prCancel()
 	if err != nil || !bytes.Equal(gotPostRekey, postRekeyPkt) {
 		t.Fatalf("post-rekey packet delivery failed: err=%v len=%d", err, len(gotPostRekey))
 	}
 
-	// 8. Immediate CRL revocation eviction on engB: UpdatePeerAdmission before
-	// DisconnectPeer + wipe Cat-5 keys + evict ConnTrack.
-	revCRL := ca.issueCRL(t, 2, []uint64{certA.Serial}, [][16]byte{nodeIDA})
-	if err := engB.ApplyCRL(revCRL); err != nil {
+	revCRL := env.ca.issueCRL(t, 2, []uint64{env.certA.Serial}, [][16]byte{env.nodeIDA})
+	if err := env.engB.ApplyCRL(revCRL); err != nil {
 		t.Fatalf("engB.ApplyCRL: %v", err)
 	}
-	if _, exists := engB.PeerStats(nodeIDA); exists {
-		t.Fatal("revoked peer A should be evicted from engB peer table")
-	}
-	if engB.ConnTrack().Len() != 0 {
-		t.Fatalf("revoked peer A ConnTrack entries not evicted: len=%d", engB.ConnTrack().Len())
+	if _, exists := env.engB.PeerStats(env.nodeIDA); exists || env.engB.ConnTrack().Len() != 0 {
+		t.Fatalf("revoked peer A not fully evicted: exists=%v ctLen=%d", exists, env.engB.ConnTrack().Len())
 	}
 
-	// Packets sent by revoked peer A must be dropped immediately by engB.
-	postRevPkt := buildTestIPv4UDP(ipA4, ipB4, 45000, 9000, []byte("after-revoke-must-drop"), true)
-	if err := devA.InjectOutbound(ctx, postRevPkt); err != nil {
+	postRevPkt := buildTestIPv4UDP(env.ipA4, env.ipB4, 45000, 9000, []byte("after-revoke-must-drop"))
+	if err := env.devA.InjectOutbound(ctx, postRevPkt); err != nil {
 		t.Fatal(err)
 	}
 	dropCtx, dropCancel := context.WithTimeout(ctx, 600*time.Millisecond)
-	if leaked, err := devB.ReceiveInbound(dropCtx); err == nil {
+	if leaked, err := env.devB.ReceiveInbound(dropCtx); err == nil {
 		dropCancel()
 		t.Fatalf("revoked peer A delivered packet to engB: %x", leaked)
 	}

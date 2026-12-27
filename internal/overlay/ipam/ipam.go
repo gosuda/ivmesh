@@ -29,17 +29,17 @@ var (
 	// CGNATPrefix is RFC 6598 100.64.0.0/10 used by Tailscale and NetBird.
 	CGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
-	ErrInvalidPrefix      = errors.New("ipam: invalid prefix")
-	ErrPrefixTooLarge     = errors.New("ipam: IPv4 prefix exceeds /14 limit")
-	ErrPrefixTooSmall     = errors.New("ipam: IPv4 prefix smaller than /30")
-	ErrPoolExhausted      = errors.New("ipam: address pool exhausted")
-	ErrAddressOutOfRange  = errors.New("ipam: address outside mesh prefix")
-	ErrAddressReserved    = errors.New("ipam: address is reserved")
-	ErrAddressAllocated   = errors.New("ipam: address already allocated")
-	ErrEmptyTrustRoot     = errors.New("ipam: MeshRootCAPubKey and MeshUUID are required for ULA derivation")
-	ErrIPv4Disabled       = errors.New("ipam: IPv4 allocation is disabled for this mesh")
-	ErrIPv6Disabled       = errors.New("ipam: IPv6 allocation is disabled for this mesh")
-	ErrRouteOverlapFound  = errors.New("ipam: route overlap detected")
+	ErrInvalidPrefix     = errors.New("ipam: invalid prefix")
+	ErrPrefixTooLarge    = errors.New("ipam: IPv4 prefix exceeds /14 limit")
+	ErrPrefixTooSmall    = errors.New("ipam: IPv4 prefix smaller than /30")
+	ErrPoolExhausted     = errors.New("ipam: address pool exhausted")
+	ErrAddressOutOfRange = errors.New("ipam: address outside mesh prefix")
+	ErrAddressReserved   = errors.New("ipam: address is reserved")
+	ErrAddressAllocated  = errors.New("ipam: address already allocated")
+	ErrEmptyTrustRoot    = errors.New("ipam: MeshRootCAPubKey and MeshUUID are required for ULA derivation")
+	ErrIPv4Disabled      = errors.New("ipam: IPv4 allocation is disabled for this mesh")
+	ErrIPv6Disabled      = errors.New("ipam: IPv6 allocation is disabled for this mesh")
+	ErrRouteOverlapFound = errors.New("ipam: route overlap detected")
 )
 
 // DeriveULAPrefix computes the deterministic RFC 4193 IPv6 ULA /48 prefix from
@@ -135,6 +135,63 @@ type Pool struct {
 	byOwner map[string]Allocation
 }
 
+func (p *Pool) initV4(v4 netip.Prefix) error {
+	if !v4.IsValid() {
+		v4 = netip.MustParsePrefix(DefaultIPv4CIDR)
+	}
+	v4 = v4.Masked()
+	if !v4.Addr().Is4() {
+		return fmt.Errorf("%w: expected IPv4 prefix", ErrInvalidPrefix)
+	}
+	if v4.Bits() < MinIPv4PrefixBits {
+		return fmt.Errorf("%w: got /%d", ErrPrefixTooLarge, v4.Bits())
+	}
+	if v4.Bits() > MaxIPv4PrefixBits {
+		return fmt.Errorf("%w: got /%d", ErrPrefixTooSmall, v4.Bits())
+	}
+	svc, err := ServiceIPv4(v4)
+	if err != nil {
+		return err
+	}
+	b := v4.Addr().As4()
+	netAddr := binary.BigEndian.Uint32(b[:])
+	hostBits := uint32(32 - v4.Bits())
+	broadcast := netAddr | ((uint32(1) << hostBits) - 1)
+
+	p.v4Enabled = true
+	p.v4Prefix = v4
+	p.v4ServiceIP = svc
+	p.v4NetAddr = netAddr
+	p.v4Broadcast = broadcast
+	p.v4Cursor = netAddr + 2 // skip .0 network and .1 service IP
+	return nil
+}
+
+func (p *Pool) initV6(cfg Config) error {
+	v6 := cfg.IPv6Prefix
+	if !v6.IsValid() {
+		var err error
+		v6, err = DeriveULAPrefix(cfg.MeshRootCAPubKey, cfg.MeshUUID)
+		if err != nil {
+			return err
+		}
+	} else {
+		v6 = v6.Masked()
+		if !v6.Addr().Is6() || v6.Bits() > 64 {
+			return fmt.Errorf("%w: expected IPv6 prefix <= /64", ErrInvalidPrefix)
+		}
+	}
+	svc6, err := ServiceIPv6(v6)
+	if err != nil {
+		return err
+	}
+	p.v6Enabled = true
+	p.v6Prefix = v6
+	p.v6ServiceIP = svc6
+	p.v6Cursor = 2 // skip ::0 and ::1 service IP
+	return nil
+}
+
 // NewPool creates an initialized mesh IPAM pool.
 func NewPool(cfg Config) (*Pool, error) {
 	if cfg.IPv6Only && cfg.IPv4Only {
@@ -148,61 +205,15 @@ func NewPool(cfg Config) (*Pool, error) {
 	}
 
 	if !cfg.IPv6Only {
-		v4 := cfg.IPv4Prefix
-		if !v4.IsValid() {
-			v4 = netip.MustParsePrefix(DefaultIPv4CIDR)
-		}
-		v4 = v4.Masked()
-		if !v4.Addr().Is4() {
-			return nil, fmt.Errorf("%w: expected IPv4 prefix", ErrInvalidPrefix)
-		}
-		if v4.Bits() < MinIPv4PrefixBits {
-			return nil, fmt.Errorf("%w: got /%d", ErrPrefixTooLarge, v4.Bits())
-		}
-		if v4.Bits() > MaxIPv4PrefixBits {
-			return nil, fmt.Errorf("%w: got /%d", ErrPrefixTooSmall, v4.Bits())
-		}
-		svc, err := ServiceIPv4(v4)
-		if err != nil {
+		if err := p.initV4(cfg.IPv4Prefix); err != nil {
 			return nil, err
 		}
-		b := v4.Addr().As4()
-		netAddr := binary.BigEndian.Uint32(b[:])
-		hostBits := uint32(32 - v4.Bits())
-		broadcast := netAddr | ((uint32(1) << hostBits) - 1)
-
-		p.v4Enabled = true
-		p.v4Prefix = v4
-		p.v4ServiceIP = svc
-		p.v4NetAddr = netAddr
-		p.v4Broadcast = broadcast
-		p.v4Cursor = netAddr + 2 // skip .0 network and .1 service IP
 	}
-
 	if !cfg.IPv4Only {
-		v6 := cfg.IPv6Prefix
-		if !v6.IsValid() {
-			var err error
-			v6, err = DeriveULAPrefix(cfg.MeshRootCAPubKey, cfg.MeshUUID)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			v6 = v6.Masked()
-			if !v6.Addr().Is6() || v6.Bits() > 64 {
-				return nil, fmt.Errorf("%w: expected IPv6 prefix <= /64", ErrInvalidPrefix)
-			}
-		}
-		svc6, err := ServiceIPv6(v6)
-		if err != nil {
+		if err := p.initV6(cfg); err != nil {
 			return nil, err
 		}
-		p.v6Enabled = true
-		p.v6Prefix = v6
-		p.v6ServiceIP = svc6
-		p.v6Cursor = 2 // skip ::0 and ::1 service IP
 	}
-
 	return p, nil
 }
 
@@ -262,49 +273,62 @@ func (p *Pool) Allocate(ownerID string) (Allocation, error) {
 	return alloc, nil
 }
 
+func (p *Pool) validateReserveV4Locked(ownerID string, raw netip.Addr) (netip.Addr, error) {
+	if !raw.IsValid() {
+		return netip.Addr{}, nil
+	}
+	if !p.v4Enabled {
+		return netip.Addr{}, ErrIPv4Disabled
+	}
+	ip4 := raw.Unmap()
+	if !p.v4Prefix.Contains(ip4) {
+		return netip.Addr{}, ErrAddressOutOfRange
+	}
+	if p.isReservedV4(ip4) {
+		return netip.Addr{}, ErrAddressReserved
+	}
+	if cur, taken := p.v4Used[ip4]; taken && cur != ownerID {
+		return netip.Addr{}, ErrAddressAllocated
+	}
+	return ip4, nil
+}
+
+func (p *Pool) validateReserveV6Locked(ownerID string, ip6 netip.Addr) error {
+	if !ip6.IsValid() {
+		return nil
+	}
+	if !p.v6Enabled {
+		return ErrIPv6Disabled
+	}
+	if !p.v6Prefix.Contains(ip6) {
+		return ErrAddressOutOfRange
+	}
+	if p.isReservedV6(ip6) {
+		return ErrAddressReserved
+	}
+	if cur, taken := p.v6Used[ip6]; taken && cur != ownerID {
+		return ErrAddressAllocated
+	}
+	return nil
+}
+
 // Reserve explicitly assigns specific addresses to ownerID (e.g. when replaying state).
 func (p *Pool) Reserve(ownerID string, alloc Allocation) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if alloc.IPv4.IsValid() {
-		if !p.v4Enabled {
-			return ErrIPv4Disabled
-		}
-		ip4 := alloc.IPv4.Unmap()
-		if !p.v4Prefix.Contains(ip4) {
-			return ErrAddressOutOfRange
-		}
-		if p.isReservedV4(ip4) {
-			return ErrAddressReserved
-		}
-		if cur, taken := p.v4Used[ip4]; taken && cur != ownerID {
-			return ErrAddressAllocated
-		}
-		alloc.IPv4 = ip4
+	ip4, err := p.validateReserveV4Locked(ownerID, alloc.IPv4)
+	if err != nil {
+		return err
 	}
-	if alloc.IPv6.IsValid() {
-		if !p.v6Enabled {
-			return ErrIPv6Disabled
-		}
-		if !p.v6Prefix.Contains(alloc.IPv6) {
-			return ErrAddressOutOfRange
-		}
-		if p.isReservedV6(alloc.IPv6) {
-			return ErrAddressReserved
-		}
-		if cur, taken := p.v6Used[alloc.IPv6]; taken && cur != ownerID {
-			return ErrAddressAllocated
-		}
+	alloc.IPv4 = ip4
+	if err := p.validateReserveV6Locked(ownerID, alloc.IPv6); err != nil {
+		return err
 	}
 
 	if prev, ok := p.byOwner[ownerID]; ok {
-		if prev.IPv4.IsValid() {
-			delete(p.v4Used, prev.IPv4)
-		}
-		if prev.IPv6.IsValid() {
-			delete(p.v6Used, prev.IPv6)
-		}
+		delete(p.v4Used, prev.IPv4)
+		delete(p.v6Used, prev.IPv6)
 	}
 	if alloc.IPv4.IsValid() {
 		p.v4Used[alloc.IPv4] = ownerID
@@ -354,7 +378,7 @@ func (p *Pool) allocV4Locked(ownerID string) (netip.Addr, error) {
 	if start < firstUsable || start > lastUsable {
 		start = firstUsable
 	}
-	for i := uint32(0); i < span; i++ {
+	for i := range span {
 		cand := firstUsable + ((start - firstUsable + i) % span)
 		var raw [4]byte
 		binary.BigEndian.PutUint32(raw[:], cand)
@@ -370,7 +394,7 @@ func (p *Pool) allocV4Locked(ownerID string) (netip.Addr, error) {
 
 func (p *Pool) allocV6Locked(ownerID string) (netip.Addr, error) {
 	base := p.v6Prefix.Addr().As16()
-	for attempts := 0; attempts < 1<<20; attempts++ {
+	for range 1 << 20 {
 		id := p.v6Cursor
 		p.v6Cursor++
 		if id < 2 {
@@ -473,6 +497,44 @@ func CheckStartupOverlaps(meshPrefixes []netip.Prefix, existing []RouteEntry, st
 	return fmt.Errorf("%w: %s", ErrRouteOverlapFound, strings.Join(parts, "; "))
 }
 
+func routeSourceForInterface(ifaceName string) string {
+	if !IsLegacyVPNInterface(ifaceName) {
+		return "interface"
+	}
+	if strings.HasPrefix(strings.ToLower(ifaceName), "tailscale") {
+		return "tailscale"
+	}
+	return "netbird"
+}
+
+func parseInterfaceRoute(ifaceName string, a net.Addr) (RouteEntry, bool) {
+	ipNet, ok := a.(*net.IPNet)
+	if !ok {
+		return RouteEntry{}, false
+	}
+	addr, ok := netip.AddrFromSlice(ipNet.IP)
+	if !ok {
+		return RouteEntry{}, false
+	}
+	ones, totalBits := ipNet.Mask.Size()
+	if totalBits == 0 {
+		return RouteEntry{}, false
+	}
+	rawPfx := netip.PrefixFrom(addr, ones)
+	if addr.Is4In6() && totalBits == 32 {
+		rawPfx = netip.PrefixFrom(addr.Unmap(), ones)
+	}
+	pfx, ok := routing.NormalizePrefix(rawPfx)
+	if !ok || pfx.Addr().IsLinkLocalUnicast() || pfx.Addr().IsLoopback() {
+		return RouteEntry{}, false
+	}
+	return RouteEntry{
+		Interface: ifaceName,
+		Prefix:    pfx,
+		Source:    routeSourceForInterface(ifaceName),
+	}, true
+}
+
 // LocalInterfaceRoutes collects active non-loopback interface prefixes from the host OS.
 func LocalInterfaceRoutes() ([]RouteEntry, error) {
 	ifaces, err := net.Interfaces()
@@ -489,42 +551,9 @@ func LocalInterfaceRoutes() ([]RouteEntry, error) {
 			continue
 		}
 		for _, a := range addrs {
-			ipNet, ok := a.(*net.IPNet)
-			if !ok {
-				continue
+			if entry, ok := parseInterfaceRoute(iface.Name, a); ok {
+				out = append(out, entry)
 			}
-			addr, ok := netip.AddrFromSlice(ipNet.IP)
-			if !ok {
-				continue
-			}
-			ones, totalBits := ipNet.Mask.Size()
-			if totalBits == 0 {
-				continue
-			}
-			rawPfx := netip.PrefixFrom(addr, ones)
-			if addr.Is4In6() && totalBits == 32 {
-				rawPfx = netip.PrefixFrom(addr.Unmap(), ones)
-			}
-			pfx, ok := routing.NormalizePrefix(rawPfx)
-			if !ok {
-				continue
-			}
-			if pfx.Addr().IsLinkLocalUnicast() || pfx.Addr().IsLoopback() {
-				continue
-			}
-			src := "interface"
-			if IsLegacyVPNInterface(iface.Name) {
-				if strings.HasPrefix(strings.ToLower(iface.Name), "tailscale") {
-					src = "tailscale"
-				} else {
-					src = "netbird"
-				}
-			}
-			out = append(out, RouteEntry{
-				Interface: iface.Name,
-				Prefix:    pfx,
-				Source:    src,
-			})
 		}
 	}
 	return out, nil

@@ -19,11 +19,8 @@ const maxAdapterStatusBytes = 8 << 20
 
 // LegacyPeer represents a discovered Tailscale or NetBird peer from read-only status adapters.
 type LegacyPeer struct {
-	Provider string // "ts" or "nb"
-	Hostname string
+	dns.BridgedRecord
 	DNSName  string
-	IPv4     netip.Addr
-	IPv6     netip.Addr
 	Online   bool
 	ExitNode bool
 }
@@ -35,12 +32,7 @@ func ToBridgedDNSRecords(peers []LegacyPeer) []dns.BridgedRecord {
 		if p.Hostname == "" {
 			continue
 		}
-		out = append(out, dns.BridgedRecord{
-			Provider: p.Provider,
-			Hostname: p.Hostname,
-			IPv4:     p.IPv4,
-			IPv6:     p.IPv6,
-		})
+		out = append(out, p.BridgedRecord)
 	}
 	return out
 }
@@ -135,11 +127,11 @@ func ParseTailscaleStatusJSON(raw []byte) ([]LegacyPeer, bool, error) {
 			exitActive = true
 		}
 		lp := LegacyPeer{
-			Provider: "ts",
-			Hostname: sanitizeShortHostname(p.HostName, p.DNSName),
 			DNSName:  strings.TrimSuffix(p.DNSName, "."),
 			Online:   p.Online,
 			ExitNode: p.ExitNode,
+			Provider: "ts",
+			Hostname: sanitizeShortHostname(p.HostName, p.DNSName),
 		}
 		for _, ipStr := range p.TailscaleIPs {
 			addr, err := netip.ParseAddr(ipStr)
@@ -186,6 +178,36 @@ type netbirdStatusJSON struct {
 	} `json:"routes"`
 }
 
+func runNetBirdStatusCmd(ctx context.Context, bin string) ([]byte, error) {
+	if bin == "" {
+		bin = "netbird"
+	}
+	cmd := exec.CommandContext(ctx, bin, "status", "--json")
+	stdout, pipeErr := cmd.StdoutPipe()
+	if pipeErr != nil {
+		return nil, fmt.Errorf("interop/netbird: stdout pipe: %w", pipeErr)
+	}
+	if startErr := cmd.Start(); startErr != nil {
+		return nil, fmt.Errorf("interop/netbird: start: %w", startErr)
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(stdout, maxAdapterStatusBytes+1))
+	if len(raw) > maxAdapterStatusBytes {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("interop/netbird: status output exceeds %d bytes", maxAdapterStatusBytes)
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, fmt.Errorf("interop/netbird: read status: %w", readErr)
+	}
+	if waitErr != nil {
+		return nil, fmt.Errorf("interop/netbird: status: %w", waitErr)
+	}
+	return raw, nil
+}
+
 // DiscoverPeers executes `netbird status --json` (or RunFunc) and parses discovered peers.
 func (a *NetBirdAdapter) DiscoverPeers(ctx context.Context) ([]LegacyPeer, bool, error) {
 	var raw []byte
@@ -199,33 +221,9 @@ func (a *NetBirdAdapter) DiscoverPeers(ctx context.Context) ([]LegacyPeer, bool,
 			return nil, false, fmt.Errorf("interop/netbird: status output exceeds %d bytes", maxAdapterStatusBytes)
 		}
 	} else {
-		bin := a.BinaryPath
-		if bin == "" {
-			bin = "netbird"
-		}
-		cmd := exec.CommandContext(ctx, bin, "status", "--json")
-		stdout, pipeErr := cmd.StdoutPipe()
-		if pipeErr != nil {
-			return nil, false, fmt.Errorf("interop/netbird: stdout pipe: %w", pipeErr)
-		}
-		if startErr := cmd.Start(); startErr != nil {
-			return nil, false, fmt.Errorf("interop/netbird: start: %w", startErr)
-		}
-		var readErr error
-		raw, readErr = io.ReadAll(io.LimitReader(stdout, maxAdapterStatusBytes+1))
-		if len(raw) > maxAdapterStatusBytes {
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-			_ = cmd.Wait()
-			return nil, false, fmt.Errorf("interop/netbird: status output exceeds %d bytes", maxAdapterStatusBytes)
-		}
-		waitErr := cmd.Wait()
-		if readErr != nil {
-			return nil, false, fmt.Errorf("interop/netbird: read status: %w", readErr)
-		}
-		if waitErr != nil {
-			return nil, false, fmt.Errorf("interop/netbird: status: %w", waitErr)
+		raw, err = runNetBirdStatusCmd(ctx, a.BinaryPath)
+		if err != nil {
+			return nil, false, err
 		}
 	}
 	return ParseNetBirdStatusJSON(raw)
@@ -255,10 +253,10 @@ func ParseNetBirdStatusJSON(raw []byte) ([]LegacyPeer, bool, error) {
 		}
 		addr = addr.Unmap()
 		lp := LegacyPeer{
-			Provider: "nb",
-			Hostname: sanitizeShortHostname("", d.FQDN),
 			DNSName:  strings.TrimSuffix(d.FQDN, "."),
 			Online:   strings.EqualFold(d.Status, "Connected"),
+			Provider: "nb",
+			Hostname: sanitizeShortHostname("", d.FQDN),
 		}
 		if addr.Is4() {
 			lp.IPv4 = addr

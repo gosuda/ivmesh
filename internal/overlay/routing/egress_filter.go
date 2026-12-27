@@ -236,6 +236,23 @@ func (f *EgressFilter) checkInteropZoneLocked(proto EgressProto, addr netip.Addr
 	return fmt.Errorf("%w: %s destination %s outside approved interop zone CIDRs", ErrEgressDenied, proto, addr)
 }
 
+func extractNetAddrIP(a net.Addr) (netip.Addr, bool) {
+	var ip net.IP
+	switch v := a.(type) {
+	case *net.IPNet:
+		ip = v.IP
+	case *net.IPAddr:
+		ip = v.IP
+	default:
+		return netip.Addr{}, false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return addr.WithZone("").Unmap(), true
+}
+
 // CollectHostLocalIPs returns every IP address assigned to any local interface on the host.
 func CollectHostLocalIPs() ([]netip.Addr, error) {
 	ifaces, err := net.Interfaces()
@@ -249,18 +266,8 @@ func CollectHostLocalIPs() ([]netip.Addr, error) {
 			continue
 		}
 		for _, a := range addrs {
-			var ip net.IP
-			switch v := a.(type) {
-			case *net.IPNet:
-				ip = v.IP
-			case *net.IPAddr:
-				ip = v.IP
-			}
-			if ip == nil {
-				continue
-			}
-			if addr, ok := netip.AddrFromSlice(ip); ok {
-				out = append(out, addr.WithZone("").Unmap())
+			if addr, ok := extractNetAddrIP(a); ok {
+				out = append(out, addr)
 			}
 		}
 	}

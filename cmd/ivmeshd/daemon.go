@@ -188,27 +188,151 @@ func defaultNodeConfig() *v1alpha1.NodeConfig {
 	}
 }
 
-func (d *Daemon) mountMeshLocked(idx int, mount *v1alpha1.MeshMount) error {
-	prof := mount.InlineProfile
-	if prof == nil && mount.ProfilePath != "" {
+func resolveMeshProfile(mount *v1alpha1.MeshMount) (*v1alpha1.MeshProfileSpec, error) {
+	if mount.InlineProfile != nil {
+		return mount.InlineProfile, nil
+	}
+	if mount.ProfilePath != "" {
 		loaded, err := config.LoadMeshProfileFile(mount.ProfilePath)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		prof = loaded.Spec
+		return loaded.Spec, nil
 	}
-	if prof == nil {
-		prof = &v1alpha1.MeshProfileSpec{
-			MeshId:      mount.Name,
-			IvnpNetId:   v1alpha1.DefaultIVNPNetID,
-			Ipv4Cidr:    v1alpha1.DefaultIPv4CIDR,
-			Ipv6Enabled: true,
-			TunMtu:      v1alpha1.DefaultTUNMTU,
-			KemSuiteId:  uint32(v1alpha1.KEMSuiteP521MLKEM1024),
-			SignSuiteId: uint32(v1alpha1.SignSuiteMLDSA87Ed448),
-		}
-	}
+	return &v1alpha1.MeshProfileSpec{
+		MeshId:      mount.Name,
+		IvnpNetId:   v1alpha1.DefaultIVNPNetID,
+		Ipv4Cidr:    v1alpha1.DefaultIPv4CIDR,
+		Ipv6Enabled: true,
+		TunMtu:      v1alpha1.DefaultTUNMTU,
+		KemSuiteId:  uint32(v1alpha1.KEMSuiteP521MLKEM1024),
+		SignSuiteId: uint32(v1alpha1.SignSuiteMLDSA87Ed448),
+	}, nil
+}
 
+func initMeshIPAM(meshName, meshID string, prof *v1alpha1.MeshProfileSpec) (*ipam.Pool, error) {
+	var v4Pfx netip.Prefix
+	if prof.Ipv4Cidr != "" {
+		var err error
+		v4Pfx, err = netip.ParsePrefix(prof.Ipv4Cidr)
+		if err != nil {
+			return nil, fmt.Errorf("ivmeshd: invalid IPv4 CIDR %q: %w", prof.Ipv4Cidr, err)
+		}
+	}
+	var v6Pfx netip.Prefix
+	if prof.Ipv6UlaPrefix != "" {
+		var err error
+		v6Pfx, err = netip.ParsePrefix(prof.Ipv6UlaPrefix)
+		if err != nil {
+			return nil, fmt.Errorf("ivmeshd: invalid IPv6 ULA prefix %q: %w", prof.Ipv6UlaPrefix, err)
+		}
+	}
+	ipv4Only := prof.StrictCamouflage || !prof.Ipv6Enabled
+	var rootCAPubKey []byte
+	if !ipv4Only && !v6Pfx.IsValid() {
+		var err error
+		rootCAPubKey, err = extractMeshRootCAPubKey(prof)
+		if err != nil {
+			return nil, fmt.Errorf("ivmeshd: mesh %q: %w", meshName, err)
+		}
+		if len(rootCAPubKey) == 0 {
+			return nil, fmt.Errorf("ivmeshd: mesh %q requires trustBundle rootPublicKey or explicit ipv6UlaPrefix when IPv6 is enabled", meshName)
+		}
+	}
+	pool, err := ipam.NewPool(ipam.Config{
+		IPv4Prefix:       v4Pfx,
+		IPv6Prefix:       v6Pfx,
+		IPv4Only:         ipv4Only,
+		MeshRootCAPubKey: rootCAPubKey,
+		MeshUUID:         []byte(meshID),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("ivmeshd: init IPAM for %q: %w", meshName, err)
+	}
+	return pool, nil
+}
+
+func buildSubnetRouteSpecs(mount *v1alpha1.MeshMount) ([]multimesh.SubnetRouteSpec, error) {
+	if mount.RoutePriority > math.MaxInt32 {
+		return nil, fmt.Errorf("ivmeshd: mesh %q routePriority %d exceeds int32 maximum", mount.Name, mount.RoutePriority)
+	}
+	subSpecs := make([]multimesh.SubnetRouteSpec, 0, len(mount.AdvertiseRoutes))
+	for _, r := range mount.AdvertiseRoutes {
+		p, err := netip.ParsePrefix(r)
+		if err != nil {
+			return nil, fmt.Errorf("ivmeshd: mesh %q invalid advertiseRoute %q: %w", mount.Name, r, err)
+		}
+		np, ok := routing.NormalizePrefix(p)
+		if !ok {
+			return nil, fmt.Errorf("ivmeshd: mesh %q invalid advertiseRoute %q", mount.Name, r)
+		}
+		subSpecs = append(subSpecs, multimesh.SubnetRouteSpec{
+			Prefix:        np,
+			HasPriority:   true,
+			RoutePriority: int32(mount.RoutePriority),
+		})
+	}
+	return subSpecs, nil
+}
+
+func (d *Daemon) registerMeshScopeLocked(mount *v1alpha1.MeshMount) {
+	if len(mount.AllowedUids) == 0 && len(mount.AllowedGids) == 0 {
+		return
+	}
+	scope := localapi.MeshScope{
+		AllowedUIDs: make(map[uint32]bool, len(mount.AllowedUids)),
+		AllowedGIDs: make(map[uint32]bool, len(mount.AllowedGids)),
+	}
+	for _, u := range mount.AllowedUids {
+		scope.AllowedUIDs[u] = true
+	}
+	for _, g := range mount.AllowedGids {
+		scope.AllowedGIDs[g] = true
+	}
+	d.authPolicy.MeshScopes[mount.Name] = scope
+}
+
+func newMeshRuntime(mount *v1alpha1.MeshMount, meshID, tunName string, prof *v1alpha1.MeshProfileSpec, pool *ipam.Pool, selfAlloc ipam.Allocation) *meshRuntime {
+	mtu := prof.TunMtu
+	if mtu == 0 {
+		mtu = v1alpha1.DefaultTUNMTU
+	}
+	rt := &meshRuntime{
+		name:             mount.Name,
+		meshID:           meshID,
+		tunName:          tunName,
+		tunMTU:           mtu,
+		kemSuiteID:       prof.KemSuiteId,
+		classicalAllowed: prof.AllowClassicalDowngrade,
+		selfIPv4:         selfAlloc.IPv4,
+		selfIPv6:         selfAlloc.IPv6,
+		up:               true,
+		activeExitNode:   mount.ExitNode,
+		pool:             pool,
+		dns: dns.NewResponder(dns.Config{
+			MeshSlug:     mount.Name,
+			DomainSuffix: dnsDomainSuffix(prof.Dns),
+			ServiceIPv4:  pool.ServiceIPv4(),
+			ServiceIPv6:  pool.ServiceIPv6(),
+		}),
+		lpm:      routing.NewLPMTable[string](),
+		failover: routing.NewSubnetRouterSelector(),
+		profile:  prof,
+	}
+	if selfAlloc.IPv4.IsValid() {
+		rt.lpm.Insert(netip.PrefixFrom(selfAlloc.IPv4, 32), "self")
+	}
+	if selfAlloc.IPv6.IsValid() {
+		rt.lpm.Insert(netip.PrefixFrom(selfAlloc.IPv6, 128), "self")
+	}
+	return rt
+}
+
+func (d *Daemon) mountMeshLocked(idx int, mount *v1alpha1.MeshMount) error {
+	prof, err := resolveMeshProfile(mount)
+	if err != nil {
+		return err
+	}
 	tunName := mount.TunName
 	if tunName == "" {
 		tunName = fmt.Sprintf("ivm%d", idx)
@@ -218,53 +342,15 @@ func (d *Daemon) mountMeshLocked(idx int, mount *v1alpha1.MeshMount) error {
 		meshID = mount.Name
 	}
 
-	var v4Pfx netip.Prefix
-	if prof.Ipv4Cidr != "" {
-		var err error
-		v4Pfx, err = netip.ParsePrefix(prof.Ipv4Cidr)
-		if err != nil {
-			return fmt.Errorf("ivmeshd: invalid IPv4 CIDR %q: %w", prof.Ipv4Cidr, err)
-		}
-	}
-	var v6Pfx netip.Prefix
-	if prof.Ipv6UlaPrefix != "" {
-		var err error
-		v6Pfx, err = netip.ParsePrefix(prof.Ipv6UlaPrefix)
-		if err != nil {
-			return fmt.Errorf("ivmeshd: invalid IPv6 ULA prefix %q: %w", prof.Ipv6UlaPrefix, err)
-		}
-	}
-
-	ipv4Only := prof.StrictCamouflage || !prof.Ipv6Enabled
-	var rootCAPubKey []byte
-	if !ipv4Only && !v6Pfx.IsValid() {
-		var err error
-		rootCAPubKey, err = extractMeshRootCAPubKey(prof)
-		if err != nil {
-			return fmt.Errorf("ivmeshd: mesh %q: %w", mount.Name, err)
-		}
-		if len(rootCAPubKey) == 0 {
-			return fmt.Errorf("ivmeshd: mesh %q requires trustBundle rootPublicKey or explicit ipv6UlaPrefix when IPv6 is enabled", mount.Name)
-		}
-	}
-
-	pool, err := ipam.NewPool(ipam.Config{
-		IPv4Prefix:       v4Pfx,
-		IPv6Prefix:       v6Pfx,
-		IPv4Only:         ipv4Only,
-		MeshRootCAPubKey: rootCAPubKey,
-		MeshUUID:         []byte(meshID),
-	})
+	pool, err := initMeshIPAM(mount.Name, meshID, prof)
 	if err != nil {
-		return fmt.Errorf("ivmeshd: init IPAM for %q: %w", mount.Name, err)
+		return err
 	}
-
 	hostRoutes, err := d.hostRoutesFn()
 	if err != nil {
 		return fmt.Errorf("ivmeshd: enumerate host routes for %q: %w", mount.Name, err)
 	}
 
-	// Level 1 coexistence guard check.
 	coex := interop.CheckLevel1Coexistence(interop.CoexistenceCheckInput{
 		MeshTUNName:          tunName,
 		MeshPrefixes:         pool.Prefixes(),
@@ -279,26 +365,10 @@ func (d *Daemon) mountMeshLocked(idx int, mount *v1alpha1.MeshMount) error {
 		return coex.Err()
 	}
 
-	if mount.RoutePriority > math.MaxInt32 {
-		return fmt.Errorf("ivmeshd: mesh %q routePriority %d exceeds int32 maximum", mount.Name, mount.RoutePriority)
+	subSpecs, err := buildSubnetRouteSpecs(mount)
+	if err != nil {
+		return err
 	}
-	var subSpecs []multimesh.SubnetRouteSpec
-	for _, r := range mount.AdvertiseRoutes {
-		p, err := netip.ParsePrefix(r)
-		if err != nil {
-			return fmt.Errorf("ivmeshd: mesh %q invalid advertiseRoute %q: %w", mount.Name, r, err)
-		}
-		np, ok := routing.NormalizePrefix(p)
-		if !ok {
-			return fmt.Errorf("ivmeshd: mesh %q invalid advertiseRoute %q", mount.Name, r)
-		}
-		subSpecs = append(subSpecs, multimesh.SubnetRouteSpec{
-			Prefix:        np,
-			HasPriority:   true,
-			RoutePriority: int32(mount.RoutePriority),
-		})
-	}
-
 	if err := d.mm.Mount(multimesh.MeshMount{
 		MeshID:         meshID,
 		Slug:           mount.Name,
@@ -314,58 +384,8 @@ func (d *Daemon) mountMeshLocked(idx int, mount *v1alpha1.MeshMount) error {
 	if err != nil {
 		return err
 	}
-
-	mtu := prof.TunMtu
-	if mtu == 0 {
-		mtu = v1alpha1.DefaultTUNMTU
-	}
-	res := dns.NewResponder(dns.Config{
-		MeshSlug:     mount.Name,
-		DomainSuffix: dnsDomainSuffix(prof.Dns),
-		ServiceIPv4:  pool.ServiceIPv4(),
-		ServiceIPv6:  pool.ServiceIPv6(),
-	})
-
-	rt := &meshRuntime{
-		name:             mount.Name,
-		meshID:           meshID,
-		tunName:          tunName,
-		tunMTU:           mtu,
-		kemSuiteID:       prof.KemSuiteId,
-		classicalAllowed: prof.AllowClassicalDowngrade,
-		selfIPv4:         selfAlloc.IPv4,
-		selfIPv6:         selfAlloc.IPv6,
-		up:               true,
-		activeExitNode:   mount.ExitNode,
-		pool:             pool,
-		dns:              res,
-		lpm:              routing.NewLPMTable[string](),
-		failover:         routing.NewSubnetRouterSelector(),
-		profile:          prof,
-	}
-	if selfAlloc.IPv4.IsValid() {
-		rt.lpm.Insert(netip.PrefixFrom(selfAlloc.IPv4, 32), "self")
-	}
-	if selfAlloc.IPv6.IsValid() {
-		rt.lpm.Insert(netip.PrefixFrom(selfAlloc.IPv6, 128), "self")
-	}
-
-	d.meshes[mount.Name] = rt
-
-	// Register per-mesh UID/GID scoping for LocalAPI.
-	if len(mount.AllowedUids) > 0 || len(mount.AllowedGids) > 0 {
-		scope := localapi.MeshScope{
-			AllowedUIDs: make(map[uint32]bool),
-			AllowedGIDs: make(map[uint32]bool),
-		}
-		for _, u := range mount.AllowedUids {
-			scope.AllowedUIDs[u] = true
-		}
-		for _, g := range mount.AllowedGids {
-			scope.AllowedGIDs[g] = true
-		}
-		d.authPolicy.MeshScopes[mount.Name] = scope
-	}
+	d.meshes[mount.Name] = newMeshRuntime(mount, meshID, tunName, prof, pool, selfAlloc)
+	d.registerMeshScopeLocked(mount)
 	return nil
 }
 
@@ -437,7 +457,7 @@ func (d *Daemon) MetricsAddr() string {
 func (d *Daemon) Shutdown(ctx context.Context) error {
 	var firstErr error
 	if d.ipcServer != nil {
-		if err := d.ipcServer.Shutdown(ctx); err != nil && firstErr == nil {
+		if err := d.ipcServer.Shutdown(ctx); err != nil {
 			firstErr = err
 		}
 	}
@@ -469,11 +489,25 @@ func (d *Daemon) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(w, "# TYPE ivmesh_localapi_requests_total counter\nivmesh_localapi_requests_total %d\n", d.reqCounter.Load())
 }
 
-// --- localapi.Service implementation ---
+// localapi.Service implementation.
 
 func (d *Daemon) authorizeMesh(ctx context.Context, required localapi.Role, mesh string) error {
 	cred, _ := localapi.PeerCredFromContext(ctx)
 	return d.authPolicy.Authorize(cred, required, mesh)
+}
+
+func (d *Daemon) resolveMountedMeshLocked(ctx context.Context, required localapi.Role, meshName string) (*meshRuntime, error) {
+	if meshName == "" {
+		meshName = d.firstMeshNameLocked()
+	}
+	if err := d.authorizeMesh(ctx, required, meshName); err != nil {
+		return nil, err
+	}
+	m, ok := d.meshes[meshName]
+	if !ok {
+		return nil, fmt.Errorf("ivmeshd: mesh %q not mounted", meshName)
+	}
+	return m, nil
 }
 
 // ResolvePairSessionMesh implements localapi.PairSessionMeshResolver so LocalAPI
@@ -554,16 +588,9 @@ func (d *Daemon) Up(ctx context.Context, req *v1alpha1.UpRequest) (*v1alpha1.UpR
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	meshName := req.GetMesh()
-	if meshName == "" {
-		meshName = d.firstMeshNameLocked()
-	}
-	if err := d.authorizeMesh(ctx, localapi.RoleAdmin, meshName); err != nil {
+	m, err := d.resolveMountedMeshLocked(ctx, localapi.RoleAdmin, req.GetMesh())
+	if err != nil {
 		return nil, err
-	}
-	m, ok := d.meshes[meshName]
-	if !ok {
-		return nil, fmt.Errorf("ivmeshd: mesh %q not mounted", meshName)
 	}
 	if req.GetExitNode() != "" {
 		if err := d.mm.SetExitNode(m.meshID, true); err != nil {
@@ -583,16 +610,9 @@ func (d *Daemon) Down(ctx context.Context, req *v1alpha1.DownRequest) (*v1alpha1
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	meshName := req.GetMesh()
-	if meshName == "" {
-		meshName = d.firstMeshNameLocked()
-	}
-	if err := d.authorizeMesh(ctx, localapi.RoleAdmin, meshName); err != nil {
+	m, err := d.resolveMountedMeshLocked(ctx, localapi.RoleAdmin, req.GetMesh())
+	if err != nil {
 		return nil, err
-	}
-	m, ok := d.meshes[meshName]
-	if !ok {
-		return nil, fmt.Errorf("ivmeshd: mesh %q not mounted", meshName)
 	}
 	m.up = false
 	if m.activeExitNode != "" {
@@ -672,16 +692,11 @@ func (d *Daemon) Pair(ctx context.Context, req *v1alpha1.PairRequest) (*v1alpha1
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	meshName := req.GetMesh()
-	if meshName == "" {
-		meshName = d.firstMeshNameLocked()
-	}
-	if err := d.authorizeMesh(ctx, localapi.RoleAdmin, meshName); err != nil {
+	m, err := d.resolveMountedMeshLocked(ctx, localapi.RoleAdmin, req.GetMesh())
+	if err != nil {
 		return nil, err
 	}
-	if _, ok := d.meshes[meshName]; !ok {
-		return nil, fmt.Errorf("ivmeshd: mesh %q not mounted", meshName)
-	}
+	meshName := m.name
 
 	now := d.nowFn()
 	d.prunePairSessionsLocked(now)

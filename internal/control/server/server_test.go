@@ -41,7 +41,7 @@ func newTestReplicaCA(t *testing.T, meshID string) *testReplicaCA {
 	s := sign.Default()
 	voting := make([]*v1alpha1.SignedReplicaCert, 3)
 	var privs, ids [][]byte
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		pub, priv, err := s.GenerateKey(rand.Reader)
 		if err != nil {
 			t.Fatalf("replica GenerateKey: %v", err)
@@ -140,8 +140,9 @@ func newTestSM(t *testing.T) (*statemachine.StateMachine, SubmitFunc) {
 	return sm, submitFn
 }
 
-func doHandshakeEnroll(t *testing.T, baseURL, meshID string) (*controlcrypto.Session, [controlcrypto.SessionIDSize]byte, error) {
+func doHandshakeEnroll(t *testing.T, baseURL string) (*controlcrypto.Session, [controlcrypto.SessionIDSize]byte, error) {
 	t.Helper()
+	const meshID = "ops"
 	k := kem.Default()
 	eKP, err := k.GenerateKeySplit(rand.Reader)
 	if err != nil {
@@ -173,7 +174,15 @@ func doHandshakeEnroll(t *testing.T, baseURL, meshID string) (*controlcrypto.Ses
 	}
 	var sid [controlcrypto.SessionIDSize]byte
 	copy(sid[:], resp.Msg.SessionId)
-	ms := deriveControlMasterSecret(meshID, sid, k.ID(), uint16(resp.Msg.SelectedAead), nonce, ssC, ssPQ)
+	ms := deriveControlMasterSecret(masterSecretParams{
+		meshID:      meshID,
+		sessionID:   sid,
+		kemSuiteID:  k.ID(),
+		aeadSuiteID: uint16(resp.Msg.SelectedAead),
+		clientNonce: nonce,
+		ssClassical: ssC,
+		ssPQ:        ssPQ,
+	})
 	sess, err := controlcrypto.NewSession(sid, uint16(resp.Msg.SelectedAead), ms, controlcrypto.AuthModeEnroll, false)
 	if err != nil {
 		t.Fatalf("NewSession: %v", err)
@@ -181,13 +190,34 @@ func doHandshakeEnroll(t *testing.T, baseURL, meshID string) (*controlcrypto.Ses
 	return sess, sid, nil
 }
 
+type nodeHandshakeInput struct {
+	httpCli  *http.Client
+	baseURL  string
+	meshID   string
+	certMsg  *v1alpha1.SignedNodeCert
+	nodePriv []byte
+	repPub   []byte
+}
+
 func doHandshakeNode(
 	t *testing.T,
-	baseURL, meshID string,
+	baseURL string,
 	certMsg *v1alpha1.SignedNodeCert,
 	nodePriv []byte,
 	repPub []byte,
 ) (*controlcrypto.Session, [controlcrypto.SessionIDSize]byte, error) {
+	t.Helper()
+	return doHandshakeNodeWithInput(t, nodeHandshakeInput{
+		httpCli:  http.DefaultClient,
+		baseURL:  baseURL,
+		meshID:   "ops",
+		certMsg:  certMsg,
+		nodePriv: nodePriv,
+		repPub:   repPub,
+	})
+}
+
+func doHandshakeNodeWithInput(t *testing.T, in nodeHandshakeInput) (*controlcrypto.Session, [controlcrypto.SessionIDSize]byte, error) {
 	t.Helper()
 	k := kem.Default()
 	s := sign.Default()
@@ -198,27 +228,27 @@ func doHandshakeNode(
 	nonce := make([]byte, 32)
 	_, _ = rand.Read(nonce)
 	var cSig []byte
-	if len(nodePriv) > 0 {
-		cSig, err = s.Sign(rand.Reader, nodePriv, controlHandshakeClientSignBytes(meshID, nonce, eKP.PubClassical, eKP.PubPQ))
+	if len(in.nodePriv) > 0 {
+		cSig, err = s.Sign(rand.Reader, in.nodePriv, controlHandshakeClientSignBytes(in.meshID, nonce, eKP.PubClassical, eKP.PubPQ))
 		if err != nil {
 			t.Fatalf("client Sign: %v", err)
 		}
 	}
 	hsClient := connect.NewClient[v1alpha1.ControlHandshakeRequest, v1alpha1.ControlHandshakeResponse](
-		http.DefaultClient,
-		baseURL+v1alpha1.ProcedureControlAuthHandshake,
+		in.httpCli,
+		in.baseURL+v1alpha1.ProcedureControlAuthHandshake,
 		connect.WithCodec(v1alpha1.VTProtoCodec{}),
 	)
 	resp, err := hsClient.CallUnary(context.Background(), connect.NewRequest(&v1alpha1.ControlHandshakeRequest{
 		ProtocolVersion:   v1alpha1.ProtocolVersion,
 		AuthMode:          v1alpha1.ControlAuthMode_CONTROL_AUTH_MODE_NODE,
-		MeshId:            meshID,
+		MeshId:            in.meshID,
 		KemSuiteId:        uint32(k.ID()),
 		OfferedAeads:      []uint32{uint32(v1alpha1.AEADSuiteXChaCha20Poly1305)},
 		EphemPubClassical: eKP.PubClassical,
 		EphemPubPq:        eKP.PubPQ,
 		ClientNonce:       nonce,
-		NodeCert:          certMsg,
+		NodeCert:          in.certMsg,
 		ClientSignature:   cSig,
 	}))
 	if err != nil {
@@ -230,9 +260,17 @@ func doHandshakeNode(
 	}
 	var sid [controlcrypto.SessionIDSize]byte
 	copy(sid[:], resp.Msg.SessionId)
-	ms := deriveControlMasterSecret(meshID, sid, k.ID(), uint16(resp.Msg.SelectedAead), nonce, ssC, ssPQ)
-	if len(repPub) > 0 {
-		if !s.Verify(repPub, controlHandshakeReplicaSignBytes(meshID, sid, nonce, resp.Msg.CiphertextClassical, resp.Msg.CiphertextPq), resp.Msg.ReplicaSignature) {
+	ms := deriveControlMasterSecret(masterSecretParams{
+		meshID:      in.meshID,
+		sessionID:   sid,
+		kemSuiteID:  k.ID(),
+		aeadSuiteID: uint16(resp.Msg.SelectedAead),
+		clientNonce: nonce,
+		ssClassical: ssC,
+		ssPQ:        ssPQ,
+	})
+	if len(in.repPub) > 0 {
+		if !s.Verify(in.repPub, controlHandshakeReplicaSignBytes(in.meshID, sid, nonce, resp.Msg.CiphertextClassical, resp.Msg.CiphertextPq), resp.Msg.ReplicaSignature) {
 			t.Fatal("replica signature verify failed")
 		}
 	}
@@ -328,11 +366,15 @@ func TestControlServerHandshakeEnvelopeAndSyncStream(t *testing.T) {
 	freshness.ObservePrimaryFrame()
 
 	ctrl, err := NewControlServer(Config{
-		StateMachine:       sm,
-		Submit:             submitFn,
-		Freshness:          freshness,
-		ReplicaSnapshot:    func() replication.ReplicaSnapshot { return replication.ReplicaSnapshot{Status: replication.StatusNormal} },
-		ReplicaMetrics:     func() replication.ReplicaMetricSnapshot { return replication.ReplicaMetricSnapshot{FaultDetectorLevel: 0} },
+		StateMachine: sm,
+		Submit:       submitFn,
+		Freshness:    freshness,
+		ReplicaSnapshot: func() replication.ReplicaSnapshot {
+			return replication.ReplicaSnapshot{Status: replication.StatusNormal}
+		},
+		ReplicaMetrics: func() replication.ReplicaMetricSnapshot {
+			return replication.ReplicaMetricSnapshot{FaultDetectorLevel: 0}
+		},
 		IsPrimary:          func() bool { return true },
 		ReplicaSignSuiteID: s.ID(),
 		ReplicaSignPrivKey: repPriv,
@@ -344,16 +386,38 @@ func TestControlServerHandshakeEnvelopeAndSyncStream(t *testing.T) {
 
 	ts := httptest.NewServer(ctrl.Handler())
 	defer ts.Close()
-	codecOpt := connect.WithCodec(v1alpha1.VTProtoCodec{})
 
-	// 1. AuthModeEnroll handshake + Enroll RPC with valid PAK works; SubmitBatch denied!
-	enrollSess, sid, err := doHandshakeEnroll(t, ts.URL, "ops")
+	runEnrollPhaseChecks(t, ts.URL, s, nodeID, nodePub, pakHash)
+	runNodeReadAndSyncChecks(t, &nodeReadSyncFixture{
+		baseURL:  ts.URL,
+		ca:       ca,
+		suite:    s,
+		nodeID:   nodeID,
+		nodePub:  nodePub,
+		nodePriv: nodePriv,
+		repPub:   repPub,
+	})
+}
+
+type nodeReadSyncFixture struct {
+	baseURL  string
+	ca       *testReplicaCA
+	suite    sign.Suite
+	nodeID   []byte
+	nodePub  []byte
+	nodePriv []byte
+	repPub   []byte
+}
+
+func runEnrollPhaseChecks(t *testing.T, baseURL string, s sign.Suite, nodeID, nodePub, pakHash []byte) {
+	t.Helper()
+	enrollSess, sid, err := doHandshakeEnroll(t, baseURL)
 	if err != nil {
 		t.Fatalf("Enroll Handshake: %v", err)
 	}
 	defer enrollSess.Close()
 
-	if _, err := callEncryptedUnary(t, ts.URL, v1alpha1.ProcedureControlSubmitBatch, enrollSess, sid, []byte("nope")); err == nil {
+	if _, err := callEncryptedUnary(t, baseURL, v1alpha1.ProcedureControlSubmitBatch, enrollSess, sid, []byte("nope")); err == nil {
 		t.Fatal("expected AuthModeEnroll to reject SubmitBatch")
 	}
 
@@ -373,7 +437,7 @@ func TestControlServerHandshakeEnvelopeAndSyncStream(t *testing.T) {
 			},
 		}},
 	}).MarshalVT()
-	ptEnr, err := callEncryptedUnary(t, ts.URL, v1alpha1.ProcedureControlEnroll, enrollSess, sid, enrollBatch)
+	ptEnr, err := callEncryptedUnary(t, baseURL, v1alpha1.ProcedureControlEnroll, enrollSess, sid, enrollBatch)
 	if err != nil {
 		t.Fatalf("Enroll RPC failed: %v", err)
 	}
@@ -381,27 +445,28 @@ func TestControlServerHandshakeEnvelopeAndSyncStream(t *testing.T) {
 	if err := enrRep.UnmarshalVT(ptEnr); err != nil || enrRep.Results[0].Status != v1alpha1.CommandStatus_COMMAND_STATUS_OK {
 		t.Fatalf("unexpected Enroll reply: err=%v rep=%v", err, &enrRep)
 	}
+}
 
-	// 2. AuthModeNode mutual-auth handshake with quorum-signed NodeCert (Qr=2).
-	signedCert := ca.signNodeCert(t, &v1alpha1.NodeCertBody{
+func runNodeReadAndSyncChecks(t *testing.T, fx *nodeReadSyncFixture) {
+	t.Helper()
+	signedCert := fx.ca.signNodeCert(t, &v1alpha1.NodeCertBody{
 		MeshId:              "ops",
-		NodeId:              nodeID,
-		IdentitySignSuiteId: uint32(s.ID()),
-		IdentityPubKey:      nodePub,
+		NodeId:              fx.nodeID,
+		IdentitySignSuiteId: uint32(fx.suite.ID()),
+		IdentityPubKey:      fx.nodePub,
 		NotBeforeUnix:       time.Now().Add(-time.Minute).Unix(),
 		NotAfterUnix:        time.Now().Add(time.Hour).Unix(),
 		Serial:              1,
 	}, 0, 1)
 
-	nodeSess, sid2, err := doHandshakeNode(t, ts.URL, "ops", signedCert, nodePriv, repPub)
+	nodeSess, sid2, err := doHandshakeNode(t, fx.baseURL, signedCert, fx.nodePriv, fx.repPub)
 	if err != nil {
 		t.Fatalf("Node Handshake: %v", err)
 	}
 	defer nodeSess.Close()
 
-	// LinearizableRead.
 	linReqBytes, _ := (&v1alpha1.LinearizableReadRequest{MeshId: "ops"}).MarshalVT()
-	ptLin, err := callEncryptedUnary(t, ts.URL, v1alpha1.ProcedureControlLinearizableRead, nodeSess, sid2, linReqBytes)
+	ptLin, err := callEncryptedUnary(t, fx.baseURL, v1alpha1.ProcedureControlLinearizableRead, nodeSess, sid2, linReqBytes)
 	if err != nil {
 		t.Fatalf("LinearizableRead: %v", err)
 	}
@@ -410,15 +475,34 @@ func TestControlServerHandshakeEnvelopeAndSyncStream(t *testing.T) {
 		t.Fatalf("bad LinearizableReadReply: err=%v op=%d rev=%d", err, linRep.ClusterOp, linRep.MeshRevision)
 	}
 
-	// SyncStream receives encrypted full resync MeshDelta.
+	delta := receiveFirstSyncDelta(t, fx.baseURL, fx.nodeID, nodeSess, sid2)
+	if !delta.FullResync || len(delta.NodesAdded) != 1 {
+		t.Fatalf("unexpected initial delta: full=%v nodes=%d", delta.FullResync, len(delta.NodesAdded))
+	}
+}
+
+func receiveFirstSyncDelta(
+	t *testing.T,
+	baseURL string,
+	nodeID []byte,
+	sess *controlcrypto.Session,
+	sid [controlcrypto.SessionIDSize]byte,
+) *v1alpha1.MeshDelta {
+	t.Helper()
 	streamClient := connect.NewClient[v1alpha1.EncryptedEnvelope, v1alpha1.EncryptedEnvelope](
 		http.DefaultClient,
-		ts.URL+v1alpha1.ProcedureControlSyncStream,
-		codecOpt,
+		baseURL+v1alpha1.ProcedureControlSyncStream,
+		connect.WithCodec(v1alpha1.VTProtoCodec{}),
 	)
-	subReqBytes, _ := (&v1alpha1.SyncStreamRequest{MeshId: "ops", NodeId: nodeID}).MarshalVT()
-	efSub, _ := nodeSess.SealC2S(v1alpha1.ProcedureControlSyncStream, subReqBytes)
-	sc, err := nodeSess.OpenStreamCipher(v1alpha1.ProcedureControlSyncStream, efSub.Seq)
+	subReqBytes, err := (&v1alpha1.SyncStreamRequest{MeshId: "ops", NodeId: nodeID}).MarshalVT()
+	if err != nil {
+		t.Fatalf("MarshalVT SyncStreamRequest: %v", err)
+	}
+	efSub, err := sess.SealC2S(v1alpha1.ProcedureControlSyncStream, subReqBytes)
+	if err != nil {
+		t.Fatalf("SealC2S: %v", err)
+	}
+	sc, err := sess.OpenStreamCipher(v1alpha1.ProcedureControlSyncStream, efSub.Seq)
 	if err != nil {
 		t.Fatalf("OpenStreamCipher: %v", err)
 	}
@@ -433,20 +517,7 @@ func TestControlServerHandshakeEnvelopeAndSyncStream(t *testing.T) {
 		t.Fatalf("CallServerStream: %v", err)
 	}
 	defer stream.Close()
-	if !stream.Receive() {
-		t.Fatalf("expected initial MeshDelta frame, err=%v", stream.Err())
-	}
-	msg := stream.Msg()
-	ptDelta, err := sc.Open(controlcrypto.EncryptedFrame{
-		SessionID: sid2, Seq: msg.Seq, Ciphertext: msg.Ciphertext,
-	})
-	if err != nil {
-		t.Fatalf("sc.Open: %v", err)
-	}
-	var delta v1alpha1.MeshDelta
-	if err := delta.UnmarshalVT(ptDelta); err != nil || !delta.FullResync || len(delta.NodesAdded) != 1 {
-		t.Fatalf("unexpected initial delta: err=%v full=%v nodes=%d", err, delta.FullResync, len(delta.NodesAdded))
-	}
+	return readStreamDelta(t, stream, sc, sid)
 }
 
 func TestControlServerAuthModeNodeCertVerification(t *testing.T) {
@@ -534,17 +605,17 @@ func TestControlServerAuthModeNodeCertVerification(t *testing.T) {
 	}
 
 	// 1. Unsigned self-asserted cert (empty QuorumSignatures) MUST fail.
-	if _, _, err := doHandshakeNode(t, ts.URL, "ops", ca.signNodeCert(t, validBody), nodePriv, nil); err == nil {
+	if _, _, err := doHandshakeNode(t, ts.URL, ca.signNodeCert(t, validBody), nodePriv, nil); err == nil {
 		t.Fatal("expected unsigned NodeCert to be rejected")
 	}
 
 	// 2. Insufficient quorum (1 < Qr=2) MUST fail.
-	if _, _, err := doHandshakeNode(t, ts.URL, "ops", ca.signNodeCert(t, validBody, 0), nodePriv, nil); err == nil {
+	if _, _, err := doHandshakeNode(t, ts.URL, ca.signNodeCert(t, validBody, 0), nodePriv, nil); err == nil {
 		t.Fatal("expected single-replica cert (< Qr=2) to be rejected")
 	}
 
 	// 3. Duplicate signer ([0, 0]) MUST fail.
-	if _, _, err := doHandshakeNode(t, ts.URL, "ops", ca.signNodeCert(t, validBody, 0, 0), nodePriv, nil); err == nil {
+	if _, _, err := doHandshakeNode(t, ts.URL, ca.signNodeCert(t, validBody, 0, 0), nodePriv, nil); err == nil {
 		t.Fatal("expected duplicate signer cert to be rejected")
 	}
 
@@ -552,7 +623,7 @@ func TestControlServerAuthModeNodeCertVerification(t *testing.T) {
 	expiredBody := validBody.CloneVT()
 	expiredBody.NotBeforeUnix = now.Add(-2 * time.Hour).Unix()
 	expiredBody.NotAfterUnix = now.Add(-time.Minute).Unix()
-	if _, _, err := doHandshakeNode(t, ts.URL, "ops", ca.signNodeCert(t, expiredBody, 0, 1), nodePriv, nil); err == nil {
+	if _, _, err := doHandshakeNode(t, ts.URL, ca.signNodeCert(t, expiredBody, 0, 1), nodePriv, nil); err == nil {
 		t.Fatal("expected expired cert to be rejected")
 	}
 
@@ -560,7 +631,7 @@ func TestControlServerAuthModeNodeCertVerification(t *testing.T) {
 	futureBody := validBody.CloneVT()
 	futureBody.NotBeforeUnix = now.Add(time.Hour).Unix()
 	futureBody.NotAfterUnix = now.Add(2 * time.Hour).Unix()
-	if _, _, err := doHandshakeNode(t, ts.URL, "ops", ca.signNodeCert(t, futureBody, 0, 1), nodePriv, nil); err == nil {
+	if _, _, err := doHandshakeNode(t, ts.URL, ca.signNodeCert(t, futureBody, 0, 1), nodePriv, nil); err == nil {
 		t.Fatal("expected future cert to be rejected")
 	}
 
@@ -574,7 +645,7 @@ func TestControlServerAuthModeNodeCertVerification(t *testing.T) {
 		NotAfterUnix:        now.Add(time.Hour).Unix(),
 		Serial:              11,
 	}, 0, 1)
-	if _, _, err := doHandshakeNode(t, ts.URL, "ops", unappCert, unapprovedPriv, nil); err == nil {
+	if _, _, err := doHandshakeNode(t, ts.URL, unappCert, unapprovedPriv, nil); err == nil {
 		t.Fatal("expected unapproved node to be rejected")
 	}
 
@@ -588,20 +659,20 @@ func TestControlServerAuthModeNodeCertVerification(t *testing.T) {
 		NotAfterUnix:        now.Add(time.Hour).Unix(),
 		Serial:              12,
 	}, 0, 1)
-	if _, _, err := doHandshakeNode(t, ts.URL, "ops", unenrCert, roguePriv, nil); err == nil {
+	if _, _, err := doHandshakeNode(t, ts.URL, unenrCert, roguePriv, nil); err == nil {
 		t.Fatal("expected unenrolled node to be rejected")
 	}
 
 	// 8. Mismatched identity public key MUST fail.
 	mismatchBody := validBody.CloneVT()
 	mismatchBody.IdentityPubKey = roguePub
-	if _, _, err := doHandshakeNode(t, ts.URL, "ops", ca.signNodeCert(t, mismatchBody, 0, 1), roguePriv, nil); err == nil {
+	if _, _, err := doHandshakeNode(t, ts.URL, ca.signNodeCert(t, mismatchBody, 0, 1), roguePriv, nil); err == nil {
 		t.Fatal("expected mismatched identity pubkey to be rejected")
 	}
 
 	// 9. Valid quorum-signed cert for enrolled+approved node MUST succeed.
 	validCert := ca.signNodeCert(t, validBody, 0, 1)
-	sess, _, err := doHandshakeNode(t, ts.URL, "ops", validCert, nodePriv, nil)
+	sess, _, err := doHandshakeNode(t, ts.URL, validCert, nodePriv, nil)
 	if err != nil {
 		t.Fatalf("expected valid cert to succeed, got: %v", err)
 	}
@@ -619,7 +690,7 @@ func TestControlServerAuthModeNodeCertVerification(t *testing.T) {
 	if _, err := submitFn(context.Background(), statemachine.OpControlBatch, revBatch); err != nil {
 		t.Fatalf("RevokeNode: %v", err)
 	}
-	if _, _, err := doHandshakeNode(t, ts.URL, "ops", validCert, nodePriv, nil); err == nil {
+	if _, _, err := doHandshakeNode(t, ts.URL, validCert, nodePriv, nil); err == nil {
 		t.Fatal("expected revoked node cert to be rejected")
 	}
 }
@@ -755,15 +826,88 @@ func TestControlServerSessionAuthzTenantAndACLStream(t *testing.T) {
 	ts := httptest.NewServer(ctrl.Handler())
 	defer ts.Close()
 
-	// --- Enroll fail-closed & mesh isolation checks ---
-	enrSess, enrSID, err := doHandshakeEnroll(t, ts.URL, "ops")
+	assertEnrollFailClosedAndIsolation(t, ts.URL, s)
+
+	now := time.Now()
+	apiCert := caOps.signNodeCert(t, &v1alpha1.NodeCertBody{
+		MeshId: "ops", NodeId: apiID, IdentitySignSuiteId: uint32(s.ID()), IdentityPubKey: apiPub,
+		NotBeforeUnix: now.Add(-time.Minute).Unix(), NotAfterUnix: now.Add(time.Hour).Unix(), Serial: 1,
+	}, 0, 1)
+	apiSess, apiSID, err := doHandshakeNode(t, ts.URL, apiCert, apiPriv, nil)
+	if err != nil {
+		t.Fatalf("api handshake: %v", err)
+	}
+	defer apiSess.Close()
+
+	authzFx := &authzTestFixture{
+		baseURL:  ts.URL,
+		submitFn: submitFn,
+		caOps:    caOps,
+		suite:    s,
+		apiSess:  apiSess,
+		apiSID:   apiSID,
+		apiID:    apiID,
+		dbID:     dbID,
+		isoID:    isoID,
+		adminID:  adminID,
+		apiPriv:  apiPriv,
+		isoPriv:  isoPriv,
+		now:      now,
+	}
+	authzFx.assertNodeSessionAuthz(t)
+
+	adminCert := caOps.signNodeCert(t, &v1alpha1.NodeCertBody{
+		MeshId: "ops", NodeId: adminID, IdentitySignSuiteId: uint32(s.ID()), IdentityPubKey: adminPub,
+		NotBeforeUnix: now.Add(-time.Minute).Unix(), NotAfterUnix: now.Add(time.Hour).Unix(), Serial: 99,
+	}, 0, 1)
+	adminSess, adminSID, err := doHandshakeNode(t, ts.URL, adminCert, adminPriv, nil)
+	if err != nil {
+		t.Fatalf("admin handshake: %v", err)
+	}
+	defer adminSess.Close()
+	authzFx.adminSess = adminSess
+	authzFx.adminSID = adminSID
+
+	setFmt, _ := (&v1alpha1.ControlCommandBatch{
+		Commands: []*v1alpha1.ControlCommand{{
+			MeshId: "ops",
+			Body:   &v1alpha1.ControlCommand_SetFormatVersion{SetFormatVersion: &v1alpha1.SetFormatVersionCmd{FormatVersion: 1}},
+		}},
+	}).MarshalVT()
+	if _, err := callEncryptedUnary(t, ts.URL, v1alpha1.ProcedureControlSubmitBatch, adminSess, adminSID, setFmt); err != nil {
+		t.Fatalf("expected admin session SetFormatVersion to succeed, got: %v", err)
+	}
+
+	authzFx.assertACLFilteredSyncStream(t)
+}
+
+type authzTestFixture struct {
+	baseURL   string
+	submitFn  SubmitFunc
+	caOps     *testReplicaCA
+	suite     sign.Suite
+	apiSess   *controlcrypto.Session
+	apiSID    [controlcrypto.SessionIDSize]byte
+	adminSess *controlcrypto.Session
+	adminSID  [controlcrypto.SessionIDSize]byte
+	apiID     []byte
+	dbID      []byte
+	isoID     []byte
+	adminID   []byte
+	apiPriv   []byte
+	isoPriv   []byte
+	now       time.Time
+}
+
+func assertEnrollFailClosedAndIsolation(t *testing.T, baseURL string, s sign.Suite) {
+	t.Helper()
+	enrSess, enrSID, err := doHandshakeEnroll(t, baseURL)
 	if err != nil {
 		t.Fatalf("enroll handshake: %v", err)
 	}
 	defer enrSess.Close()
 
 	newNodePub, _, _ := s.GenerateKey(rand.Reader)
-	// Missing PAK + non-"oidc:" UserId MUST fail closed!
 	noAuthEnr, _ := (&v1alpha1.ControlCommandBatch{
 		Commands: []*v1alpha1.ControlCommand{{
 			ClientRequestId: bytes.Repeat([]byte{0x50}, 16),
@@ -779,11 +923,10 @@ func TestControlServerSessionAuthzTenantAndACLStream(t *testing.T) {
 			},
 		}},
 	}).MarshalVT()
-	if _, err := callEncryptedUnary(t, ts.URL, v1alpha1.ProcedureControlEnroll, enrSess, enrSID, noAuthEnr); err == nil {
+	if _, err := callEncryptedUnary(t, baseURL, v1alpha1.ProcedureControlEnroll, enrSess, enrSID, noAuthEnr); err == nil {
 		t.Fatal("expected enroll without PAK or oidc: token to fail closed")
 	}
 
-	// Cross-mesh enroll MUST fail!
 	crossMeshEnr, _ := (&v1alpha1.ControlCommandBatch{
 		Commands: []*v1alpha1.ControlCommand{{
 			ClientRequestId: bytes.Repeat([]byte{0x51}, 16),
@@ -799,11 +942,10 @@ func TestControlServerSessionAuthzTenantAndACLStream(t *testing.T) {
 			},
 		}},
 	}).MarshalVT()
-	if _, err := callEncryptedUnary(t, ts.URL, v1alpha1.ProcedureControlEnroll, enrSess, enrSID, crossMeshEnr); err == nil {
+	if _, err := callEncryptedUnary(t, baseURL, v1alpha1.ProcedureControlEnroll, enrSess, enrSID, crossMeshEnr); err == nil {
 		t.Fatal("expected cross-mesh enroll to be denied")
 	}
 
-	// Valid OIDC enroll on matching mesh succeeds!
 	goodOIDCEnr, _ := (&v1alpha1.ControlCommandBatch{
 		Commands: []*v1alpha1.ControlCommand{{
 			ClientRequestId: bytes.Repeat([]byte{0x52}, 16),
@@ -821,87 +963,71 @@ func TestControlServerSessionAuthzTenantAndACLStream(t *testing.T) {
 			},
 		}},
 	}).MarshalVT()
-	if _, err := callEncryptedUnary(t, ts.URL, v1alpha1.ProcedureControlEnroll, enrSess, enrSID, goodOIDCEnr); err != nil {
+	if _, err := callEncryptedUnary(t, baseURL, v1alpha1.ProcedureControlEnroll, enrSess, enrSID, goodOIDCEnr); err != nil {
 		t.Fatalf("expected valid OIDC enroll to succeed, got: %v", err)
 	}
+}
 
-	// --- Node session authorization checks ---
-	now := time.Now()
-	apiCert := caOps.signNodeCert(t, &v1alpha1.NodeCertBody{
-		MeshId: "ops", NodeId: apiID, IdentitySignSuiteId: uint32(s.ID()), IdentityPubKey: apiPub,
-		NotBeforeUnix: now.Add(-time.Minute).Unix(), NotAfterUnix: now.Add(time.Hour).Unix(), Serial: 1,
-	}, 0, 1)
-	apiSess, apiSID, err := doHandshakeNode(t, ts.URL, "ops", apiCert, apiPriv, nil)
-	if err != nil {
-		t.Fatalf("api handshake: %v", err)
-	}
-	defer apiSess.Close()
-
-	// Regular AuthModeNode MUST be denied admin commands on SubmitBatch.
+func (fx *authzTestFixture) assertNodeSessionAuthz(t *testing.T) {
+	t.Helper()
 	adminCmds := []*v1alpha1.ControlCommand{
-		{MeshId: "ops", Body: &v1alpha1.ControlCommand_RevokeNode{RevokeNode: &v1alpha1.RevokeNodeCmd{NodeId: dbID}}},
+		{MeshId: "ops", Body: &v1alpha1.ControlCommand_RevokeNode{RevokeNode: &v1alpha1.RevokeNodeCmd{NodeId: fx.dbID}}},
 		{MeshId: "ops", Body: &v1alpha1.ControlCommand_UpdatePolicy{UpdatePolicy: &v1alpha1.UpdatePolicyCmd{Policy: &v1alpha1.MeshPolicySpec{DefaultAction: "allow"}}}},
 		{MeshId: "ops", Body: &v1alpha1.ControlCommand_SetFormatVersion{SetFormatVersion: &v1alpha1.SetFormatVersionCmd{FormatVersion: 1}}},
-		{MeshId: "ops", Body: &v1alpha1.ControlCommand_ApproveNode{ApproveNode: &v1alpha1.ApproveNodeCmd{NodeId: dbID}}},
-		{MeshId: "ops", Body: &v1alpha1.ControlCommand_UpdateTrustBundle{UpdateTrustBundle: &v1alpha1.UpdateTrustBundleCmd{TrustBundle: caOps.bundle}}},
-		{MeshId: "other", Body: &v1alpha1.ControlCommand_RenewLease{RenewLease: &v1alpha1.RenewLeaseCmd{NodeId: apiID, NewExpiresAtNano: now.Add(2 * time.Hour).UnixNano()}}},
-		{MeshId: "ops", Body: &v1alpha1.ControlCommand_RenewLease{RenewLease: &v1alpha1.RenewLeaseCmd{NodeId: dbID, NewExpiresAtNano: now.Add(2 * time.Hour).UnixNano()}}},
+		{MeshId: "ops", Body: &v1alpha1.ControlCommand_ApproveNode{ApproveNode: &v1alpha1.ApproveNodeCmd{NodeId: fx.dbID}}},
+		{MeshId: "ops", Body: &v1alpha1.ControlCommand_UpdateTrustBundle{UpdateTrustBundle: &v1alpha1.UpdateTrustBundleCmd{TrustBundle: fx.caOps.bundle}}},
+		{MeshId: "other", Body: &v1alpha1.ControlCommand_RenewLease{RenewLease: &v1alpha1.RenewLeaseCmd{NodeId: fx.apiID, NewExpiresAtNano: fx.now.Add(2 * time.Hour).UnixNano()}}},
+		{MeshId: "ops", Body: &v1alpha1.ControlCommand_RenewLease{RenewLease: &v1alpha1.RenewLeaseCmd{NodeId: fx.dbID, NewExpiresAtNano: fx.now.Add(2 * time.Hour).UnixNano()}}},
 	}
 	for i, cmd := range adminCmds {
 		raw, _ := (&v1alpha1.ControlCommandBatch{Commands: []*v1alpha1.ControlCommand{cmd}}).MarshalVT()
-		if _, err := callEncryptedUnary(t, ts.URL, v1alpha1.ProcedureControlSubmitBatch, apiSess, apiSID, raw); err == nil {
+		if _, err := callEncryptedUnary(t, fx.baseURL, v1alpha1.ProcedureControlSubmitBatch, fx.apiSess, fx.apiSID, raw); err == nil {
 			t.Fatalf("regular node was unexpectedly allowed SubmitBatch command %d", i)
 		}
 	}
 
-	// Regular node MUST be allowed to renew its OWN lease on SubmitBatch.
 	ownRenew, _ := (&v1alpha1.ControlCommandBatch{
 		Commands: []*v1alpha1.ControlCommand{{
 			MeshId: "ops",
 			Body: &v1alpha1.ControlCommand_RenewLease{
-				RenewLease: &v1alpha1.RenewLeaseCmd{NodeId: apiID, NewExpiresAtNano: now.Add(2 * time.Hour).UnixNano()},
+				RenewLease: &v1alpha1.RenewLeaseCmd{NodeId: fx.apiID, NewExpiresAtNano: fx.now.Add(2 * time.Hour).UnixNano()},
 			},
 		}},
 	}).MarshalVT()
-	if _, err := callEncryptedUnary(t, ts.URL, v1alpha1.ProcedureControlSubmitBatch, apiSess, apiSID, ownRenew); err != nil {
+	if _, err := callEncryptedUnary(t, fx.baseURL, v1alpha1.ProcedureControlSubmitBatch, fx.apiSess, fx.apiSID, ownRenew); err != nil {
 		t.Fatalf("expected own RenewLease to succeed, got: %v", err)
 	}
 
-	// Regular node MUST be denied cross-mesh LinearizableRead.
 	otherLin, _ := (&v1alpha1.LinearizableReadRequest{MeshId: "other"}).MarshalVT()
-	if _, err := callEncryptedUnary(t, ts.URL, v1alpha1.ProcedureControlLinearizableRead, apiSess, apiSID, otherLin); err == nil {
+	if _, err := callEncryptedUnary(t, fx.baseURL, v1alpha1.ProcedureControlLinearizableRead, fx.apiSess, fx.apiSID, otherLin); err == nil {
 		t.Fatal("expected cross-mesh LinearizableRead to be denied")
 	}
 
-	// UpdateEndpoints MUST reject non-UpdateEndpoints and another node's NodeId.
 	smuggleRevoke, _ := (&v1alpha1.ControlCommandBatch{
 		Commands: []*v1alpha1.ControlCommand{{
 			MeshId: "ops",
-			Body:   &v1alpha1.ControlCommand_RevokeNode{RevokeNode: &v1alpha1.RevokeNodeCmd{NodeId: dbID}},
+			Body:   &v1alpha1.ControlCommand_RevokeNode{RevokeNode: &v1alpha1.RevokeNodeCmd{NodeId: fx.dbID}},
 		}},
 	}).MarshalVT()
-	if _, err := callEncryptedUnary(t, ts.URL, v1alpha1.ProcedureControlUpdateEndpoints, apiSess, apiSID, smuggleRevoke); err == nil {
+	if _, err := callEncryptedUnary(t, fx.baseURL, v1alpha1.ProcedureControlUpdateEndpoints, fx.apiSess, fx.apiSID, smuggleRevoke); err == nil {
 		t.Fatal("expected smuggled RevokeNode on UpdateEndpoints RPC to be denied")
 	}
+
 	epBodyBytes, _ := (&v1alpha1.NodeEndpointsBody{
-		MeshId:        "ops",
-		NodeId:        apiID,
-		Seq:           1,
-		ExpiresAtUnix: now.Add(time.Hour).Unix(),
-		IvnpDestB32:   "api.b32.ivnp",
+		MeshId: "ops", NodeId: fx.apiID, Seq: 1, ExpiresAtUnix: fx.now.Add(time.Hour).Unix(), IvnpDestB32: "api.b32.ivnp",
 	}).MarshalVT()
-	epSig, _ := s.Sign(rand.Reader, apiPriv, statemachine.NodeEndpointsSignBytes(epBodyBytes))
-	goodEP := &v1alpha1.SignedNodeEndpoints{BodyBytes: epBodyBytes, SignSuiteId: uint32(s.ID()), Signature: epSig}
+	epSig, _ := fx.suite.Sign(rand.Reader, fx.apiPriv, statemachine.NodeEndpointsSignBytes(epBodyBytes))
+	goodEP := &v1alpha1.SignedNodeEndpoints{BodyBytes: epBodyBytes, SignSuiteId: uint32(fx.suite.ID()), Signature: epSig}
 
 	hijackEP, _ := (&v1alpha1.ControlCommandBatch{
 		Commands: []*v1alpha1.ControlCommand{{
 			MeshId: "ops",
 			Body: &v1alpha1.ControlCommand_UpdateEndpoints{
-				UpdateEndpoints: &v1alpha1.UpdateEndpointsCmd{NodeId: dbID, Endpoints: goodEP},
+				UpdateEndpoints: &v1alpha1.UpdateEndpointsCmd{NodeId: fx.dbID, Endpoints: goodEP},
 			},
 		}},
 	}).MarshalVT()
-	if _, err := callEncryptedUnary(t, ts.URL, v1alpha1.ProcedureControlUpdateEndpoints, apiSess, apiSID, hijackEP); err == nil {
+	if _, err := callEncryptedUnary(t, fx.baseURL, v1alpha1.ProcedureControlUpdateEndpoints, fx.apiSess, fx.apiSID, hijackEP); err == nil {
 		t.Fatal("expected UpdateEndpoints targeting another node to be denied")
 	}
 
@@ -909,11 +1035,11 @@ func TestControlServerSessionAuthzTenantAndACLStream(t *testing.T) {
 		Commands: []*v1alpha1.ControlCommand{{
 			MeshId: "ops",
 			Body: &v1alpha1.ControlCommand_UpdateEndpoints{
-				UpdateEndpoints: &v1alpha1.UpdateEndpointsCmd{NodeId: apiID, Endpoints: goodEP},
+				UpdateEndpoints: &v1alpha1.UpdateEndpointsCmd{NodeId: fx.apiID, Endpoints: goodEP},
 			},
 		}},
 	}).MarshalVT()
-	epRespPT, err := callEncryptedUnary(t, ts.URL, v1alpha1.ProcedureControlUpdateEndpoints, apiSess, apiSID, ownEP)
+	epRespPT, err := callEncryptedUnary(t, fx.baseURL, v1alpha1.ProcedureControlUpdateEndpoints, fx.apiSess, fx.apiSID, ownEP)
 	if err != nil {
 		t.Fatalf("expected own signed UpdateEndpoints to succeed, got: %v", err)
 	}
@@ -921,58 +1047,21 @@ func TestControlServerSessionAuthzTenantAndACLStream(t *testing.T) {
 	if err := epRep.UnmarshalVT(epRespPT); err != nil || epRep.Results[0].Status != v1alpha1.CommandStatus_COMMAND_STATUS_OK {
 		t.Fatalf("unexpected UpdateEndpoints reply: err=%v rep=%v", err, &epRep)
 	}
+}
 
-	// Admin session authorized via AdminNodeAuthorizer CAN run admin commands.
-	adminCert := caOps.signNodeCert(t, &v1alpha1.NodeCertBody{
-		MeshId: "ops", NodeId: adminID, IdentitySignSuiteId: uint32(s.ID()), IdentityPubKey: adminPub,
-		NotBeforeUnix: now.Add(-time.Minute).Unix(), NotAfterUnix: now.Add(time.Hour).Unix(), Serial: 99,
-	}, 0, 1)
-	adminSess, adminSID, err := doHandshakeNode(t, ts.URL, "ops", adminCert, adminPriv, nil)
-	if err != nil {
-		t.Fatalf("admin handshake: %v", err)
-	}
-	defer adminSess.Close()
-
-	setFmt, _ := (&v1alpha1.ControlCommandBatch{
-		Commands: []*v1alpha1.ControlCommand{{
-			MeshId: "ops",
-			Body:   &v1alpha1.ControlCommand_SetFormatVersion{SetFormatVersion: &v1alpha1.SetFormatVersionCmd{FormatVersion: 1}},
-		}},
-	}).MarshalVT()
-	if _, err := callEncryptedUnary(t, ts.URL, v1alpha1.ProcedureControlSubmitBatch, adminSess, adminSID, setFmt); err != nil {
-		t.Fatalf("expected admin session SetFormatVersion to succeed, got: %v", err)
-	}
-
-	// --- SyncStream tenant isolation & SelectorClassTable ACL visibility ---
-	codecOpt := connect.WithCodec(v1alpha1.VTProtoCodec{})
+func (fx *authzTestFixture) assertACLFilteredSyncStream(t *testing.T) {
+	t.Helper()
 	streamClient := connect.NewClient[v1alpha1.EncryptedEnvelope, v1alpha1.EncryptedEnvelope](
 		http.DefaultClient,
-		ts.URL+v1alpha1.ProcedureControlSyncStream,
-		codecOpt,
+		fx.baseURL+v1alpha1.ProcedureControlSyncStream,
+		connect.WithCodec(v1alpha1.VTProtoCodec{}),
 	)
 
-	// Cross-mesh SyncStream MUST be denied.
-	badSubReq, _ := (&v1alpha1.SyncStreamRequest{MeshId: "other", NodeId: apiID}).MarshalVT()
-	efBadSub, _ := apiSess.SealC2S(v1alpha1.ProcedureControlSyncStream, badSubReq)
-	bctx, bcancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer bcancel()
-	badStream, err := streamClient.CallServerStream(bctx, connect.NewRequest(&v1alpha1.EncryptedEnvelope{
-		SessionId: efBadSub.SessionID[:], Seq: efBadSub.Seq, Ciphertext: efBadSub.Ciphertext,
-	}))
-	if err == nil {
-		if badStream.Receive() {
-			t.Fatal("expected cross-mesh SyncStream to fail, but received a frame")
-		}
-		if badStream.Err() == nil {
-			t.Fatal("expected cross-mesh SyncStream error")
-		}
-		badStream.Close()
-	}
+	assertCrossMeshSyncDenied(t, streamClient, fx.apiSess, fx.apiID)
 
-	// Open live SyncStream for node-api: MUST see node-api + node-db, NEVER node-iso or oidc-node!
-	apiSubReq, _ := (&v1alpha1.SyncStreamRequest{MeshId: "ops", NodeId: apiID}).MarshalVT()
-	efAPISub, _ := apiSess.SealC2S(v1alpha1.ProcedureControlSyncStream, apiSubReq)
-	apiSC, err := apiSess.OpenStreamCipher(v1alpha1.ProcedureControlSyncStream, efAPISub.Seq)
+	apiSubReq, _ := (&v1alpha1.SyncStreamRequest{MeshId: "ops", NodeId: fx.apiID}).MarshalVT()
+	efAPISub, _ := fx.apiSess.SealC2S(v1alpha1.ProcedureControlSyncStream, apiSubReq)
+	apiSC, err := fx.apiSess.OpenStreamCipher(v1alpha1.ProcedureControlSyncStream, efAPISub.Seq)
 	if err != nil {
 		t.Fatalf("OpenStreamCipher: %v", err)
 	}
@@ -988,31 +1077,84 @@ func TestControlServerSessionAuthzTenantAndACLStream(t *testing.T) {
 	}
 	defer apiStream.Close()
 
-	if !apiStream.Receive() {
-		t.Fatalf("expected initial full resync for api, err=%v", apiStream.Err())
-	}
-	ptInit, err := apiSC.Open(controlcrypto.EncryptedFrame{
-		SessionID: apiSID, Seq: apiStream.Msg().Seq, Ciphertext: apiStream.Msg().Ciphertext,
-	})
-	if err != nil {
-		t.Fatalf("apiSC.Open: %v", err)
-	}
-	var initDelta v1alpha1.MeshDelta
-	if err := initDelta.UnmarshalVT(ptInit); err != nil {
-		t.Fatalf("UnmarshalVT initDelta: %v", err)
-	}
+	initDelta := readStreamDelta(t, apiStream, apiSC, fx.apiSID)
 	seenIDs := make(map[string]bool)
 	for _, p := range initDelta.NodesAdded {
 		seenIDs[string(p.NodeId)] = true
 	}
-	if !seenIDs[string(apiID)] || !seenIDs[string(dbID)] {
+	if !seenIDs[string(fx.apiID)] || !seenIDs[string(fx.dbID)] {
 		t.Fatalf("expected api to see self and db, got %d peers", len(initDelta.NodesAdded))
 	}
-	if seenIDs[string(isoID)] || seenIDs[string(adminID)] {
+	if seenIDs[string(fx.isoID)] || seenIDs[string(fx.adminID)] {
 		t.Fatalf("ACL leak: api saw hidden peer(s) in full resync")
 	}
 
-	// Update endpoints for hidden node-iso -> MUST NOT leak to node-api!
+	submitHiddenIsoEndpoints(t, fx.submitFn, fx.suite, fx.isoID, fx.isoPriv, fx.now)
+	submitPolicyAllowIso(t, fx.baseURL, fx.adminSess, fx.adminSID)
+
+	nextDelta := readStreamDelta(t, apiStream, apiSC, fx.apiSID)
+	if nextDelta.PolicyEpoch == nil {
+		t.Fatalf("expected skipped hidden endpoint delta and received PolicyEpoch delta, got %+v", nextDelta)
+	}
+	for _, p := range nextDelta.NodesAdded {
+		if bytes.Equal(p.NodeId, fx.isoID) {
+			return
+		}
+	}
+	t.Fatal("expected policy update granting tag:api -> tag:isolated to add node-iso to apiStream")
+}
+
+func assertCrossMeshSyncDenied(
+	t *testing.T,
+	streamClient *connect.Client[v1alpha1.EncryptedEnvelope, v1alpha1.EncryptedEnvelope],
+	apiSess *controlcrypto.Session,
+	apiID []byte,
+) {
+	t.Helper()
+	badSubReq, _ := (&v1alpha1.SyncStreamRequest{MeshId: "other", NodeId: apiID}).MarshalVT()
+	efBadSub, _ := apiSess.SealC2S(v1alpha1.ProcedureControlSyncStream, badSubReq)
+	bctx, bcancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer bcancel()
+	badStream, err := streamClient.CallServerStream(bctx, connect.NewRequest(&v1alpha1.EncryptedEnvelope{
+		SessionId: efBadSub.SessionID[:], Seq: efBadSub.Seq, Ciphertext: efBadSub.Ciphertext,
+	}))
+	if err != nil {
+		return
+	}
+	defer badStream.Close()
+	if badStream.Receive() {
+		t.Fatal("expected cross-mesh SyncStream to fail, but received a frame")
+	}
+	if badStream.Err() == nil {
+		t.Fatal("expected cross-mesh SyncStream error")
+	}
+}
+
+func readStreamDelta(
+	t *testing.T,
+	stream *connect.ServerStreamForClient[v1alpha1.EncryptedEnvelope],
+	sc *controlcrypto.StreamCipher,
+	sid [controlcrypto.SessionIDSize]byte,
+) *v1alpha1.MeshDelta {
+	t.Helper()
+	if !stream.Receive() {
+		t.Fatalf("expected MeshDelta frame, err=%v", stream.Err())
+	}
+	pt, err := sc.Open(controlcrypto.EncryptedFrame{
+		SessionID: sid, Seq: stream.Msg().Seq, Ciphertext: stream.Msg().Ciphertext,
+	})
+	if err != nil {
+		t.Fatalf("sc.Open: %v", err)
+	}
+	var delta v1alpha1.MeshDelta
+	if err := delta.UnmarshalVT(pt); err != nil {
+		t.Fatalf("UnmarshalVT delta: %v", err)
+	}
+	return &delta
+}
+
+func submitHiddenIsoEndpoints(t *testing.T, submitFn SubmitFunc, s sign.Suite, isoID, isoPriv []byte, now time.Time) {
+	t.Helper()
 	isoEPBody, _ := (&v1alpha1.NodeEndpointsBody{
 		MeshId: "ops", NodeId: isoID, Seq: 1, ExpiresAtUnix: now.Add(time.Hour).Unix(), IvnpDestB32: "iso.b32.ivnp",
 	}).MarshalVT()
@@ -1031,9 +1173,10 @@ func TestControlServerSessionAuthzTenantAndACLStream(t *testing.T) {
 	if _, err := submitFn(context.Background(), statemachine.OpControlBatch, isoEPBatch); err != nil {
 		t.Fatalf("iso UpdateEndpoints: %v", err)
 	}
+}
 
-	// Now admin updates policy to allow tag:api -> tag:isolated; apiStream MUST
-	// skip the hidden iso endpoint update and deliver the policy update with iso added!
+func submitPolicyAllowIso(t *testing.T, baseURL string, adminSess *controlcrypto.Session, adminSID [controlcrypto.SessionIDSize]byte) {
+	t.Helper()
 	polUpdate, _ := (&v1alpha1.ControlCommandBatch{
 		Commands: []*v1alpha1.ControlCommand{{
 			MeshId: "ops",
@@ -1050,34 +1193,8 @@ func TestControlServerSessionAuthzTenantAndACLStream(t *testing.T) {
 			},
 		}},
 	}).MarshalVT()
-	if _, err := callEncryptedUnary(t, ts.URL, v1alpha1.ProcedureControlSubmitBatch, adminSess, adminSID, polUpdate); err != nil {
+	if _, err := callEncryptedUnary(t, baseURL, v1alpha1.ProcedureControlSubmitBatch, adminSess, adminSID, polUpdate); err != nil {
 		t.Fatalf("admin UpdatePolicy: %v", err)
-	}
-
-	if !apiStream.Receive() {
-		t.Fatalf("expected policy update delta on apiStream, err=%v", apiStream.Err())
-	}
-	ptNext, err := apiSC.Open(controlcrypto.EncryptedFrame{
-		SessionID: apiSID, Seq: apiStream.Msg().Seq, Ciphertext: apiStream.Msg().Ciphertext,
-	})
-	if err != nil {
-		t.Fatalf("apiSC.Open next: %v", err)
-	}
-	var nextDelta v1alpha1.MeshDelta
-	if err := nextDelta.UnmarshalVT(ptNext); err != nil {
-		t.Fatalf("UnmarshalVT nextDelta: %v", err)
-	}
-	if nextDelta.PolicyEpoch == nil {
-		t.Fatalf("expected skipped hidden endpoint delta and received PolicyEpoch delta, got %+v", &nextDelta)
-	}
-	addedIso := false
-	for _, p := range nextDelta.NodesAdded {
-		if bytes.Equal(p.NodeId, isoID) {
-			addedIso = true
-		}
-	}
-	if !addedIso {
-		t.Fatal("expected policy update granting tag:api -> tag:isolated to add node-iso to apiStream")
 	}
 }
 
@@ -1105,8 +1222,8 @@ func TestControlServerBoundedReplayNoncesAndSessions(t *testing.T) {
 	defer ts.Close()
 
 	// Run 12 handshakes and assert replayNonces <= 4 and sessions <= 3 at every step.
-	for i := 0; i < 12; i++ {
-		sess, _, err := doHandshakeEnroll(t, ts.URL, "ops")
+	for i := range 12 {
+		sess, _, err := doHandshakeEnroll(t, ts.URL)
 		if err != nil {
 			t.Fatalf("handshake %d: %v", i, err)
 		}
@@ -1125,7 +1242,7 @@ func TestControlServerBoundedReplayNoncesAndSessions(t *testing.T) {
 
 	// Wait past SessionTTL and perform one new handshake: expired sessions must be swept.
 	time.Sleep(80 * time.Millisecond)
-	sess, _, err := doHandshakeEnroll(t, ts.URL, "ops")
+	sess, _, err := doHandshakeEnroll(t, ts.URL)
 	if err != nil {
 		t.Fatalf("post-expiry handshake: %v", err)
 	}
@@ -1162,6 +1279,15 @@ func newLoopbackVeilNode(
 	if err != nil {
 		t.Fatalf("ivnp.GenerateIdentity: %v", err)
 	}
+	vtlsCfg := ivnp.VeilTransportConfig{
+		SNIs: []string{"fonts.gstatic.com"},
+
+		Enabled:     true,
+		Bind:        bind,
+		Advertised:  bind,
+		MaxSessions: 32,
+		IdleTimeout: 5 * time.Minute,
+	}
 	netOpts := []ivnp.NetworkOption{
 		ivnp.WithParticipation(ivnp.ParticipationContributor),
 		ivnp.WithDisableReseed(),
@@ -1174,16 +1300,7 @@ func newLoopbackVeilNode(
 			RouterInfoFloodfillK:     1,
 			LeaseSetFloodfillK:       1,
 		}),
-		ivnp.WithVTLS(ivnp.VeilTransportConfig{
-			TransportConfig: ivnp.TransportConfig{
-				Enabled:     true,
-				Bind:        bind,
-				Advertised:  bind,
-				MaxSessions: 32,
-				IdleTimeout: 5 * time.Minute,
-			},
-			SNIs: []string{"fonts.gstatic.com"},
-		}),
+		ivnp.WithVTLS(vtlsCfg),
 		ivnp.WithAllowZeroHop(),
 		ivnp.WithPartitionKey(partKey),
 	}
@@ -1272,17 +1389,103 @@ func TestControlServerServeIVNPGracefulShutdownAndSyncStream(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	sm, submitFn := newTestSM(t)
-	defer sm.Close()
+	fx := setupVeilControlServerFixture(t, ctx)
+	defer fx.cleanup()
 
+	if err := fx.ctrl.ServeIVNP(ctx, nil); err == nil {
+		t.Fatal("expected ServeIVNP to reject nil destination")
+	}
+
+	srvDest, cliDest, stopNodes := startPairedLoopbackVeilNodes(t, ctx)
+	defer stopNodes()
+
+	serveCtx, serveCancel := context.WithCancel(ctx)
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- fx.ctrl.ServeIVNP(serveCtx, srvDest)
+	}()
+
+	readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer readyCancel()
+	if err := srvDest.WaitReady(readyCtx); err != nil {
+		t.Fatalf("srvDest.WaitReady: %v", err)
+	}
+	if err := cliDest.WaitReady(readyCtx); err != nil {
+		t.Fatalf("cliDest.WaitReady: %v", err)
+	}
+
+	httpCli, err := NewIVNPHTTPClient(cliDest, srvDest.B32())
+	if err != nil {
+		t.Fatalf("NewIVNPHTTPClient: %v", err)
+	}
+
+	const baseURL = "http://ivmesh-control.internal"
+	nodeCert := fx.ca.signNodeCert(t, &v1alpha1.NodeCertBody{
+		MeshId:              "veil-ops",
+		NodeId:              fx.nodeID,
+		IdentitySignSuiteId: uint32(fx.suite.ID()),
+		IdentityPubKey:      fx.nodePub,
+		NotBeforeUnix:       time.Now().Add(-time.Minute).Unix(),
+		NotAfterUnix:        time.Now().Add(time.Hour).Unix(),
+		Serial:              1,
+	}, 0, 1)
+
+	sess, sid, err := doHandshakeNodeWithInput(t, nodeHandshakeInput{
+		httpCli:  httpCli,
+		baseURL:  baseURL,
+		meshID:   "veil-ops",
+		certMsg:  nodeCert,
+		nodePriv: fx.nodePriv,
+		repPub:   fx.repPub,
+	})
+	if err != nil {
+		t.Fatalf("Veil Handshake failed: %v", err)
+	}
+	defer sess.Close()
+
+	cleanupStream := fx.openAndVerifyVeilSyncStream(t, ctx, httpCli, baseURL, sess, sid)
+	defer cleanupStream()
+
+	// Cancel server context while SyncStream is still open and verify prompt graceful shutdown.
+	shutStart := time.Now()
+	serveCancel()
+	select {
+	case serr := <-serveErrCh:
+		if serr != nil {
+			t.Fatalf("ServeIVNP returned error on graceful shutdown: %v", serr)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("ServeIVNP did not shut down promptly on context cancellation")
+	}
+	if elapsed := time.Since(shutStart); elapsed > 3*time.Second {
+		t.Fatalf("ServeIVNP graceful shutdown took too long: %v", elapsed)
+	}
+}
+
+type veilServerFixture struct {
+	ctrl     *ControlServer
+	ca       *testReplicaCA
+	suite    sign.Suite
+	nodeID   []byte
+	nodePub  []byte
+	nodePriv []byte
+	repPub   []byte
+	cleanup  func()
+}
+
+func setupVeilControlServerFixture(t *testing.T, ctx context.Context) *veilServerFixture {
+	t.Helper()
+	sm, submitFn := newTestSM(t)
 	ca := newTestReplicaCA(t, "veil-ops")
 	s := sign.Default()
 	repPub, repPriv, err := s.GenerateKey(rand.Reader)
 	if err != nil {
+		sm.Close()
 		t.Fatalf("replica GenerateKey: %v", err)
 	}
 	nodePub, nodePriv, err := s.GenerateKey(rand.Reader)
 	if err != nil {
+		sm.Close()
 		t.Fatalf("node GenerateKey: %v", err)
 	}
 	nodeID := bytes.Repeat([]byte{0x77}, 16)
@@ -1315,9 +1518,11 @@ func TestControlServerServeIVNPGracefulShutdownAndSyncStream(t *testing.T) {
 		},
 	}).MarshalVT()
 	if err != nil {
+		sm.Close()
 		t.Fatalf("MarshalVT seed: %v", err)
 	}
 	if _, err := submitFn(ctx, statemachine.OpControlBatch, seedBatch); err != nil {
+		sm.Close()
 		t.Fatalf("seed commit: %v", err)
 	}
 
@@ -1328,122 +1533,71 @@ func TestControlServerServeIVNPGracefulShutdownAndSyncStream(t *testing.T) {
 		ReplicaSignPrivKey: repPriv,
 	})
 	if err != nil {
+		sm.Close()
 		t.Fatalf("NewControlServer: %v", err)
 	}
-	defer ctrl.CloseSessions()
-
-	if err := ctrl.ServeIVNP(ctx, nil); err == nil {
-		t.Fatal("expected ServeIVNP to reject nil destination")
+	return &veilServerFixture{
+		ctrl:     ctrl,
+		ca:       ca,
+		suite:    s,
+		nodeID:   nodeID,
+		nodePub:  nodePub,
+		nodePriv: nodePriv,
+		repPub:   repPub,
+		cleanup: func() {
+			ctrl.CloseSessions()
+			sm.Close()
+		},
 	}
+}
 
+func startPairedLoopbackVeilNodes(t *testing.T, ctx context.Context) (*ivnp.Destination, *ivnp.Destination, func()) {
+	t.Helper()
 	partKey := [32]byte{9, 8, 7, 6, 5, 4, 3, 2, 1}
 	srvRouter, srvDest, stopSrv := newLoopbackVeilNode(t, ctx, 126, partKey, reserveLoopbackTCP(t))
-	defer stopSrv()
-
 	srvRI, err := srvRouter.ExportLocalRouterInfo("mesh")
 	if err != nil {
+		stopSrv()
 		t.Fatalf("srvRouter.ExportLocalRouterInfo: %v", err)
 	}
 	cliRouter, cliDest, stopCli := newLoopbackVeilNode(t, ctx, 126, partKey, reserveLoopbackTCP(t), srvRI)
-	defer stopCli()
-
 	cliRI, err := cliRouter.ExportLocalRouterInfo("mesh")
 	if err != nil {
+		stopCli()
+		stopSrv()
 		t.Fatalf("cliRouter.ExportLocalRouterInfo: %v", err)
 	}
 	if _, err := srvRouter.ImportRouterInfo(ctx, "mesh", cliRI); err != nil {
+		stopCli()
+		stopSrv()
 		t.Fatalf("srvRouter.ImportRouterInfo: %v", err)
 	}
 	if _, err := cliRouter.ImportRouterInfo(ctx, "mesh", srvRI); err != nil {
+		stopCli()
+		stopSrv()
 		t.Fatalf("cliRouter.ImportRouterInfo: %v", err)
 	}
+	return srvDest, cliDest, func() {
+		stopCli()
+		stopSrv()
+	}
+}
 
-	serveCtx, serveCancel := context.WithCancel(ctx)
-	serveErrCh := make(chan error, 1)
-	go func() {
-		serveErrCh <- ctrl.ServeIVNP(serveCtx, srvDest)
-	}()
-
-	readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
-	defer readyCancel()
-	if err := srvDest.WaitReady(readyCtx); err != nil {
-		t.Fatalf("srvDest.WaitReady: %v", err)
-	}
-	if err := cliDest.WaitReady(readyCtx); err != nil {
-		t.Fatalf("cliDest.WaitReady: %v", err)
-	}
-
-	httpCli, err := NewIVNPHTTPClient(cliDest, srvDest.B32())
-	if err != nil {
-		t.Fatalf("NewIVNPHTTPClient: %v", err)
-	}
-
-	const baseURL = "http://ivmesh-control.internal"
-	codecOpt := connect.WithCodec(v1alpha1.VTProtoCodec{})
-	k := kem.Default()
-	eKP, err := k.GenerateKeySplit(rand.Reader)
-	if err != nil {
-		t.Fatalf("GenerateKeySplit: %v", err)
-	}
-	nonce := make([]byte, 32)
-	_, _ = rand.Read(nonce)
-	nodeCert := ca.signNodeCert(t, &v1alpha1.NodeCertBody{
-		MeshId:              "veil-ops",
-		NodeId:              nodeID,
-		IdentitySignSuiteId: uint32(s.ID()),
-		IdentityPubKey:      nodePub,
-		NotBeforeUnix:       time.Now().Add(-time.Minute).Unix(),
-		NotAfterUnix:        time.Now().Add(time.Hour).Unix(),
-		Serial:              1,
-	}, 0, 1)
-	cSig, err := s.Sign(rand.Reader, nodePriv, controlHandshakeClientSignBytes("veil-ops", nonce, eKP.PubClassical, eKP.PubPQ))
-	if err != nil {
-		t.Fatalf("client Sign: %v", err)
-	}
-
-	hsClient := connect.NewClient[v1alpha1.ControlHandshakeRequest, v1alpha1.ControlHandshakeResponse](
-		httpCli,
-		baseURL+v1alpha1.ProcedureControlAuthHandshake,
-		codecOpt,
-	)
-	hsResp, err := hsClient.CallUnary(ctx, connect.NewRequest(&v1alpha1.ControlHandshakeRequest{
-		ProtocolVersion:   v1alpha1.ProtocolVersion,
-		AuthMode:          v1alpha1.ControlAuthMode_CONTROL_AUTH_MODE_NODE,
-		MeshId:            "veil-ops",
-		KemSuiteId:        uint32(k.ID()),
-		OfferedAeads:      []uint32{uint32(v1alpha1.AEADSuiteAES256GCM)},
-		EphemPubClassical: eKP.PubClassical,
-		EphemPubPq:        eKP.PubPQ,
-		ClientNonce:       nonce,
-		NodeCert:          nodeCert,
-		ClientSignature:   cSig,
-	}))
-	if err != nil {
-		t.Fatalf("Veil Handshake failed: %v", err)
-	}
-	ssC, ssPQ, err := k.DecapsulateSplit(eKP.PrivClassical, eKP.PrivPQ, hsResp.Msg.CiphertextClassical, hsResp.Msg.CiphertextPq)
-	if err != nil {
-		t.Fatalf("DecapsulateSplit: %v", err)
-	}
-	var sid [controlcrypto.SessionIDSize]byte
-	copy(sid[:], hsResp.Msg.SessionId)
-	ms := deriveControlMasterSecret("veil-ops", sid, k.ID(), uint16(hsResp.Msg.SelectedAead), nonce, ssC, ssPQ)
-	if !s.Verify(repPub, controlHandshakeReplicaSignBytes("veil-ops", sid, nonce, hsResp.Msg.CiphertextClassical, hsResp.Msg.CiphertextPq), hsResp.Msg.ReplicaSignature) {
-		t.Fatal("replica signature verify failed over Veil")
-	}
-	sess, err := controlcrypto.NewSession(sid, uint16(hsResp.Msg.SelectedAead), ms, controlcrypto.AuthModeNode, false)
-	if err != nil {
-		t.Fatalf("NewSession: %v", err)
-	}
-	defer sess.Close()
-
-	// Open SyncStream over Veil h2c and verify initial full resync MeshDelta.
+func (fx *veilServerFixture) openAndVerifyVeilSyncStream(
+	t *testing.T,
+	ctx context.Context,
+	httpCli *http.Client,
+	baseURL string,
+	sess *controlcrypto.Session,
+	sid [controlcrypto.SessionIDSize]byte,
+) func() {
+	t.Helper()
 	streamClient := connect.NewClient[v1alpha1.EncryptedEnvelope, v1alpha1.EncryptedEnvelope](
 		httpCli,
 		baseURL+v1alpha1.ProcedureControlSyncStream,
-		codecOpt,
+		connect.WithCodec(v1alpha1.VTProtoCodec{}),
 	)
-	subReqBytes, err := (&v1alpha1.SyncStreamRequest{MeshId: "veil-ops", NodeId: nodeID}).MarshalVT()
+	subReqBytes, err := (&v1alpha1.SyncStreamRequest{MeshId: "veil-ops", NodeId: fx.nodeID}).MarshalVT()
 	if err != nil {
 		t.Fatalf("MarshalVT SyncStreamRequest: %v", err)
 	}
@@ -1455,48 +1609,27 @@ func TestControlServerServeIVNPGracefulShutdownAndSyncStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenStreamCipher: %v", err)
 	}
-	defer sc.Close()
-
 	streamCtx, streamCancel := context.WithTimeout(ctx, 10*time.Second)
-	defer streamCancel()
 	stream, err := streamClient.CallServerStream(streamCtx, connect.NewRequest(&v1alpha1.EncryptedEnvelope{
 		SessionId:  efSub.SessionID[:],
 		Seq:        efSub.Seq,
 		Ciphertext: efSub.Ciphertext,
 	}))
 	if err != nil {
+		streamCancel()
+		sc.Close()
 		t.Fatalf("Veil CallServerStream: %v", err)
 	}
-	defer stream.Close()
-
-	if !stream.Receive() {
-		t.Fatalf("expected initial MeshDelta over Veil SyncStream, err=%v", stream.Err())
+	delta := readStreamDelta(t, stream, sc, sid)
+	if !delta.FullResync || len(delta.NodesAdded) != 1 {
+		stream.Close()
+		streamCancel()
+		sc.Close()
+		t.Fatalf("unexpected Veil initial delta: full=%v nodes=%d", delta.FullResync, len(delta.NodesAdded))
 	}
-	ptDelta, err := sc.Open(controlcrypto.EncryptedFrame{
-		SessionID:  sid,
-		Seq:        stream.Msg().Seq,
-		Ciphertext: stream.Msg().Ciphertext,
-	})
-	if err != nil {
-		t.Fatalf("sc.Open: %v", err)
-	}
-	var delta v1alpha1.MeshDelta
-	if err := delta.UnmarshalVT(ptDelta); err != nil || !delta.FullResync || len(delta.NodesAdded) != 1 {
-		t.Fatalf("unexpected Veil initial delta: err=%v full=%v nodes=%d", err, delta.FullResync, len(delta.NodesAdded))
-	}
-
-	// Cancel server context while SyncStream is still open and verify prompt graceful shutdown.
-	shutStart := time.Now()
-	serveCancel()
-	select {
-	case serr := <-serveErrCh:
-		if serr != nil {
-			t.Fatalf("ServeIVNP returned error on graceful shutdown: %v", serr)
-		}
-	case <-time.After(4 * time.Second):
-		t.Fatal("ServeIVNP did not shut down promptly on context cancellation")
-	}
-	if elapsed := time.Since(shutStart); elapsed > 3*time.Second {
-		t.Fatalf("ServeIVNP graceful shutdown took too long: %v", elapsed)
+	return func() {
+		stream.Close()
+		streamCancel()
+		sc.Close()
 	}
 }

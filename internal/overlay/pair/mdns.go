@@ -86,6 +86,114 @@ func BuildMDNSAnnouncement(rec DiscoveryRecord) ([]byte, error) {
 	return msg.Pack()
 }
 
+type mdnsTXTFields struct {
+	meshID  string
+	nodeID  string
+	invalid bool
+}
+
+type mdnsAnnouncementIndex struct {
+	suffixLower    string
+	candidateOrder []string
+	seenCand       map[string]struct{}
+	srvs           map[string]*mdns.SRV
+	txts           map[string]*mdnsTXTFields
+	addrsByHost    map[string][]netip.Addr
+}
+
+func newMDNSAnnouncementIndex() *mdnsAnnouncementIndex {
+	return &mdnsAnnouncementIndex{
+		suffixLower: "." + strings.ToLower(MDNSServiceName),
+		seenCand:    make(map[string]struct{}),
+		srvs:        make(map[string]*mdns.SRV),
+		txts:        make(map[string]*mdnsTXTFields),
+		addrsByHost: make(map[string][]netip.Addr),
+	}
+}
+
+func (idx *mdnsAnnouncementIndex) addCandidate(instFQDN string) {
+	key := strings.ToLower(strings.TrimSpace(instFQDN))
+	if key == "" || !strings.HasSuffix(key, idx.suffixLower) || len(key) <= len(idx.suffixLower) {
+		return
+	}
+	if _, exists := idx.seenCand[key]; !exists {
+		idx.seenCand[key] = struct{}{}
+		idx.candidateOrder = append(idx.candidateOrder, key)
+	}
+}
+
+func (idx *mdnsAnnouncementIndex) indexTXT(v *mdns.TXT) {
+	key := strings.ToLower(v.Hdr.Name)
+	if !strings.HasSuffix(key, idx.suffixLower) {
+		return
+	}
+	tf := idx.txts[key]
+	if tf == nil {
+		tf = &mdnsTXTFields{}
+		idx.txts[key] = tf
+	}
+	if len(v.Txt) > maxMDNSTXTEntries {
+		tf.invalid = true
+		return
+	}
+	for _, kv := range v.Txt {
+		if len(kv) > maxMDNSTXTEntryLen {
+			tf.invalid = true
+			return
+		}
+		if k, val, ok := strings.Cut(kv, "="); ok {
+			switch k {
+			case "mesh":
+				tf.meshID = val
+			case "node":
+				tf.nodeID = val
+			}
+		}
+	}
+}
+
+func (idx *mdnsAnnouncementIndex) indexRR(rr mdns.RR) {
+	switch v := rr.(type) {
+	case *mdns.PTR:
+		if strings.EqualFold(v.Hdr.Name, MDNSServiceName) {
+			idx.addCandidate(v.Ptr)
+		}
+	case *mdns.SRV:
+		key := strings.ToLower(v.Hdr.Name)
+		if strings.HasSuffix(key, idx.suffixLower) {
+			idx.addCandidate(v.Hdr.Name)
+			if _, exists := idx.srvs[key]; !exists {
+				idx.srvs[key] = v
+			}
+		}
+	case *mdns.TXT:
+		idx.indexTXT(v)
+	case *mdns.A:
+		if ip, ok := netip.AddrFromSlice(v.A); ok {
+			hkey := strings.ToLower(v.Hdr.Name)
+			idx.addrsByHost[hkey] = append(idx.addrsByHost[hkey], ip.WithZone("").Unmap())
+		}
+	case *mdns.AAAA:
+		if ip, ok := netip.AddrFromSlice(v.AAAA); ok {
+			hkey := strings.ToLower(v.Hdr.Name)
+			idx.addrsByHost[hkey] = append(idx.addrsByHost[hkey], ip.WithZone("").Unmap())
+		}
+	}
+}
+
+func selectAllowedMDNSAddr(addrs []netip.Addr) netip.Addr {
+	var selected netip.Addr
+	for _, ip := range addrs {
+		if !isAllowedMDNSLANAddr(ip) {
+			continue
+		}
+		if !selected.IsValid() || (ip.Is4() && !selected.Is4()) {
+			selected = ip
+		}
+	}
+	return selected
+}
+
 // ParseMDNSAnnouncement extracts a DiscoveryRecord from a raw mDNS DNS-SD packet.
 // Records are strictly keyed by instance FQDN, TXT bounds are enforced, and only
 // unicast LAN/link-local addresses (never loopback, multicast, unspecified, IMDS,
@@ -98,113 +206,30 @@ func ParseMDNSAnnouncement(raw []byte) (DiscoveryRecord, bool) {
 	if err := msg.Unpack(raw); err != nil {
 		return DiscoveryRecord{}, false
 	}
-	allRRs := append(append([]mdns.RR(nil), msg.Answer...), msg.Extra...)
 
-	svcLower := strings.ToLower(MDNSServiceName)
-	suffixLower := "." + svcLower
-
-	type txtFields struct {
-		meshID  string
-		nodeID  string
-		invalid bool
+	idx := newMDNSAnnouncementIndex()
+	for _, rr := range msg.Answer {
+		idx.indexRR(rr)
+	}
+	for _, rr := range msg.Extra {
+		idx.indexRR(rr)
 	}
 
-	var candidateOrder []string
-	seenCand := make(map[string]struct{})
-	addCandidate := func(instFQDN string) {
-		key := strings.ToLower(strings.TrimSpace(instFQDN))
-		if key == "" || !strings.HasSuffix(key, suffixLower) || len(key) <= len(suffixLower) {
-			return
-		}
-		if _, exists := seenCand[key]; !exists {
-			seenCand[key] = struct{}{}
-			candidateOrder = append(candidateOrder, key)
-		}
-	}
-
-	srvs := make(map[string]*mdns.SRV)
-	txts := make(map[string]*txtFields)
-	addrsByHost := make(map[string][]netip.Addr)
-
-	for _, rr := range allRRs {
-		switch v := rr.(type) {
-		case *mdns.PTR:
-			if strings.EqualFold(v.Hdr.Name, MDNSServiceName) {
-				addCandidate(v.Ptr)
-			}
-		case *mdns.SRV:
-			key := strings.ToLower(v.Hdr.Name)
-			if strings.HasSuffix(key, suffixLower) {
-				addCandidate(v.Hdr.Name)
-				if _, exists := srvs[key]; !exists {
-					srvs[key] = v
-				}
-			}
-		case *mdns.TXT:
-			key := strings.ToLower(v.Hdr.Name)
-			if !strings.HasSuffix(key, suffixLower) {
-				continue
-			}
-			tf := txts[key]
-			if tf == nil {
-				tf = &txtFields{}
-				txts[key] = tf
-			}
-			if len(v.Txt) > maxMDNSTXTEntries {
-				tf.invalid = true
-				continue
-			}
-			for _, kv := range v.Txt {
-				if len(kv) > maxMDNSTXTEntryLen {
-					tf.invalid = true
-					break
-				}
-				if k, val, ok := strings.Cut(kv, "="); ok {
-					switch k {
-					case "mesh":
-						tf.meshID = val
-					case "node":
-						tf.nodeID = val
-					}
-				}
-			}
-		case *mdns.A:
-			if ip, ok := netip.AddrFromSlice(v.A); ok {
-				hkey := strings.ToLower(v.Hdr.Name)
-				addrsByHost[hkey] = append(addrsByHost[hkey], ip.WithZone("").Unmap())
-			}
-		case *mdns.AAAA:
-			if ip, ok := netip.AddrFromSlice(v.AAAA); ok {
-				hkey := strings.ToLower(v.Hdr.Name)
-				addrsByHost[hkey] = append(addrsByHost[hkey], ip.WithZone("").Unmap())
-			}
-		}
-	}
-
-	for _, instKey := range candidateOrder {
-		srv, ok := srvs[instKey]
+	for _, instKey := range idx.candidateOrder {
+		srv, ok := idx.srvs[instKey]
 		if !ok || srv.Port == 0 || srv.Target == "" {
 			continue
 		}
-		tf := txts[instKey]
+		tf := idx.txts[instKey]
 		if tf != nil && tf.invalid {
 			continue
 		}
-		targetKey := strings.ToLower(srv.Target)
-		var selected netip.Addr
-		for _, ip := range addrsByHost[targetKey] {
-			if !isAllowedMDNSLANAddr(ip) {
-				continue
-			}
-			if !selected.IsValid() || (ip.Is4() && !selected.Is4()) {
-				selected = ip
-			}
-		}
+		selected := selectAllowedMDNSAddr(idx.addrsByHost[strings.ToLower(srv.Target)])
 		if !selected.IsValid() {
 			continue
 		}
 		rec := DiscoveryRecord{
-			Instance: strings.TrimSuffix(instKey, suffixLower),
+			Instance: strings.TrimSuffix(instKey, idx.suffixLower),
 			Host:     strings.TrimSuffix(srv.Target, "."),
 			Addr:     selected,
 			Port:     srv.Port,
@@ -215,7 +240,6 @@ func ParseMDNSAnnouncement(raw []byte) (DiscoveryRecord, bool) {
 		}
 		return rec, true
 	}
-
 	return DiscoveryRecord{}, false
 }
 

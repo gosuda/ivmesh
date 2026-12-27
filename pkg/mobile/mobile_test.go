@@ -19,8 +19,8 @@ func (m *mockProtector) Protect(fd int) error {
 	return nil
 }
 
-func TestMobileControllerLifecycleProfileAndStatusJSON(t *testing.T) {
-	prof := MobileProfile()
+func assertMobileProfile(t *testing.T, prof MemoryProfile) {
+	t.Helper()
 	if prof.GoMemoryLimitBytes != 35<<20 {
 		t.Fatalf("expected 35 MiB memory limit, got %d", prof.GoMemoryLimitBytes)
 	}
@@ -30,6 +30,10 @@ func TestMobileControllerLifecycleProfileAndStatusJSON(t *testing.T) {
 	if prof.DestMaxPackets != 64 || prof.DestMaxBytes != 1<<20 || prof.OutboundShards != 2 || prof.CoDelCapacity != 32 || prof.BatchSize != 16 {
 		t.Fatalf("unexpected mobile queue/batch profile: %+v", prof)
 	}
+}
+
+func TestMobileControllerLifecycleProfileAndStatusJSON(t *testing.T) {
+	assertMobileProfile(t, MobileProfile())
 
 	ctrl := NewController()
 	dev := device.NewChannelPacketDevice("mobile-tun0", DefaultMobileMTU, device.MobileBatchSize, 32)
@@ -59,12 +63,10 @@ func TestMobileControllerLifecycleProfileAndStatusJSON(t *testing.T) {
 	if !st.Running || st.MeshID != "ops" || st.MTU != 1280 || !st.ProtectorWired || st.NetworkChanges != 1 {
 		t.Fatalf("unexpected mobile status: %+v", st)
 	}
-
 	if err := ctrl.Stop(); err != nil {
 		t.Fatalf("Stop failed: %v", err)
 	}
 
-	// Also verify iOS path (nil SocketProtector) starts without error.
 	devIOS := device.NewChannelPacketDevice("utun-ios", DefaultMobileMTU, device.MobileBatchSize, 32)
 	if err := ctrl.Start(context.Background(), TunnelConfig{
 		MeshID:         "ios-mesh",

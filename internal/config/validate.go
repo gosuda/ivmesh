@@ -102,49 +102,62 @@ func ValidateNodeConfig(cfg *v1alpha1.NodeConfig) error {
 		}
 	}
 
-	seenMeshes := make(map[string]struct{}, len(spec.Meshes))
-	seenTuns := make(map[string]struct{}, len(spec.Meshes))
-	exitNodeCount := 0
-	for i, m := range spec.Meshes {
-		if m == nil {
-			return fmt.Errorf("config: meshes[%d] is nil", i)
-		}
-		if strings.TrimSpace(m.Name) == "" {
-			return fmt.Errorf("config: meshes[%d].name is required", i)
-		}
-		if _, dup := seenMeshes[m.Name]; dup {
-			return fmt.Errorf("config: duplicate mesh mount name %q", m.Name)
-		}
-		seenMeshes[m.Name] = struct{}{}
+	seenMeshes, err := validateNodeMeshes(spec.Meshes)
+	if err != nil {
+		return err
+	}
+	return validateNodeInteropBridges(spec.InteropBridges, seenMeshes)
+}
 
-		if m.ProfilePath == "" && m.InlineProfile == nil {
-			return fmt.Errorf("config: mesh %q requires profilePath or inlineProfile", m.Name)
-		}
-		if m.InlineProfile != nil {
-			if err := ValidateMeshProfileSpec(m.InlineProfile); err != nil {
-				return fmt.Errorf("config: mesh %q inlineProfile: %w", m.Name, err)
-			}
-		}
-		if m.TunName != "" {
-			if _, dup := seenTuns[m.TunName]; dup {
-				return fmt.Errorf("config: duplicate tunName %q", m.TunName)
-			}
-			seenTuns[m.TunName] = struct{}{}
-		}
-		if strings.TrimSpace(m.ExitNode) != "" {
-			exitNodeCount++
-			if exitNodeCount > 1 {
-				return fmt.Errorf("config: at most one active exitNode is permitted across all mounted meshes")
-			}
-		}
-		for _, r := range m.AdvertiseRoutes {
-			if _, err := netip.ParsePrefix(r); err != nil {
-				return fmt.Errorf("config: mesh %q invalid advertiseRoute %q: %w", m.Name, r, err)
-			}
+func validateNodeMeshes(meshes []*v1alpha1.MeshMount) (map[string]struct{}, error) {
+	seenMeshes := make(map[string]struct{}, len(meshes))
+	seenTuns := make(map[string]struct{}, len(meshes))
+	exitNodeCount := 0
+	for i, m := range meshes {
+		if err := validateNodeMeshMount(i, m, seenMeshes, seenTuns, &exitNodeCount); err != nil {
+			return nil, err
 		}
 	}
+	return seenMeshes, nil
+}
 
-	for i, b := range spec.InteropBridges {
+func validateNodeMeshMount(i int, m *v1alpha1.MeshMount, seenMeshes, seenTuns map[string]struct{}, exitNodeCount *int) error {
+	if m == nil {
+		return fmt.Errorf("config: meshes[%d] is nil", i)
+	}
+	if strings.TrimSpace(m.Name) == "" {
+		return fmt.Errorf("config: meshes[%d].name is required", i)
+	}
+	if _, dup := seenMeshes[m.Name]; dup {
+		return fmt.Errorf("config: duplicate mesh mount name %q", m.Name)
+	}
+	seenMeshes[m.Name] = struct{}{}
+
+	if m.ProfilePath == "" && m.InlineProfile == nil {
+		return fmt.Errorf("config: mesh %q requires profilePath or inlineProfile", m.Name)
+	}
+	if m.InlineProfile != nil {
+		if err := ValidateMeshProfileSpec(m.InlineProfile); err != nil {
+			return fmt.Errorf("config: mesh %q inlineProfile: %w", m.Name, err)
+		}
+	}
+	if m.TunName != "" {
+		if _, dup := seenTuns[m.TunName]; dup {
+			return fmt.Errorf("config: duplicate tunName %q", m.TunName)
+		}
+		seenTuns[m.TunName] = struct{}{}
+	}
+	if strings.TrimSpace(m.ExitNode) != "" {
+		*exitNodeCount++
+		if *exitNodeCount > 1 {
+			return fmt.Errorf("config: at most one active exitNode is permitted across all mounted meshes")
+		}
+	}
+	return validatePrefixList(fmt.Sprintf("mesh %q invalid advertiseRoute", m.Name), m.AdvertiseRoutes)
+}
+
+func validateNodeInteropBridges(bridges []*v1alpha1.InteropBridgeConfig, seenMeshes map[string]struct{}) error {
+	for i, b := range bridges {
 		if b == nil {
 			return fmt.Errorf("config: interopBridges[%d] is nil", i)
 		}
@@ -161,10 +174,17 @@ func ValidateNodeConfig(cfg *v1alpha1.NodeConfig) error {
 				return fmt.Errorf("config: interopBridges[%d] references unmounted mesh %q", i, b.Mesh)
 			}
 		}
-		for _, cidr := range b.Cidrs {
-			if _, err := netip.ParsePrefix(cidr); err != nil {
-				return fmt.Errorf("config: interopBridges[%d] invalid cidr %q: %w", i, cidr, err)
-			}
+		if err := validatePrefixList(fmt.Sprintf("interopBridges[%d] invalid cidr", i), b.Cidrs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validatePrefixList(label string, cidrs []string) error {
+	for _, cidr := range cidrs {
+		if _, err := netip.ParsePrefix(cidr); err != nil {
+			return fmt.Errorf("config: %s %q: %w", label, cidr, err)
 		}
 	}
 	return nil
@@ -248,7 +268,25 @@ func ValidateMeshProfileSpec(spec *v1alpha1.MeshProfileSpec) error {
 	if !v1alpha1.IsValidIVNPNetID(spec.IvnpNetId) {
 		return fmt.Errorf("config: ivnpNetId %d must be in 1..255 excluding 2, 105, 106", spec.IvnpNetId)
 	}
+	if err := validateMeshProfileCIDRs(spec); err != nil {
+		return err
+	}
+	effectiveDisableVQUIC := EffectiveDisableVQUIC(spec)
+	if effectiveDisableVQUIC && spec.Veil != nil && spec.Veil.DisableVtls {
+		return fmt.Errorf("config: cannot disable both VQUIC and VTLS transports")
+	}
+	if spec.Veil != nil {
+		if err := validateVeilTransportSpec("veil", spec.Veil, true); err != nil {
+			return err
+		}
+	}
+	if err := validateMeshProfileMTU(spec, effectiveDisableVQUIC); err != nil {
+		return err
+	}
+	return validateMeshProfileCrypto(spec)
+}
 
+func validateMeshProfileCIDRs(spec *v1alpha1.MeshProfileSpec) error {
 	if spec.Ipv4Cidr == "" && !spec.Ipv6Enabled {
 		return fmt.Errorf("config: at least one of ipv4Cidr or ipv6Enabled must be configured")
 	}
@@ -271,18 +309,10 @@ func ValidateMeshProfileSpec(spec *v1alpha1.MeshProfileSpec) error {
 			return fmt.Errorf("config: ipv6UlaPrefix %q must start with fd00::/8", spec.Ipv6UlaPrefix)
 		}
 	}
+	return nil
+}
 
-	effectiveDisableVQUIC := EffectiveDisableVQUIC(spec)
-	effectiveDisableVTLS := spec.Veil != nil && spec.Veil.DisableVtls
-	if effectiveDisableVQUIC && effectiveDisableVTLS {
-		return fmt.Errorf("config: cannot disable both VQUIC and VTLS transports")
-	}
-	if spec.Veil != nil {
-		if err := validateVeilTransportSpec("veil", spec.Veil, true); err != nil {
-			return err
-		}
-	}
-
+func validateMeshProfileMTU(spec *v1alpha1.MeshProfileSpec, effectiveDisableVQUIC bool) error {
 	if spec.StrictCamouflage {
 		if spec.Ipv6Enabled {
 			return fmt.Errorf("config: strictCamouflage requires ipv6Enabled=false (IPv4-only)")
@@ -293,26 +323,29 @@ func ValidateMeshProfileSpec(spec *v1alpha1.MeshProfileSpec) error {
 		if spec.TunMtu != 0 && spec.TunMtu != v1alpha1.StrictCamouflageMTU {
 			return fmt.Errorf("config: strictCamouflage requires tunMtu=%d, got %d", v1alpha1.StrictCamouflageMTU, spec.TunMtu)
 		}
-	} else {
-		if spec.MtuOverride != 0 {
-			if !effectiveDisableVQUIC {
-				return fmt.Errorf("config: mtuOverride requires disableVquic=true (VTLS-only private mesh)")
-			}
-			if spec.MtuOverride < v1alpha1.DefaultTUNMTU || spec.MtuOverride > v1alpha1.MaxMTUOverride {
-				return fmt.Errorf("config: mtuOverride %d must be in [%d, %d]", spec.MtuOverride, v1alpha1.DefaultTUNMTU, v1alpha1.MaxMTUOverride)
-			}
+		return nil
+	}
+	if spec.MtuOverride != 0 {
+		if !effectiveDisableVQUIC {
+			return fmt.Errorf("config: mtuOverride requires disableVquic=true (VTLS-only private mesh)")
 		}
-		if spec.TunMtu != 0 {
-			maxMTU := v1alpha1.DefaultTUNMTU
-			if effectiveDisableVQUIC {
-				maxMTU = v1alpha1.MaxMTUOverride
-			}
-			if spec.TunMtu < v1alpha1.DefaultTUNMTU || spec.TunMtu > maxMTU {
-				return fmt.Errorf("config: tunMtu %d out of range [%d, %d]", spec.TunMtu, v1alpha1.DefaultTUNMTU, maxMTU)
-			}
+		if spec.MtuOverride < v1alpha1.DefaultTUNMTU || spec.MtuOverride > v1alpha1.MaxMTUOverride {
+			return fmt.Errorf("config: mtuOverride %d must be in [%d, %d]", spec.MtuOverride, v1alpha1.DefaultTUNMTU, v1alpha1.MaxMTUOverride)
 		}
 	}
+	if spec.TunMtu != 0 {
+		maxMTU := v1alpha1.DefaultTUNMTU
+		if effectiveDisableVQUIC {
+			maxMTU = v1alpha1.MaxMTUOverride
+		}
+		if spec.TunMtu < v1alpha1.DefaultTUNMTU || spec.TunMtu > maxMTU {
+			return fmt.Errorf("config: tunMtu %d out of range [%d, %d]", spec.TunMtu, v1alpha1.DefaultTUNMTU, maxMTU)
+		}
+	}
+	return nil
+}
 
+func validateMeshProfileCrypto(spec *v1alpha1.MeshProfileSpec) error {
 	kemID := uint16(spec.KemSuiteId)
 	if spec.KemSuiteId > 0xffff || !v1alpha1.IsValidKEMSuite(kemID) {
 		return fmt.Errorf("config: unsupported kemSuiteId 0x%04x", spec.KemSuiteId)
@@ -380,63 +413,88 @@ func ValidateMeshPolicySpec(spec *v1alpha1.MeshPolicySpec) error {
 	if spec.DefaultAction != "deny" && spec.DefaultAction != "allow" {
 		return fmt.Errorf("config: invalid defaultAction %q (must be \"deny\" or \"allow\")", spec.DefaultAction)
 	}
+	if err := validatePolicyRules(spec.Rules); err != nil {
+		return err
+	}
+	if err := validatePolicyGrants(spec.Grants); err != nil {
+		return err
+	}
+	return validatePolicyAssertions(spec.Assertions)
+}
 
-	seenRuleIDs := make(map[string]struct{}, len(spec.Rules))
-	for i, r := range spec.Rules {
-		if r == nil {
-			return fmt.Errorf("config: rules[%d] is nil", i)
-		}
-		if strings.TrimSpace(r.Id) == "" {
-			return fmt.Errorf("config: rules[%d].id is required", i)
-		}
-		if _, dup := seenRuleIDs[r.Id]; dup {
-			return fmt.Errorf("config: duplicate rule id %q", r.Id)
-		}
-		seenRuleIDs[r.Id] = struct{}{}
-		if len(r.Src) == 0 {
-			return fmt.Errorf("config: rule %q requires at least one src selector", r.Id)
-		}
-		if len(r.Dst) == 0 {
-			return fmt.Errorf("config: rule %q requires at least one dst selector", r.Id)
-		}
-		if !isValidProto(r.Proto) {
-			return fmt.Errorf("config: rule %q invalid proto %q", r.Id, r.Proto)
-		}
-		if r.Action != "allow" && r.Action != "deny" {
-			return fmt.Errorf("config: rule %q invalid action %q", r.Id, r.Action)
-		}
-		for _, p := range r.Ports {
-			if err := validatePortSpec(p); err != nil {
-				return fmt.Errorf("config: rule %q port %q: %w", r.Id, p, err)
-			}
+func validatePolicyRules(rules []*v1alpha1.PolicyRule) error {
+	seenRuleIDs := make(map[string]struct{}, len(rules))
+	for i, r := range rules {
+		if err := validatePolicyRule(i, r, seenRuleIDs); err != nil {
+			return err
 		}
 	}
+	return nil
+}
 
-	for i, g := range spec.Grants {
+func validatePolicyRule(i int, r *v1alpha1.PolicyRule, seenRuleIDs map[string]struct{}) error {
+	if r == nil {
+		return fmt.Errorf("config: rules[%d] is nil", i)
+	}
+	if strings.TrimSpace(r.Id) == "" {
+		return fmt.Errorf("config: rules[%d].id is required", i)
+	}
+	if _, dup := seenRuleIDs[r.Id]; dup {
+		return fmt.Errorf("config: duplicate rule id %q", r.Id)
+	}
+	seenRuleIDs[r.Id] = struct{}{}
+	if len(r.Src) == 0 {
+		return fmt.Errorf("config: rule %q requires at least one src selector", r.Id)
+	}
+	if len(r.Dst) == 0 {
+		return fmt.Errorf("config: rule %q requires at least one dst selector", r.Id)
+	}
+	if !isValidProto(r.Proto) {
+		return fmt.Errorf("config: rule %q invalid proto %q", r.Id, r.Proto)
+	}
+	if r.Action != "allow" && r.Action != "deny" {
+		return fmt.Errorf("config: rule %q invalid action %q", r.Id, r.Action)
+	}
+	for _, p := range r.Ports {
+		if err := validatePortSpec(p); err != nil {
+			return fmt.Errorf("config: rule %q port %q: %w", r.Id, p, err)
+		}
+	}
+	return nil
+}
+
+func validatePolicyGrants(grants []*v1alpha1.RouteGrant) error {
+	for i, g := range grants {
 		if g == nil {
 			return fmt.Errorf("config: grants[%d] is nil", i)
 		}
 		if len(g.Subjects) == 0 {
 			return fmt.Errorf("config: grants[%d].subjects must not be empty", i)
 		}
-		for _, cidr := range g.AdvertiseRoutes {
-			if _, err := netip.ParsePrefix(cidr); err != nil {
-				return fmt.Errorf("config: grants[%d] invalid advertiseRoute %q: %w", i, cidr, err)
-			}
+		if err := validatePrefixList(fmt.Sprintf("grants[%d] invalid advertiseRoute", i), g.AdvertiseRoutes); err != nil {
+			return err
 		}
-		for j, z := range g.InteropZones {
-			if z == nil || strings.TrimSpace(z.ZoneName) == "" {
-				return fmt.Errorf("config: grants[%d].interopZones[%d] requires zoneName", i, j)
-			}
-			for _, cidr := range z.Cidrs {
-				if _, err := netip.ParsePrefix(cidr); err != nil {
-					return fmt.Errorf("config: grants[%d].interopZones[%d] invalid cidr %q: %w", i, j, cidr, err)
-				}
-			}
+		if err := validateGrantInteropZones(i, g.InteropZones); err != nil {
+			return err
 		}
 	}
+	return nil
+}
 
-	for i, a := range spec.Assertions {
+func validateGrantInteropZones(grantIdx int, zones []*v1alpha1.InteropZoneGrant) error {
+	for j, z := range zones {
+		if z == nil || strings.TrimSpace(z.ZoneName) == "" {
+			return fmt.Errorf("config: grants[%d].interopZones[%d] requires zoneName", grantIdx, j)
+		}
+		if err := validatePrefixList(fmt.Sprintf("grants[%d].interopZones[%d] invalid cidr", grantIdx, j), z.Cidrs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validatePolicyAssertions(assertions []*v1alpha1.PolicyAssertion) error {
+	for i, a := range assertions {
 		if a == nil {
 			return fmt.Errorf("config: assertions[%d] is nil", i)
 		}
@@ -512,52 +570,41 @@ func ApplyControlServerConfigDefaults(cfg *v1alpha1.ControlServerConfig) {
 	if spec.Vsr == nil {
 		spec.Vsr = &v1alpha1.VsrTuningConfig{}
 	}
-	vsr := spec.Vsr
-	if vsr.ActiveCount == 0 {
-		vsr.ActiveCount = 3
+	applyVSRTuningDefaults(spec.Vsr)
+	applyAuditSinkDefaults(spec)
+}
+
+func defaultUint32(dst *uint32, val uint32) {
+	if *dst == 0 {
+		*dst = val
 	}
-	if vsr.ReplicationQuorumMax == 0 {
-		vsr.ReplicationQuorumMax = 3
-	}
-	if vsr.PipelineMax == 0 {
-		vsr.PipelineMax = 8
-	}
-	if vsr.ClientsMax == 0 {
-		vsr.ClientsMax = 128
-	}
-	if vsr.JournalSlots == 0 {
-		vsr.JournalSlots = 1024
-	}
-	if vsr.CompactionOps == 0 {
-		vsr.CompactionOps = 32
-	}
-	if vsr.MessageSizeMax == 0 {
-		vsr.MessageSizeMax = 1 << 20
-	}
-	if vsr.BlockSize == 0 {
-		vsr.BlockSize = 512 << 10
-	}
-	if vsr.CheckpointMax == 0 {
-		vsr.CheckpointMax = 4096
-	}
-	if vsr.PrimaryRequestQueueMax == 0 {
-		vsr.PrimaryRequestQueueMax = 64
-	}
-	if vsr.RepairRequestsMax == 0 {
-		vsr.RepairRequestsMax = 64
-	}
-	if vsr.ScrubReadConcurrency == 0 {
-		vsr.ScrubReadConcurrency = 1
-	}
+}
+
+func applyVSRTuningDefaults(vsr *v1alpha1.VsrTuningConfig) {
+	defaultUint32(&vsr.ActiveCount, 3)
+	defaultUint32(&vsr.ReplicationQuorumMax, 3)
+	defaultUint32(&vsr.PipelineMax, 8)
+	defaultUint32(&vsr.ClientsMax, 128)
+	defaultUint32(&vsr.JournalSlots, 1024)
+	defaultUint32(&vsr.CompactionOps, 32)
+	defaultUint32(&vsr.MessageSizeMax, 1<<20)
+	defaultUint32(&vsr.BlockSize, 512<<10)
+	defaultUint32(&vsr.CheckpointMax, 4096)
+	defaultUint32(&vsr.PrimaryRequestQueueMax, 64)
+	defaultUint32(&vsr.RepairRequestsMax, 64)
+	defaultUint32(&vsr.ScrubReadConcurrency, 1)
+}
+
+func applyAuditSinkDefaults(spec *v1alpha1.ControlServerSpec) {
 	if spec.Audit == nil {
 		spec.Audit = &v1alpha1.AuditSinkConfig{Mode: "jsonl", BufferSize: 4096}
-	} else {
-		if spec.Audit.Mode == "" {
-			spec.Audit.Mode = "jsonl"
-		}
-		if spec.Audit.BufferSize == 0 {
-			spec.Audit.BufferSize = 4096
-		}
+		return
+	}
+	if spec.Audit.Mode == "" {
+		spec.Audit.Mode = "jsonl"
+	}
+	if spec.Audit.BufferSize == 0 {
+		spec.Audit.BufferSize = 4096
 	}
 }
 
@@ -579,6 +626,16 @@ func ValidateControlServerConfig(cfg *v1alpha1.ControlServerConfig) error {
 	if !v1alpha1.IsValidIVNPNetID(spec.IvnpNetId) {
 		return fmt.Errorf("config: ivnpNetId %d must be in 1..255 excluding 2, 105, 106", spec.IvnpNetId)
 	}
+	if err := validateControlCrypto(spec); err != nil {
+		return err
+	}
+	if err := validateVSRTuning(spec.Vsr); err != nil {
+		return err
+	}
+	return validateControlAuditAndVeil(spec)
+}
+
+func validateControlCrypto(spec *v1alpha1.ControlServerSpec) error {
 	kemID := uint16(spec.KemSuiteId)
 	if spec.KemSuiteId > 0xffff || !v1alpha1.IsPostQuantumKEMSuite(kemID) {
 		return fmt.Errorf("config: control server requires post-quantum Cat-5 KEM suite (got 0x%04x)", spec.KemSuiteId)
@@ -595,11 +652,20 @@ func ValidateControlServerConfig(cfg *v1alpha1.ControlServerConfig) error {
 			return fmt.Errorf("config: unsupported AEAD suite 0x%04x", a)
 		}
 	}
+	return nil
+}
 
-	if spec.Vsr == nil {
+func validateVSRTuning(vsr *v1alpha1.VsrTuningConfig) error {
+	if vsr == nil {
 		return fmt.Errorf("config: vsr tuning section is required")
 	}
-	vsr := spec.Vsr
+	if err := validateVSRMembership(vsr); err != nil {
+		return err
+	}
+	return validateVSRStorageAndQueues(vsr)
+}
+
+func validateVSRMembership(vsr *v1alpha1.VsrTuningConfig) error {
 	if vsr.ActiveCount < 1 || vsr.ActiveCount > 6 {
 		return fmt.Errorf("config: vsr.activeCount %d must be in 1..6", vsr.ActiveCount)
 	}
@@ -616,20 +682,18 @@ func ValidateControlServerConfig(cfg *v1alpha1.ControlServerConfig) error {
 	if vsr.PipelineMax < 1 || vsr.PipelineMax > 15 {
 		return fmt.Errorf("config: vsr.pipelineMax %d must be in 1..15", vsr.PipelineMax)
 	}
+	return nil
+}
+
+func validateVSRStorageAndQueues(vsr *v1alpha1.VsrTuningConfig) error {
 	if !isPowerOfTwo(vsr.CompactionOps) {
 		return fmt.Errorf("config: vsr.compactionOps %d must be a power of two", vsr.CompactionOps)
 	}
 	if !isPowerOfTwo(vsr.JournalSlots) || vsr.JournalSlots <= vsr.CompactionOps+2*vsr.PipelineMax {
 		return fmt.Errorf("config: vsr.journalSlots %d must be a power of two > compactionOps+2*pipelineMax (%d)", vsr.JournalSlots, vsr.CompactionOps+2*vsr.PipelineMax)
 	}
-	if vsr.CheckpointMax == 0 {
-		return fmt.Errorf("config: vsr.checkpointMax must be > 0")
-	}
-	if vsr.PrimaryRequestQueueMax == 0 {
-		return fmt.Errorf("config: vsr.primaryRequestQueueMax must be > 0")
-	}
-	if vsr.RepairRequestsMax == 0 {
-		return fmt.Errorf("config: vsr.repairRequestsMax must be > 0")
+	if vsr.CheckpointMax == 0 || vsr.PrimaryRequestQueueMax == 0 || vsr.RepairRequestsMax == 0 {
+		return fmt.Errorf("config: vsr checkpointMax, primaryRequestQueueMax, and repairRequestsMax must be > 0")
 	}
 	if vsr.BlockSize < 16384 || !isPowerOfTwo(vsr.BlockSize) {
 		return fmt.Errorf("config: vsr.blockSize %d must be a power of two >= 16384", vsr.BlockSize)
@@ -646,7 +710,10 @@ func ValidateControlServerConfig(cfg *v1alpha1.ControlServerConfig) error {
 	if uint64(vsr.ClientsMax)*264 > uint64(vsr.BlockSize)-256 {
 		return fmt.Errorf("config: vsr.clientsMax (%d) exceeds single-block session trailer capacity for blockSize %d", vsr.ClientsMax, vsr.BlockSize)
 	}
+	return nil
+}
 
+func validateControlAuditAndVeil(spec *v1alpha1.ControlServerSpec) error {
 	if spec.Audit != nil {
 		switch spec.Audit.Mode {
 		case "sqlite", "jsonl", "noop":
@@ -826,6 +893,10 @@ func validateVeilFallbackAddr(field, raw string, enforcePublic bool) error {
 	if !enforcePublic {
 		return nil
 	}
+	return validatePublicFallbackHost(field, raw, host)
+}
+
+func validatePublicFallbackHost(field, raw, host string) error {
 	if strings.Contains(host, "%") {
 		return fmt.Errorf("config: %s %q must not contain an IPv6 zone identifier", field, raw)
 	}
@@ -837,8 +908,7 @@ func validateVeilFallbackAddr(field, raw string, enforcePublic bool) error {
 		if ip.Zone() != "" {
 			return fmt.Errorf("config: %s %q must not contain an IPv6 zone identifier", field, raw)
 		}
-		ip = ip.Unmap()
-		if isRestrictedFallbackIP(ip) {
+		if isRestrictedFallbackIP(ip.Unmap()) {
 			return fmt.Errorf("config: %s %q must target a public address", field, raw)
 		}
 	}

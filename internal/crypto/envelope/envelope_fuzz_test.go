@@ -112,162 +112,145 @@ func FuzzOpenFrameAndReplayWindow(f *testing.F) {
 			suiteID = aead.SuiteXChaCha20Poly1305
 		}
 
-		sender, receiver := fuzzMakeCipherPair(t, suiteID, baseTime)
-		defer sender.Close()
-		defer receiver.Close()
-
-		// 1. Arbitrary packet decoding and OpenFrameAt must never panic.
-		_, _ = DecodeHeader(packet)
-		_, _ = PeekReceiverIndex(packet)
-		_, _ = UnmarshalPingProbe(packet)
-		_, fuzzReceiver := fuzzMakeCipherPair(t, suiteID, baseTime)
-		var openBuf [256]byte
-		_, _, _, _ = fuzzReceiver.OpenFrameAt(openBuf[:0], packet, baseTime.Add(time.Second))
-		fuzzReceiver.Close()
-
-		// 2. Seal a fresh valid frame and verify tampered ciphertext, AAD, and sessionID are rejected.
-		pt := packet
-		if len(pt) > 128 {
-			pt = pt[:128]
-		}
-		sealed, ctr, err := sender.SealFrameAt(nil, FrameData, pt, baseTime.Add(time.Second))
-		if err != nil {
-			t.Fatalf("SealFrameAt: %v", err)
-		}
-
-		// Tamper header/AAD byte (receiver index / frame type / counter).
-		tamperedIdx := append([]byte(nil), sealed...)
-		tamperedIdx[3] ^= 0x01
-		if _, _, _, err := receiver.OpenFrameAt(nil, tamperedIdx, baseTime.Add(time.Second)); err == nil {
-			t.Fatalf("OpenFrameAt accepted tampered sessionID/AAD")
-		}
-
-		// Tamper counter in AAD.
-		tamperedCtr := append([]byte(nil), sealed...)
-		tamperedCtr[4] ^= 0x01
-		if _, _, _, err := receiver.OpenFrameAt(nil, tamperedCtr, baseTime.Add(time.Second)); err == nil {
-			t.Fatalf("OpenFrameAt accepted tampered counter/AAD")
-		}
-
-		// Tamper ciphertext/tag byte.
-		tamperedCT := append([]byte(nil), sealed...)
-		flipPos := HeaderSize
-		if len(tamperedCT) > HeaderSize {
-			flipPos = HeaderSize + int(suiteSel)%(len(tamperedCT)-HeaderSize)
-		}
-		tamperedCT[flipPos] ^= 0x01
-		if _, _, _, err := receiver.OpenFrameAt(nil, tamperedCT, baseTime.Add(time.Second)); err == nil {
-			t.Fatalf("OpenFrameAt accepted tampered ciphertext/tag at byte %d", flipPos)
-		}
-
-		// Valid unmodified frame must open cleanly once and reject replay.
-		ft, gotPT, gotCtr, err := receiver.OpenFrameAt(nil, sealed, baseTime.Add(time.Second))
-		if err != nil {
-			t.Fatalf("OpenFrameAt(valid) failed: %v", err)
-		}
-		if ft != FrameData || gotCtr != ctr || !bytes.Equal(gotPT, pt) {
-			t.Fatalf("OpenFrameAt mismatch: ft=%v ctr=%d ptLen=%d", ft, gotCtr, len(gotPT))
-		}
-		if _, _, _, err := receiver.OpenFrameAt(nil, sealed, baseTime.Add(time.Second)); err != ErrReplayDetected {
-			t.Fatalf("replayed frame err = %v, want ErrReplayDetected", err)
-		}
-
-		// 3. Differential oracle for ReplayWindow uniqueness and 2048-window invariants.
-		var win ReplayWindow
-		seen := make(map[uint64]bool)
-		initialized := false
-		var highest uint64
-
-		checkAndAccept := func(seq uint64) {
-			var want bool
-			switch {
-			case !initialized:
-				want = true
-			case seq > highest:
-				want = true
-			case highest-seq >= ReplayWindowSize:
-				want = false
-			default:
-				want = !seen[seq]
-			}
-			if got := win.Check(seq); got != want {
-				t.Fatalf("ReplayWindow.Check(%d) = %v, want %v (init=%v highest=%d)", seq, got, want, initialized, highest)
-			}
-			// Check must be side-effect free.
-			if got2 := win.Check(seq); got2 != want {
-				t.Fatalf("ReplayWindow.Check(%d) mutated state", seq)
-			}
-			if got := win.Accept(seq); got != want {
-				t.Fatalf("ReplayWindow.Accept(%d) = %v, want %v (init=%v highest=%d)", seq, got, want, initialized, highest)
-			}
-			if want {
-				if !initialized || seq > highest {
-					highest = seq
-				}
-				initialized = true
-				seen[seq] = true
-				// Uniqueness: immediate duplicate must be rejected.
-				if win.Check(seq) || win.Accept(seq) {
-					t.Fatalf("ReplayWindow accepted duplicate seq %d", seq)
-				}
-			}
-		}
-
-		const maxOps = 128
-		for i, ops := 0, 0; i+1 < len(replayOps) && ops < maxOps; i, ops = i+2, ops+1 {
-			mode := replayOps[i] & 0x07
-			arg := uint64(replayOps[i+1])
-			var seq uint64
-			switch mode {
-			case 0:
-				// Small forward step.
-				if highest <= math.MaxUint64-arg {
-					seq = highest + arg
-				} else {
-					seq = math.MaxUint64
-				}
-			case 1:
-				// Step back inside window.
-				back := arg * 8
-				if highest >= back {
-					seq = highest - back
-				}
-			case 2:
-				// Exact window boundary (2047 = inside, 2048 = outside).
-				if highest >= ReplayWindowSize-1 {
-					seq = highest - (ReplayWindowSize - 1)
-				}
-			case 3:
-				// Just outside window boundary (2048 + arg).
-				back := uint64(ReplayWindowSize) + arg
-				if highest >= back {
-					seq = highest - back
-				}
-			case 4:
-				// Large forward jump >= 2048.
-				jump := uint64(ReplayWindowSize) + arg*16
-				if highest <= math.MaxUint64-jump {
-					seq = highest + jump
-				} else {
-					seq = math.MaxUint64
-				}
-			case 5:
-				// Direct small sequence number.
-				seq = arg
-			case 6:
-				// Exact highest replay.
-				seq = highest
-			default:
-				// Near-boundary step around 2048.
-				if arg&1 == 0 {
-					seq = 0
-				} else if highest >= 2048 {
-					seq = highest - 2048
-				} else {
-					seq = highest + 2048
-				}
-			}
-			checkAndAccept(seq)
-		}
+		fuzzEnvelopeNoPanic(t, suiteID, packet, baseTime)
+		fuzzEnvelopeTamperRoundTrip(t, suiteID, suiteSel, packet, baseTime)
+		fuzzReplayWindowOracle(t, replayOps)
 	})
+}
+
+func fuzzEnvelopeNoPanic(t *testing.T, suiteID uint16, packet []byte, baseTime time.Time) {
+	t.Helper()
+	_, _ = DecodeHeader(packet)
+	_, _ = PeekReceiverIndex(packet)
+	_, _ = UnmarshalPingProbe(packet)
+	sender, fuzzReceiver := fuzzMakeCipherPair(t, suiteID, baseTime)
+	defer sender.Close()
+	defer fuzzReceiver.Close()
+	var openBuf [256]byte
+	_, _, _, _ = fuzzReceiver.OpenFrameAt(openBuf[:0], packet, baseTime.Add(time.Second))
+}
+
+func fuzzEnvelopeTamperRoundTrip(t *testing.T, suiteID uint16, suiteSel uint8, packet []byte, baseTime time.Time) {
+	t.Helper()
+	sender, receiver := fuzzMakeCipherPair(t, suiteID, baseTime)
+	defer sender.Close()
+	defer receiver.Close()
+
+	pt := packet
+	if len(pt) > 128 {
+		pt = pt[:128]
+	}
+	now := baseTime.Add(time.Second)
+	sealed, ctr, err := sender.SealFrameAt(nil, FrameData, pt, now)
+	if err != nil {
+		t.Fatalf("SealFrameAt: %v", err)
+	}
+
+	tamperedIdx := append([]byte(nil), sealed...)
+	tamperedIdx[3] ^= 0x01
+	if _, _, _, err := receiver.OpenFrameAt(nil, tamperedIdx, now); err == nil {
+		t.Fatalf("OpenFrameAt accepted tampered sessionID/AAD")
+	}
+
+	tamperedCtr := append([]byte(nil), sealed...)
+	tamperedCtr[4] ^= 0x01
+	if _, _, _, err := receiver.OpenFrameAt(nil, tamperedCtr, now); err == nil {
+		t.Fatalf("OpenFrameAt accepted tampered counter/AAD")
+	}
+
+	tamperedCT := append([]byte(nil), sealed...)
+	flipPos := HeaderSize
+	if len(tamperedCT) > HeaderSize {
+		flipPos = HeaderSize + int(suiteSel)%(len(tamperedCT)-HeaderSize)
+	}
+	tamperedCT[flipPos] ^= 0x01
+	if _, _, _, err := receiver.OpenFrameAt(nil, tamperedCT, now); err == nil {
+		t.Fatalf("OpenFrameAt accepted tampered ciphertext/tag at byte %d", flipPos)
+	}
+
+	ft, gotPT, gotCtr, err := receiver.OpenFrameAt(nil, sealed, now)
+	if err != nil {
+		t.Fatalf("OpenFrameAt(valid) failed: %v", err)
+	}
+	if ft != FrameData || gotCtr != ctr || !bytes.Equal(gotPT, pt) {
+		t.Fatalf("OpenFrameAt mismatch: ft=%v ctr=%d ptLen=%d", ft, gotCtr, len(gotPT))
+	}
+	if _, _, _, err := receiver.OpenFrameAt(nil, sealed, now); err != ErrReplayDetected {
+		t.Fatalf("replayed frame err = %v, want ErrReplayDetected", err)
+	}
+}
+
+func fuzzReplayWindowOracle(t *testing.T, replayOps []byte) {
+	t.Helper()
+	var win ReplayWindow
+	seen := make(map[uint64]bool)
+	initialized := false
+	var highest uint64
+
+	const maxOps = 128
+	for i, ops := 0, 0; i+1 < len(replayOps) && ops < maxOps; i, ops = i+2, ops+1 {
+		seq := nextFuzzReplaySeq(replayOps[i]&0x07, uint64(replayOps[i+1]), highest)
+		want := !initialized || seq > highest || (highest-seq < ReplayWindowSize && !seen[seq])
+		if got := win.Check(seq); got != want {
+			t.Fatalf("ReplayWindow.Check(%d) = %v, want %v (init=%v highest=%d)", seq, got, want, initialized, highest)
+		}
+		if got2 := win.Check(seq); got2 != want {
+			t.Fatalf("ReplayWindow.Check(%d) mutated state", seq)
+		}
+		if got := win.Accept(seq); got != want {
+			t.Fatalf("ReplayWindow.Accept(%d) = %v, want %v (init=%v highest=%d)", seq, got, want, initialized, highest)
+		}
+		if !want {
+			continue
+		}
+		if !initialized || seq > highest {
+			highest = seq
+		}
+		initialized = true
+		seen[seq] = true
+		if win.Check(seq) || win.Accept(seq) {
+			t.Fatalf("ReplayWindow accepted duplicate seq %d", seq)
+		}
+	}
+}
+
+func satAddUint64(a, b uint64) uint64 {
+	if a <= math.MaxUint64-b {
+		return a + b
+	}
+	return math.MaxUint64
+}
+
+func satSubUint64(a, b uint64) uint64 {
+	if a >= b {
+		return a - b
+	}
+	return 0
+}
+
+func nextFuzzReplaySeq(mode byte, arg, highest uint64) uint64 {
+	switch mode {
+	case 0:
+		return satAddUint64(highest, arg)
+	case 1:
+		return satSubUint64(highest, arg*8)
+	case 2:
+		return satSubUint64(highest, ReplayWindowSize-1)
+	case 3:
+		return satSubUint64(highest, uint64(ReplayWindowSize)+arg)
+	case 4:
+		return satAddUint64(highest, uint64(ReplayWindowSize)+arg*16)
+	case 5:
+		return arg
+	case 6:
+		return highest
+	default:
+		if arg&1 == 0 {
+			return 0
+		}
+		if highest >= 2048 {
+			return highest - 2048
+		}
+		return highest + 2048
+	}
 }

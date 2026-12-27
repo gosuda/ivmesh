@@ -131,63 +131,84 @@ spec:
 	}
 
 	f.Fuzz(func(t *testing.T, raw []byte) {
-		// 1. Header detection must never panic.
 		_, _, _ = config.DetectResourceHeader(raw)
-
-		// 2. Daemon/NodeConfig load, validate, round-trip, and unknown-field rejection.
-		if nc, err := config.LoadNodeConfig(raw); err == nil {
-			if err := config.ValidateNodeConfig(nc); err != nil {
-				t.Fatalf("LoadNodeConfig succeeded but ValidateNodeConfig failed: %v", err)
-			}
-			if marshaled, err := config.MarshalYAML(nc); err == nil {
-				if _, err := config.LoadNodeConfig(marshaled); err != nil {
-					t.Fatalf("NodeConfig MarshalYAML round-trip failed: %v", err)
-				}
-				if mutated, ok := injectUnknownField(marshaled); ok {
-					if err := config.LoadYAML(mutated, &v1alpha1.NodeConfig{}); err == nil {
-						t.Fatalf("LoadYAML accepted NodeConfig with unknown field")
-					}
-				}
-			}
-		}
-
-		// 3. ControlServerConfig load, validate, round-trip, and unknown-field rejection.
-		if ctrl, err := config.LoadControlServerConfig(raw); err == nil {
-			if err := config.ValidateControlServerConfig(ctrl); err != nil {
-				t.Fatalf("LoadControlServerConfig succeeded but ValidateControlServerConfig failed: %v", err)
-			}
-			if marshaled, err := config.MarshalYAML(ctrl); err == nil {
-				if _, err := config.LoadControlServerConfig(marshaled); err != nil {
-					t.Fatalf("ControlServerConfig MarshalYAML round-trip failed: %v", err)
-				}
-				if mutated, ok := injectUnknownField(marshaled); ok {
-					if err := config.LoadYAML(mutated, &v1alpha1.ControlServerConfig{}); err == nil {
-						t.Fatalf("LoadYAML accepted ControlServerConfig with unknown field")
-					}
-				}
-			}
-		}
-
-		// 4. MeshProfile and MeshPolicy load + validate must never panic.
-		if prof, err := config.LoadMeshProfile(raw); err == nil {
-			if err := config.ValidateMeshProfile(prof); err != nil {
-				t.Fatalf("LoadMeshProfile succeeded but ValidateMeshProfile failed: %v", err)
-			}
-		}
-		if pol, err := config.LoadMeshPolicy(raw); err == nil {
-			if err := config.ValidateMeshPolicy(pol); err != nil {
-				t.Fatalf("LoadMeshPolicy succeeded but ValidateMeshPolicy failed: %v", err)
-			}
-		}
-
-		// 5. Direct strict LoadYAML check with unknown field injection.
-		if mutated, ok := injectUnknownField(raw); ok {
-			if err := config.LoadYAML(mutated, &v1alpha1.NodeConfig{}); err == nil {
-				t.Fatalf("LoadYAML accepted NodeConfig with injected unknown field")
-			}
-			if err := config.LoadYAML(mutated, &v1alpha1.ControlServerConfig{}); err == nil {
-				t.Fatalf("LoadYAML accepted ControlServerConfig with injected unknown field")
-			}
-		}
+		fuzzCheckNodeConfig(t, raw)
+		fuzzCheckControlServerConfig(t, raw)
+		fuzzCheckMeshResources(t, raw)
+		fuzzCheckInjectedUnknownFields(t, raw)
 	})
+}
+
+func fuzzCheckNodeConfig(t *testing.T, raw []byte) {
+	t.Helper()
+	nc, err := config.LoadNodeConfig(raw)
+	if err != nil {
+		return
+	}
+	if err := config.ValidateNodeConfig(nc); err != nil {
+		t.Fatalf("LoadNodeConfig succeeded but ValidateNodeConfig failed: %v", err)
+	}
+	marshaled, err := config.MarshalYAML(nc)
+	if err != nil {
+		return
+	}
+	if _, err := config.LoadNodeConfig(marshaled); err != nil {
+		t.Fatalf("NodeConfig MarshalYAML round-trip failed: %v", err)
+	}
+	if mutated, ok := injectUnknownField(marshaled); ok {
+		if err := config.LoadYAML(mutated, &v1alpha1.NodeConfig{}); err == nil {
+			t.Fatalf("LoadYAML accepted NodeConfig with unknown field")
+		}
+	}
+}
+
+func fuzzCheckControlServerConfig(t *testing.T, raw []byte) {
+	t.Helper()
+	ctrl, err := config.LoadControlServerConfig(raw)
+	if err != nil {
+		return
+	}
+	if err := config.ValidateControlServerConfig(ctrl); err != nil {
+		t.Fatalf("LoadControlServerConfig succeeded but ValidateControlServerConfig failed: %v", err)
+	}
+	marshaled, err := config.MarshalYAML(ctrl)
+	if err != nil {
+		return
+	}
+	if _, err := config.LoadControlServerConfig(marshaled); err != nil {
+		t.Fatalf("ControlServerConfig MarshalYAML round-trip failed: %v", err)
+	}
+	if mutated, ok := injectUnknownField(marshaled); ok {
+		if err := config.LoadYAML(mutated, &v1alpha1.ControlServerConfig{}); err == nil {
+			t.Fatalf("LoadYAML accepted ControlServerConfig with unknown field")
+		}
+	}
+}
+
+func fuzzCheckMeshResources(t *testing.T, raw []byte) {
+	t.Helper()
+	if prof, err := config.LoadMeshProfile(raw); err == nil {
+		if err := config.ValidateMeshProfile(prof); err != nil {
+			t.Fatalf("LoadMeshProfile succeeded but ValidateMeshProfile failed: %v", err)
+		}
+	}
+	if pol, err := config.LoadMeshPolicy(raw); err == nil {
+		if err := config.ValidateMeshPolicy(pol); err != nil {
+			t.Fatalf("LoadMeshPolicy succeeded but ValidateMeshPolicy failed: %v", err)
+		}
+	}
+}
+
+func fuzzCheckInjectedUnknownFields(t *testing.T, raw []byte) {
+	t.Helper()
+	mutated, ok := injectUnknownField(raw)
+	if !ok {
+		return
+	}
+	if err := config.LoadYAML(mutated, &v1alpha1.NodeConfig{}); err == nil {
+		t.Fatalf("LoadYAML accepted NodeConfig with injected unknown field")
+	}
+	if err := config.LoadYAML(mutated, &v1alpha1.ControlServerConfig{}); err == nil {
+		t.Fatalf("LoadYAML accepted ControlServerConfig with injected unknown field")
+	}
 }
