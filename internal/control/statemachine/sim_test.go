@@ -270,11 +270,11 @@ func simCreateMeshAndVerifyPolicy(t *testing.T, env *simTestEnv) ([][]byte, [][]
 	waitForOp(t, env.cluster, env.machines, cr.ClusterOp)
 
 	meta := env.machines[0].MeshMeta("ops")
-	if meta == nil || meta.SealedPolicy == nil {
-		t.Fatal("expected MeshMeta and SealedPolicy after CreateMesh")
+	if meta == nil || len(meta.UnsealedSpecs) == 0 {
+		t.Fatal("expected MeshMeta and unsealed InitialPolicy spec after CreateMesh")
 	}
 	var pb v1alpha1.PolicyEpochBody
-	if err := pb.UnmarshalVT(meta.SealedPolicy.BodyBytes); err != nil {
+	if err := pb.UnmarshalVT(meta.UnsealedSpecs[0].BodyBytes); err != nil {
 		t.Fatalf("unmarshal policy: %v", err)
 	}
 	if len(pb.Policy.Assertions) != 0 {
@@ -382,16 +382,22 @@ func simVerifyQuorumCertSigning(
 		t.Fatalf("expected unsealed Phase-1 commit, got %+v", specRep.Results[0])
 	}
 	waitForOp(t, env.cluster, env.machines, specRep.ClusterOp)
-	pending := env.machines[0].UnsealedSpecs()
-	if len(pending) != 1 {
-		t.Fatalf("expected 1 unsealed spec, got %d", len(pending))
+	var certPending *v1alpha1.UnsealedSpec
+	for _, p := range env.machines[0].UnsealedSpecs() {
+		if p.Spec.Kind == v1alpha1.SignatureTargetKind_SIGNATURE_TARGET_KIND_NODE_CERT {
+			certPending = p.Spec
+			break
+		}
+	}
+	if certPending == nil {
+		t.Fatal("expected 1 unsealed NODE_CERT spec")
 	}
 	s := sign.Default()
-	sig0, err := s.Sign(rand.Reader, replicaPrivs[0], pending[0].Spec.DigestSha512)
+	sig0, err := s.Sign(rand.Reader, replicaPrivs[0], certPending.DigestSha512)
 	if err != nil {
 		t.Fatalf("Sign 0: %v", err)
 	}
-	sig1, err := s.Sign(rand.Reader, replicaPrivs[1], pending[0].Spec.DigestSha512)
+	sig1, err := s.Sign(rand.Reader, replicaPrivs[1], certPending.DigestSha512)
 	if err != nil {
 		t.Fatalf("Sign 1: %v", err)
 	}
@@ -399,7 +405,7 @@ func simVerifyQuorumCertSigning(
 		Kind:                v1alpha1.SignatureTargetKind_SIGNATURE_TARGET_KIND_NODE_CERT,
 		TargetId:            makeTestNodeID(1),
 		TargetEpochOrSerial: 1,
-		DigestSha512:        pending[0].Spec.DigestSha512,
+		DigestSha512:        certPending.DigestSha512,
 		Signature:           &v1alpha1.QuorumSignature{SignerReplicaId: replicaIDs[0], SignSuiteId: uint32(s.ID()), Signature: sig0},
 	}
 	vote1Rep := mustDecodeReply(t, submitAndWait(t, env.cluster, env.client, env.ev, OpControlBatch, mustBatch(t, false, &v1alpha1.ControlCommand{
@@ -422,7 +428,7 @@ func simVerifyQuorumCertSigning(
 						Kind:                v1alpha1.SignatureTargetKind_SIGNATURE_TARGET_KIND_NODE_CERT,
 						TargetId:            makeTestNodeID(1),
 						TargetEpochOrSerial: 1,
-						DigestSha512:        pending[0].Spec.DigestSha512,
+						DigestSha512:        certPending.DigestSha512,
 						Signature:           &v1alpha1.QuorumSignature{SignerReplicaId: replicaIDs[1], SignSuiteId: uint32(s.ID()), Signature: sig1},
 					},
 				},

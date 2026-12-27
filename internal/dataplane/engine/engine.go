@@ -65,6 +65,14 @@ type EngineConfig struct {
 	// Device before peer routing (e.g., for in-process MagicDNS responders).
 	// Return true if the packet was consumed.
 	OutboundInterceptor func(pkt []byte, info l3.PacketInfo) bool
+
+	// Optional externally owned IVNP Router and Destination (e.g., started during
+	// Phase B control-plane enrollment). When provided, Engine attaches its
+	// sockets, PeerAdmission allowlist, and PathChangeSwap callback without
+	// owning or closing Router/Destination in Engine.Close().
+	Router         *ivnp.Router
+	Destination    *ivnp.Destination
+	PathChangeSwap *atomic.Pointer[func(ivnp.PeerRouteInfo)]
 }
 
 // PeerStats exposes per-peer data-plane counters and path state.
@@ -292,18 +300,25 @@ type pingWaiter struct {
 
 // Engine is the complete single-mesh ivmesh data-plane engine.
 type Engine struct {
-	cfg       EngineConfig
-	logger    *slog.Logger
-	tunMTU    int
-	budgetCfg l3.PathBudgetConfig
-	dev       device.PacketDevice
-	router    *ivnp.Router
-	dest      *ivnp.Destination
-	ctrlLn    net.Listener
-	inboundPC *ivnp.PacketConn
-	shards    []*outboundShard
-	cryptoRtr *cryptokey.Router
-	connTrack *acl.ConnTrack
+	cfg            EngineConfig
+	logger         *slog.Logger
+	tunMTU         int
+	budgetCfg      l3.PathBudgetConfig
+	dev            device.PacketDevice
+	router         *ivnp.Router
+	dest           *ivnp.Destination
+	ownsIVNP       bool
+	pathChangeSwap *atomic.Pointer[func(ivnp.PeerRouteInfo)]
+	ctrlLn         net.Listener
+	inboundPC      *ivnp.PacketConn
+	shards         []*outboundShard
+	cryptoRtr      *cryptokey.Router
+	connTrack      *acl.ConnTrack
+
+	localCertPtr   atomic.Pointer[cert.NodeCert]
+	trustBundlePtr atomic.Pointer[cert.ReplicaTrustBundle]
+	closeMu        sync.RWMutex
+	closing        bool
 
 	policyMu    sync.Mutex
 	policyEpoch uint64
@@ -378,6 +393,9 @@ func validateEngineConfig(cfg EngineConfig) error {
 	if cfg.Device == nil {
 		return errors.New("engine: nil PacketDevice")
 	}
+	if (cfg.Router == nil) != (cfg.Destination == nil) {
+		return errors.New("engine: Router and Destination must both be provided or both be nil")
+	}
 	if cfg.Handshake.LocalCert == nil || len(cfg.Handshake.LocalPrivKey) == 0 {
 		return errors.New("engine: LocalCert and LocalPrivKey are required")
 	}
@@ -441,6 +459,8 @@ func newBaseEngine(ctx context.Context, cfg EngineConfig, logger *slog.Logger, t
 		tunMTU:               tunMTU,
 		budgetCfg:            l3.PathBudgetConfig{VQUICEnabled: cfg.IVNP.vquicEnabled(), TUNMTU: tunMTU},
 		dev:                  cfg.Device,
+		ownsIVNP:             cfg.Router == nil && cfg.Destination == nil,
+		pathChangeSwap:       cfg.PathChangeSwap,
 		cryptoRtr:            cryptokey.NewRouter(),
 		connTrack:            acl.NewConnTrack(cfg.ConnTrackMaxEntries),
 		peersByID:            make(map[[16]byte]*peerEntry),
@@ -477,6 +497,8 @@ func newBaseEngine(ctx context.Context, cfg EngineConfig, logger *slog.Logger, t
 	e.routesPtr.Store(&routeTable{epoch: e.routesEpoch, byIP: make(map[netip.Addr]*peerEntry)})
 	emptyRx := make(map[uint32]rxBinding)
 	e.rxSessionsSnap.Store(&emptyRx)
+	e.localCertPtr.Store(cfg.Handshake.LocalCert)
+	e.trustBundlePtr.Store(cfg.Handshake.TrustBundle)
 	if cfg.Handshake.CRL != nil {
 		e.crlPtr.Store(cfg.Handshake.CRL)
 	}
@@ -484,45 +506,94 @@ func newBaseEngine(ctx context.Context, cfg EngineConfig, logger *slog.Logger, t
 }
 
 func (e *Engine) startIVNPAndSockets(ctx context.Context, ivnpOpts IVNPOptions) error {
-	routerCfg, err := BuildIVNPRouterConfig(ivnpOpts)
-	if err != nil {
+	if err := e.initIVNPHandles(ctx, ivnpOpts); err != nil {
 		return err
 	}
-	router, err := ivnp.NewRouter(ctx, routerCfg)
-	if err != nil {
-		return fmt.Errorf("engine: ivnp.NewRouter: %w", err)
-	}
-	e.router = router
-
-	destCfg := BuildIVNPDestinationConfig(ivnpOpts, e.onPeerPathChanged)
-	dest, err := router.NewDestination(ctx, destCfg)
-	if err != nil {
-		_ = router.Close()
-		return fmt.Errorf("engine: ivnp.NewDestination: %w", err)
-	}
-	e.dest = dest
 
 	// Single :1 inbound Protocol 241 PacketConn.
-	inboundPC, err := dest.ListenPacketContext(ctx, IVNPDatagramNetwork, fmt.Sprintf(":%d", IVNPDataPort))
+	inboundPC, err := e.dest.ListenPacketContext(ctx, IVNPDatagramNetwork, fmt.Sprintf(":%d", IVNPDataPort))
 	if err != nil {
-		_ = router.Close()
+		e.cleanupStartFailure()
 		return fmt.Errorf("engine: listen inbound packet :1: %w", err)
 	}
 	e.inboundPC = inboundPC
 
 	// Port-1 reliable stream listener for Cat-5 handshakes, soft rekeys, and CRL sync.
-	ctrlLn, err := dest.ListenContext(ctx, IVNPNetworkHandle, fmt.Sprintf(":%d", IVNPControlPort))
+	ctrlLn, err := e.dest.ListenContext(ctx, IVNPNetworkHandle, fmt.Sprintf(":%d", IVNPControlPort))
 	if err != nil {
-		_ = router.Close()
+		e.cleanupStartFailure()
 		return fmt.Errorf("engine: listen control stream :1: %w", err)
 	}
 	e.ctrlLn = ctrlLn
 
 	if err := e.initOutboundShards(ctx); err != nil {
-		_ = router.Close()
+		e.cleanupStartFailure()
 		return err
 	}
 	return nil
+}
+
+func (e *Engine) initIVNPHandles(ctx context.Context, ivnpOpts IVNPOptions) error {
+	if e.ownsIVNP {
+		routerCfg, err := BuildIVNPRouterConfig(ivnpOpts)
+		if err != nil {
+			return err
+		}
+		router, err := ivnp.NewRouter(ctx, routerCfg)
+		if err != nil {
+			return fmt.Errorf("engine: ivnp.NewRouter: %w", err)
+		}
+		destCfg := BuildIVNPDestinationConfig(ivnpOpts, e.onPeerPathChanged)
+		dest, err := router.NewDestination(ctx, destCfg)
+		if err != nil {
+			_ = router.Close()
+			return fmt.Errorf("engine: ivnp.NewDestination: %w", err)
+		}
+		e.router = router
+		e.dest = dest
+		return nil
+	}
+
+	e.router = e.cfg.Router
+	e.dest = e.cfg.Destination
+	if e.pathChangeSwap != nil {
+		cb := e.onPeerPathChanged
+		e.pathChangeSwap.Store(&cb)
+	}
+	e.peersMu.RLock()
+	admFn := e.buildPeerAdmissionFuncLocked()
+	e.peersMu.RUnlock()
+	if err := e.router.UpdatePeerAdmission(IVNPNetworkHandle, admFn); err != nil {
+		if e.pathChangeSwap != nil {
+			e.pathChangeSwap.Store(nil)
+		}
+		return fmt.Errorf("engine: UpdatePeerAdmission on injected router: %w", err)
+	}
+	return nil
+}
+
+func (e *Engine) cleanupStartFailure() {
+	if e.ctrlLn != nil {
+		_ = e.ctrlLn.Close()
+		e.ctrlLn = nil
+	}
+	if e.inboundPC != nil {
+		_ = e.inboundPC.Close()
+		e.inboundPC = nil
+	}
+	for _, sh := range e.shards {
+		if sh != nil && sh.conn != nil {
+			_ = sh.conn.Close()
+		}
+	}
+	e.shards = nil
+	if e.ownsIVNP && e.router != nil {
+		_ = e.router.Close()
+		e.router = nil
+		e.dest = nil
+	} else if e.pathChangeSwap != nil {
+		e.pathChangeSwap.Store(nil)
+	}
 }
 
 func (e *Engine) initOutboundShards(ctx context.Context) error {
@@ -626,6 +697,10 @@ func (e *Engine) PeerStats(nodeID [16]byte) (PeerStats, bool) {
 	if p == nil {
 		return PeerStats{}, false
 	}
+	return peerStatsFromEntry(p), true
+}
+
+func peerStatsFromEntry(p *peerEntry) PeerStats {
 	p.mu.Lock()
 	hasSess := p.active != nil
 	var epoch uint64
@@ -654,21 +729,40 @@ func (e *Engine) PeerStats(nodeID [16]byte) (PeerStats, bool) {
 		CoDelDrops:    p.egress.CoDelDrops(),
 		StagingDrops:  p.staging.Drops(),
 		Revoked:       revoked,
-	}, true
+	}
+}
+
+func (e *Engine) goWorker(fn func()) bool {
+	e.closeMu.RLock()
+	defer e.closeMu.RUnlock()
+	if e.closing {
+		return false
+	}
+	e.wg.Go(fn)
+	return true
 }
 
 // Close tears down all engine goroutines, wipes all Cat-5 session keys, closes
-// IVNP sockets/destination/router, and closes the PacketDevice.
+// IVNP sockets (and destination/router when owned), and closes the PacketDevice.
 func (e *Engine) Close() error {
 	e.closeOnce.Do(func() {
+		e.closeMu.Lock()
+		e.closing = true
+		e.closeMu.Unlock()
+
 		e.cancel()
+		if e.pathChangeSwap != nil {
+			e.pathChangeSwap.Store(nil)
+		}
 		errs := e.closeSocketsAndDevice()
 		e.abortPeerStreamsAndRekeys()
-		if e.dest != nil {
-			errs = append(errs, e.dest.Close())
-		}
-		if e.router != nil {
-			errs = append(errs, e.router.Close())
+		if e.ownsIVNP {
+			if e.dest != nil {
+				errs = append(errs, e.dest.Close())
+			}
+			if e.router != nil {
+				errs = append(errs, e.router.Close())
+			}
 		}
 		// Wait for all engine goroutines to exit BEFORE the final key-wipe pass
 		// so no in-flight handshake or rekey can install keys after wiping.

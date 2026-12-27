@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"time"
 
@@ -54,6 +55,18 @@ func (e *Engine) UpsertPeer(ctx context.Context, pc PeerConfig) error {
 		e.peersMu.Unlock()
 		return ErrPeerRevoked
 	}
+	if existing, exists := e.peersByID[pc.Cert.NodeID]; exists {
+		prevCert := existing.cert.Load()
+		if prevCert != nil && !sameNodeCert(prevCert, pc.Cert) {
+			tb := e.trustBundlePtr.Load()
+			crl := e.crlPtr.Load()
+			nowUnix := e.nowTime().Unix()
+			if err := cert.VerifyNodeCertRenewal(prevCert, pc.Cert, tb, crl, nowUnix); err != nil {
+				e.peersMu.Unlock()
+				return fmt.Errorf("engine: verify peer cert renewal: %w", err)
+			}
+		}
+	}
 	snap := e.applyPeerUpsertLocked(pc, verified)
 	admissionFn := e.buildPeerAdmissionFuncLocked()
 	e.rebuildRouteTableLocked()
@@ -80,13 +93,43 @@ func (e *Engine) UpsertPeer(ctx context.Context, pc PeerConfig) error {
 	return nil
 }
 
+func sameNodeCert(a, b *cert.NodeCert) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return sameNodeCertMeta(a, b) && sameNodeCertPayload(a, b)
+}
+
+func sameNodeCertMeta(a, b *cert.NodeCert) bool {
+	return a.Serial == b.Serial &&
+		a.KeyEpoch == b.KeyEpoch &&
+		a.MeshID == b.MeshID &&
+		a.NodeID == b.NodeID &&
+		a.NotBefore == b.NotBefore &&
+		a.NotAfter == b.NotAfter &&
+		a.IdentitySuiteID == b.IdentitySuiteID
+}
+
+func sameNodeCertPayload(a, b *cert.NodeCert) bool {
+	return a.IVNPDestHash == b.IVNPDestHash &&
+		a.MeshIPv4 == b.MeshIPv4 &&
+		a.MeshIPv6 == b.MeshIPv6 &&
+		bytes.Equal(a.IdentityPubKey, b.IdentityPubKey) &&
+		slices.Equal(a.Tags, b.Tags) &&
+		bytes.Equal(a.RawProtoBody(), b.RawProtoBody())
+}
+
 func (e *Engine) verifyPeerConfig(pc PeerConfig) (verifiedPeerConfig, error) {
 	if pc.Cert == nil {
 		return verifiedPeerConfig{}, errors.New("engine: nil peer cert")
 	}
 	nowUnix := e.nowTime().Unix()
 	crl := e.crlPtr.Load()
-	if err := cert.VerifyNodeCert(pc.Cert, e.cfg.Handshake.TrustBundle, crl, nowUnix); err != nil {
+	tb := e.trustBundlePtr.Load()
+	if err := cert.VerifyNodeCert(pc.Cert, tb, crl, nowUnix); err != nil {
 		return verifiedPeerConfig{}, fmt.Errorf("engine: verify peer cert: %w", err)
 	}
 	view, err := cryptokey.PeerCertViewFromCert(pc.Cert)
@@ -295,7 +338,7 @@ func (e *Engine) ApplyCRL(newCRL *cert.CRL) error {
 	if newCRL == nil {
 		return errors.New("engine: nil CRL")
 	}
-	if err := cert.VerifyCRL(newCRL, e.cfg.Handshake.TrustBundle, e.nowTime().Unix()); err != nil {
+	if err := cert.VerifyCRL(newCRL, e.trustBundlePtr.Load(), e.nowTime().Unix()); err != nil {
 		return err
 	}
 	if cur := e.crlPtr.Load(); cur != nil && newCRL.CRLEpoch < cur.CRLEpoch {
@@ -433,7 +476,7 @@ func (e *Engine) NotifyNetworkChange(ctx context.Context, kind ivnp.NetworkChang
 		if hadSession {
 			p.dialLimiter.Reset()
 			peer := p
-			e.wg.Go(func() { e.reopenPeerControlStream(peer) })
+			e.goWorker(func() { e.reopenPeerControlStream(peer) })
 		}
 	}
 	return nil
@@ -464,7 +507,9 @@ func (e *Engine) reopenPeerControlStream(peer *peerEntry) {
 			_ = s.Close()
 		}
 	}
-	e.wg.Go(func() { e.serveControlStream(conn, peer) })
+	if !e.goWorker(func() { e.serveControlStream(conn, peer) }) {
+		_ = conn.Close()
+	}
 }
 
 // InitiateHandshake explicitly triggers an outbound Cat-5 handshake with peer

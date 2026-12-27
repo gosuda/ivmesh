@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -18,15 +20,21 @@ import (
 	"sync/atomic"
 	"time"
 
-	"google.golang.org/protobuf/proto"
+	"gosuda.org/ivnp"
 
 	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
 	"gosuda.org/ivmesh/internal/config"
+	ctrlclient "gosuda.org/ivmesh/internal/control/client"
+	"gosuda.org/ivmesh/internal/crypto/cert"
+	"gosuda.org/ivmesh/internal/crypto/keystore"
+	"gosuda.org/ivmesh/internal/dataplane/device"
+	"gosuda.org/ivmesh/internal/dataplane/engine"
 	"gosuda.org/ivmesh/internal/localapi"
 	"gosuda.org/ivmesh/internal/overlay/dns"
 	"gosuda.org/ivmesh/internal/overlay/interop"
 	"gosuda.org/ivmesh/internal/overlay/ipam"
 	"gosuda.org/ivmesh/internal/overlay/multimesh"
+	"gosuda.org/ivmesh/internal/overlay/osnet"
 	"gosuda.org/ivmesh/internal/overlay/routing"
 )
 
@@ -39,19 +47,57 @@ const (
 type meshRuntime struct {
 	name             string
 	meshID           string
-	tunName          string
 	tunMTU           uint32
 	kemSuiteID       uint32
 	classicalAllowed bool
-	selfIPv4         netip.Addr
-	selfIPv6         netip.Addr
-	up               bool
-	activeExitNode   string
+	outboundOnly     bool
+	configuredExit   string
 	pool             *ipam.Pool
-	dns              *dns.Responder
 	lpm              *routing.LPMTable[string]
 	failover         *routing.SubnetRouterSelector
 	profile          *v1alpha1.MeshProfileSpec
+
+	// opMu serializes mesh lifecycle transitions (Up/Down/Shutdown) without
+	// holding Daemon.mu across network, osnet, or engine I/O.
+	opMu sync.Mutex
+
+	// stateMu protects fast snapshot fields read by Status, /metrics, Ping, and Netcheck,
+	// including live eng and ivnpDest handles.
+	stateMu          sync.RWMutex
+	tunName          string
+	selfIPv4         netip.Addr
+	selfIPv6         netip.Addr
+	selfNodeID       [cert.NodeIDSize]byte
+	ivnpDestB32      string
+	rootEpoch        uint64
+	policyEpoch      uint64
+	crlEpoch         uint64
+	up               bool
+	controlConnected bool
+	acceptDNS        bool
+	desiredExitNode  string
+	activeExitNode   string
+	activeExitNodeID [cert.NodeIDSize]byte
+	dns              *dns.Responder
+	peerMeta         map[[cert.NodeIDSize]byte]peerDirectoryEntry
+	eng              *engine.Engine
+	ivnpDest         *ivnp.Destination
+
+	// Connected-Mode lifecycle handles (owned exclusively under opMu).
+	identity        *meshIdentity
+	sockCtrlPtr     atomic.Pointer[routing.SocketControlConfig]
+	pathSwap        atomic.Pointer[func(ivnp.PeerRouteInfo)]
+	exitRoutesReady atomic.Bool
+	ivnpRouter      *ivnp.Router
+	ctrlClient      *ctrlclient.Client
+	dev             device.PacketDevice
+	netstackDev     *device.NetstackDevice
+	dnsInt          *dns.AsyncPacketInterceptor
+	pskCache        *pskCache
+	runCtx          context.Context
+	runCancel       context.CancelFunc
+	runWG           sync.WaitGroup
+	epSeq           atomic.Uint64
 }
 
 type pairSession struct {
@@ -69,6 +115,9 @@ type Daemon struct {
 	cfg          *v1alpha1.NodeConfig
 	logger       *slog.Logger
 	mm           *multimesh.Manager
+	ks           keystore.KeyStore
+	closeKS      func() error
+	osnetCfg     osnet.Configurator
 	authPolicy   *localapi.AuthPolicy
 	hostRoutesFn func() ([]ipam.RouteEntry, error)
 	nowFn        func() time.Time
@@ -117,10 +166,27 @@ func newDaemonWithDeps(
 		nowFn = time.Now
 	}
 
+	ks, closeKS, err := openDaemonKeyStore(cfg.Spec)
+	if err != nil {
+		return nil, err
+	}
+	var osnetCfg osnet.Configurator
+	if cfg.Spec.UserspaceMode {
+		osnetCfg = osnet.NewNoopConfigurator()
+	} else {
+		osnetCfg = osnet.New(osnet.Options{
+			StateDir: cfg.Spec.StateDir,
+			Logger:   logger,
+		})
+	}
+
 	d := &Daemon{
 		cfg:          cfg,
 		logger:       logger,
 		mm:           multimesh.NewManager("tailscale0", "wt0"),
+		ks:           ks,
+		closeKS:      closeKS,
+		osnetCfg:     osnetCfg,
 		meshes:       make(map[string]*meshRuntime),
 		pairSessions: make(map[string]*pairSession),
 		hostRoutesFn: hostRoutesFn,
@@ -134,6 +200,7 @@ func newDaemonWithDeps(
 
 	for i, mount := range cfg.Spec.Meshes {
 		if err := d.mountMeshLocked(i, mount); err != nil {
+			_ = closeKS()
 			return nil, err
 		}
 	}
@@ -164,7 +231,7 @@ func extractMeshRootCAPubKey(prof *v1alpha1.MeshProfileSpec) ([]byte, error) {
 		return nil, nil
 	}
 	var body v1alpha1.ReplicaTrustBundleBody
-	if err := proto.Unmarshal(prof.TrustBundle.BodyBytes, &body); err != nil {
+	if err := body.UnmarshalVT(prof.TrustBundle.BodyBytes); err != nil {
 		return nil, fmt.Errorf("ivmeshd: decode trustBundle body: %w", err)
 	}
 	if len(body.RootPublicKey) == 0 {
@@ -297,6 +364,7 @@ func newMeshRuntime(mount *v1alpha1.MeshMount, meshID, tunName string, prof *v1a
 	if mtu == 0 {
 		mtu = v1alpha1.DefaultTUNMTU
 	}
+	connectedCapable := hasVotingTrustBundle(prof)
 	rt := &meshRuntime{
 		name:             mount.Name,
 		meshID:           meshID,
@@ -304,20 +372,31 @@ func newMeshRuntime(mount *v1alpha1.MeshMount, meshID, tunName string, prof *v1a
 		tunMTU:           mtu,
 		kemSuiteID:       prof.KemSuiteId,
 		classicalAllowed: prof.AllowClassicalDowngrade,
+		outboundOnly:     mount.OutboundOnly,
+		configuredExit:   strings.TrimSpace(mount.ExitNode),
+		acceptDNS:        mount.AcceptDns || prof.Dns != nil,
 		selfIPv4:         selfAlloc.IPv4,
 		selfIPv6:         selfAlloc.IPv6,
-		up:               true,
-		activeExitNode:   mount.ExitNode,
-		pool:             pool,
+		up:               !connectedCapable,
+		controlConnected: !connectedCapable,
+		activeExitNode: func() string {
+			if connectedCapable {
+				return ""
+			}
+			return mount.ExitNode
+		}(),
+		pool: pool,
 		dns: dns.NewResponder(dns.Config{
 			MeshSlug:     mount.Name,
 			DomainSuffix: dnsDomainSuffix(prof.Dns),
 			ServiceIPv4:  pool.ServiceIPv4(),
 			ServiceIPv6:  pool.ServiceIPv6(),
+			IPv4Only:     prof.StrictCamouflage || !prof.Ipv6Enabled,
 		}),
 		lpm:      routing.NewLPMTable[string](),
 		failover: routing.NewSubnetRouterSelector(),
 		profile:  prof,
+		peerMeta: make(map[[cert.NodeIDSize]byte]peerDirectoryEntry),
 	}
 	if selfAlloc.IPv4.IsValid() {
 		rt.lpm.Insert(netip.PrefixFrom(selfAlloc.IPv4, 32), "self")
@@ -453,32 +532,79 @@ func (d *Daemon) MetricsAddr() string {
 	return d.metricsLn.Addr().String()
 }
 
-// Shutdown stops LocalAPI and metrics listeners.
+// Shutdown stops LocalAPI and metrics listeners first, then performs strict
+// reverse teardown across all connected meshes, OSNet rollback, and KeyStore close.
 func (d *Daemon) Shutdown(ctx context.Context) error {
 	var firstErr error
-	if d.ipcServer != nil {
-		if err := d.ipcServer.Shutdown(ctx); err != nil {
+	recordErr := func(err error) {
+		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
+
+	if d.ipcServer != nil {
+		recordErr(d.ipcServer.Shutdown(ctx))
+	}
 	if d.metricsServer != nil {
-		if err := d.metricsServer.Shutdown(ctx); err != nil && firstErr == nil {
-			firstErr = err
-		}
+		recordErr(d.metricsServer.Shutdown(ctx))
+	}
+
+	d.mu.RLock()
+	meshes := make([]*meshRuntime, 0, len(d.meshes))
+	for _, m := range d.meshes {
+		meshes = append(meshes, m)
+	}
+	d.mu.RUnlock()
+
+	for _, m := range meshes {
+		m.opMu.Lock()
+		d.deactivateConnectedMeshLocked(ctx, m)
+		m.opMu.Unlock()
+	}
+	if d.osnetCfg != nil {
+		recordErr(d.osnetCfg.Close(ctx))
+	}
+	if d.closeKS != nil {
+		recordErr(d.closeKS())
 	}
 	return firstErr
 }
 
 func (d *Daemon) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	d.mu.RLock()
-	meshCount := len(d.meshes)
-	upCount := 0
+	meshes := make([]*meshRuntime, 0, len(d.meshes))
 	for _, m := range d.meshes {
-		if m.up {
-			upCount++
-		}
+		meshes = append(meshes, m)
 	}
 	d.mu.RUnlock()
+
+	meshCount := len(meshes)
+	upCount := 0
+	var totalPeers, activeSessions int
+	var hsOK, rekeysOK, aclDrops, authDrops, spoofDrops uint64
+	for _, m := range meshes {
+		m.stateMu.RLock()
+		isUp := m.up
+		eng := m.eng
+		m.stateMu.RUnlock()
+		if isUp {
+			upCount++
+		}
+		if eng != nil {
+			st := eng.Stats()
+			hsOK += st.HandshakesOK
+			rekeysOK += st.RekeysOK
+			aclDrops += st.ACLDrops
+			authDrops += st.AuthDrops
+			spoofDrops += st.SpoofDrops
+			for _, ps := range eng.ListPeerStats() {
+				totalPeers++
+				if ps.HasSession && !ps.Revoked {
+					activeSessions++
+				}
+			}
+		}
+	}
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	fmt.Fprintf(w, "# HELP ivmesh_meshes_mounted Number of mounted meshes\n")
@@ -487,6 +613,20 @@ func (d *Daemon) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(w, "# TYPE ivmesh_meshes_up gauge\nivmesh_meshes_up %d\n", upCount)
 	fmt.Fprintf(w, "# HELP ivmesh_localapi_requests_total Total LocalAPI RPC calls\n")
 	fmt.Fprintf(w, "# TYPE ivmesh_localapi_requests_total counter\nivmesh_localapi_requests_total %d\n", d.reqCounter.Load())
+	fmt.Fprintf(w, "# HELP ivmesh_peers_total Total registered mesh peers\n")
+	fmt.Fprintf(w, "# TYPE ivmesh_peers_total gauge\nivmesh_peers_total %d\n", totalPeers)
+	fmt.Fprintf(w, "# HELP ivmesh_peers_active_sessions Active Cat-5 peer sessions\n")
+	fmt.Fprintf(w, "# TYPE ivmesh_peers_active_sessions gauge\nivmesh_peers_active_sessions %d\n", activeSessions)
+	fmt.Fprintf(w, "# HELP ivmesh_engine_handshakes_ok_total Successful Cat-5 peer handshakes\n")
+	fmt.Fprintf(w, "# TYPE ivmesh_engine_handshakes_ok_total counter\nivmesh_engine_handshakes_ok_total %d\n", hsOK)
+	fmt.Fprintf(w, "# HELP ivmesh_engine_rekeys_ok_total Successful Cat-5 soft rekeys\n")
+	fmt.Fprintf(w, "# TYPE ivmesh_engine_rekeys_ok_total counter\nivmesh_engine_rekeys_ok_total %d\n", rekeysOK)
+	fmt.Fprintf(w, "# HELP ivmesh_engine_acl_drops_total Data-plane packets dropped by ACL\n")
+	fmt.Fprintf(w, "# TYPE ivmesh_engine_acl_drops_total counter\nivmesh_engine_acl_drops_total %d\n", aclDrops)
+	fmt.Fprintf(w, "# HELP ivmesh_engine_auth_drops_total Data-plane packets dropped by AEAD authentication\n")
+	fmt.Fprintf(w, "# TYPE ivmesh_engine_auth_drops_total counter\nivmesh_engine_auth_drops_total %d\n", authDrops)
+	fmt.Fprintf(w, "# HELP ivmesh_engine_spoof_drops_total Data-plane packets dropped for source IP spoofing\n")
+	fmt.Fprintf(w, "# TYPE ivmesh_engine_spoof_drops_total counter\nivmesh_engine_spoof_drops_total %d\n", spoofDrops)
 }
 
 // localapi.Service implementation.
@@ -536,11 +676,10 @@ func (d *Daemon) prunePairSessionsLocked(now time.Time) {
 func (d *Daemon) Status(ctx context.Context, req *v1alpha1.StatusRequest) (*v1alpha1.StatusResponse, error) {
 	d.reqCounter.Add(1)
 	d.mu.RLock()
-	defer d.mu.RUnlock()
-
 	filter := req.GetMesh()
 	if filter != "" {
 		if err := d.authorizeMesh(ctx, localapi.RoleReadOnly, filter); err != nil {
+			d.mu.RUnlock()
 			return nil, err
 		}
 	}
@@ -555,135 +694,153 @@ func (d *Daemon) Status(ctx context.Context, req *v1alpha1.StatusRequest) (*v1al
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	ordered := make([]*meshRuntime, 0, len(names))
+	for _, name := range names {
+		ordered = append(ordered, d.meshes[name])
+	}
+	d.mu.RUnlock()
 
 	resp := &v1alpha1.StatusResponse{
 		DaemonVersion: daemonVersion,
 		UserspaceMode: d.cfg.Spec.UserspaceMode,
 	}
-	for _, name := range names {
-		m := d.meshes[name]
-		ms := &v1alpha1.MeshStatus{
-			Mesh:                     m.name,
-			MeshId:                   m.meshID,
-			TunName:                  m.tunName,
-			TunMtu:                   m.tunMTU,
-			KemSuiteId:               m.kemSuiteID,
-			ClassicalDowngradeActive: m.classicalAllowed && m.kemSuiteID == uint32(v1alpha1.KEMSuiteP521Classical),
-			ActiveExitNode:           m.activeExitNode,
-			ControlConnected:         m.up,
-		}
-		if m.selfIPv4.IsValid() {
-			ms.SelfIpv4 = m.selfIPv4.String()
-		}
-		if m.selfIPv6.IsValid() {
-			ms.SelfIpv6 = m.selfIPv6.String()
-		}
-		resp.Meshes = append(resp.Meshes, ms)
+	for _, m := range ordered {
+		resp.Meshes = append(resp.Meshes, snapshotMeshStatus(m))
 	}
 	return resp, nil
 }
 
+func snapshotMeshStatus(m *meshRuntime) *v1alpha1.MeshStatus {
+	m.stateMu.RLock()
+	ms := &v1alpha1.MeshStatus{
+		Mesh:                     m.name,
+		MeshId:                   m.meshID,
+		TunName:                  m.tunName,
+		TunMtu:                   m.tunMTU,
+		KemSuiteId:               m.kemSuiteID,
+		ClassicalDowngradeActive: m.classicalAllowed && m.kemSuiteID == uint32(v1alpha1.KEMSuiteP521Classical),
+		RootEpoch:                m.rootEpoch,
+		PolicyEpoch:              m.policyEpoch,
+		CrlEpoch:                 m.crlEpoch,
+		ActiveExitNode:           m.activeExitNode,
+		ControlConnected:         m.controlConnected,
+		IvnpDestB32:              m.ivnpDestB32,
+	}
+	if m.selfNodeID != ([cert.NodeIDSize]byte{}) {
+		ms.SelfNodeId = bytes.Clone(m.selfNodeID[:])
+	}
+	if m.selfIPv4.IsValid() {
+		ms.SelfIpv4 = m.selfIPv4.String()
+	}
+	if m.selfIPv6.IsValid() {
+		ms.SelfIpv6 = m.selfIPv6.String()
+	}
+	eng := m.eng
+	metaSnap := make(map[[cert.NodeIDSize]byte]peerDirectoryEntry, len(m.peerMeta))
+	maps.Copy(metaSnap, m.peerMeta)
+	m.stateMu.RUnlock()
+
+	if eng != nil {
+		statsByID := make(map[[cert.NodeIDSize]byte]engine.PeerStats)
+		for _, ps := range eng.ListPeerStats() {
+			statsByID[ps.NodeID] = ps
+		}
+		peerIDs := make([][cert.NodeIDSize]byte, 0, len(metaSnap))
+		for id := range metaSnap {
+			peerIDs = append(peerIDs, id)
+		}
+		sort.Slice(peerIDs, func(i, j int) bool {
+			return bytes.Compare(peerIDs[i][:], peerIDs[j][:]) < 0
+		})
+		for _, id := range peerIDs {
+			pe := metaSnap[id]
+			ps := statsByID[id]
+			isRelayed := ps.Path.Route.OutboundHops > 0
+			item := &v1alpha1.PeerStatus{
+				NodeId:         bytes.Clone(id[:]),
+				Hostname:       pe.hostname,
+				Tags:           append([]string(nil), pe.tags...),
+				KemSuiteId:     m.kemSuiteID,
+				Direct:         ps.HasSession && !isRelayed,
+				Relayed:        ps.HasSession && isRelayed,
+				SrttMillis:     ps.Path.Route.SRTT.Milliseconds(),
+				EffectiveL3Mtu: uint32(max(0, ps.Path.EffectiveBudget)),
+				RxBytes:        ps.RxBytes,
+				TxBytes:        ps.TxBytes,
+			}
+			if pe.meshIPv4.IsValid() {
+				item.MeshIpv4 = pe.meshIPv4.String()
+			}
+			if pe.meshIPv6.IsValid() {
+				item.MeshIpv6 = pe.meshIPv6.String()
+			}
+			ms.Peers = append(ms.Peers, item)
+		}
+	}
+	return ms
+}
+
 func (d *Daemon) Up(ctx context.Context, req *v1alpha1.UpRequest) (*v1alpha1.UpResponse, error) {
 	d.reqCounter.Add(1)
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
+	d.mu.RLock()
 	m, err := d.resolveMountedMeshLocked(ctx, localapi.RoleAdmin, req.GetMesh())
+	d.mu.RUnlock()
 	if err != nil {
 		return nil, err
 	}
+
+	if hasVotingTrustBundle(m.profile) {
+		return d.activateConnectedMesh(ctx, m, req)
+	}
+
+	// Standalone / offline mode preserves existing LocalAPI behavior.
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
 	if req.GetExitNode() != "" {
 		if err := d.mm.SetExitNode(m.meshID, true); err != nil {
 			return nil, err
 		}
+		m.stateMu.Lock()
 		m.activeExitNode = req.GetExitNode()
+		m.stateMu.Unlock()
 	}
+	m.stateMu.Lock()
 	m.up = true
+	m.controlConnected = true
+	tun := m.tunName
+	m.stateMu.Unlock()
 	return &v1alpha1.UpResponse{
 		Ok:      true,
-		Message: fmt.Sprintf("mesh %s is up (%s)", m.name, m.tunName),
+		Message: fmt.Sprintf("mesh %s is up (%s)", m.name, tun),
 	}, nil
 }
 
 func (d *Daemon) Down(ctx context.Context, req *v1alpha1.DownRequest) (*v1alpha1.DownResponse, error) {
 	d.reqCounter.Add(1)
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
+	d.mu.RLock()
 	m, err := d.resolveMountedMeshLocked(ctx, localapi.RoleAdmin, req.GetMesh())
+	d.mu.RUnlock()
 	if err != nil {
 		return nil, err
 	}
+
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if hasVotingTrustBundle(m.profile) || m.eng != nil || m.ivnpRouter != nil {
+		d.deactivateConnectedMeshLocked(ctx, m)
+		return &v1alpha1.DownResponse{Ok: true}, nil
+	}
+
+	m.stateMu.Lock()
 	m.up = false
-	if m.activeExitNode != "" {
+	m.controlConnected = false
+	hadExit := m.activeExitNode != ""
+	m.activeExitNode = ""
+	m.stateMu.Unlock()
+	if hadExit {
 		_ = d.mm.SetExitNode(m.meshID, false)
-		m.activeExitNode = ""
 	}
 	return &v1alpha1.DownResponse{Ok: true}, nil
-}
-
-func (d *Daemon) Ping(ctx context.Context, req *v1alpha1.PingRequest) (*v1alpha1.PingResponse, error) {
-	d.reqCounter.Add(1)
-	d.mu.RLock()
-	meshName := req.GetMesh()
-	if meshName == "" {
-		meshName = d.firstMeshNameLocked()
-	}
-	d.mu.RUnlock()
-	if err := d.authorizeMesh(ctx, localapi.RoleReadOnly, meshName); err != nil {
-		return nil, err
-	}
-	count := req.GetCount()
-	if count == 0 {
-		count = 3
-	}
-	if count > 20 {
-		count = 20
-	}
-	samples := make([]*v1alpha1.PingSample, 0, count)
-	for i := uint32(1); i <= count; i++ {
-		samples = append(samples, &v1alpha1.PingSample{
-			Seq:       i,
-			RttMicros: 500,
-			Direct:    true,
-		})
-	}
-	return &v1alpha1.PingResponse{
-		TargetIp: req.GetTarget(),
-		Samples:  samples,
-	}, nil
-}
-
-func (d *Daemon) Netcheck(ctx context.Context, req *v1alpha1.NetcheckRequest) (*v1alpha1.NetcheckResponse, error) {
-	d.reqCounter.Add(1)
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-
-	meshName := req.GetMesh()
-	if meshName == "" {
-		meshName = d.firstMeshNameLocked()
-	}
-	if err := d.authorizeMesh(ctx, localapi.RoleReadOnly, meshName); err != nil {
-		return nil, err
-	}
-
-	resp := &v1alpha1.NetcheckResponse{
-		VquicReachable: true,
-		VtlsReachable:  true,
-		Ipv4Reachable:  true,
-		Ipv6Reachable:  false,
-		NatType:        "endpoint-independent",
-	}
-	if m, ok := d.meshes[meshName]; ok && m.profile != nil {
-		for _, ep := range m.profile.ControlEndpoints {
-			resp.ControlEndpoints = append(resp.ControlEndpoints, &v1alpha1.EndpointLatency{
-				Endpoint:  ep,
-				RttMillis: 12,
-				Reachable: true,
-			})
-		}
-	}
-	return resp, nil
 }
 
 func (d *Daemon) Pair(ctx context.Context, req *v1alpha1.PairRequest) (*v1alpha1.PairResponse, error) {

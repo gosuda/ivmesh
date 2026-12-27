@@ -1,6 +1,7 @@
 package handshake
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
@@ -156,12 +157,21 @@ func decodeQuorumSigs(sigs []*v1alpha1.QuorumSignature) ([]cert.QuorumSignature,
 	return out, nil
 }
 
+var (
+	canonicalNodeCertPrefix = []byte("\x00\x00\x00\x13ivmesh-node-cert-v1")
+	canonicalCRLPrefix      = []byte("\x00\x00\x00\x0divmesh-crl-v1")
+)
+
 func encodeSignedNodeCert(nc *cert.NodeCert) *v1alpha1.SignedNodeCert {
 	if nc == nil {
 		return nil
 	}
+	body := nc.RawProtoBody()
+	if len(body) == 0 {
+		body = nc.SigningBytes()
+	}
 	return &v1alpha1.SignedNodeCert{
-		BodyBytes:        nc.SigningBytes(),
+		BodyBytes:        body,
 		QuorumSignatures: encodeQuorumSigs(nc.QuorumSigs),
 	}
 }
@@ -170,24 +180,31 @@ func decodeSignedNodeCert(snc *v1alpha1.SignedNodeCert) (*cert.NodeCert, error) 
 	if snc == nil {
 		return nil, nil
 	}
-	nc, err := cert.UnmarshalNodeCertBody(snc.BodyBytes)
-	if err != nil {
-		return nil, err
+	if bytes.HasPrefix(snc.BodyBytes, canonicalNodeCertPrefix) {
+		nc, err := cert.UnmarshalNodeCertBody(snc.BodyBytes)
+		if err != nil {
+			return nil, err
+		}
+		sigs, err := decodeQuorumSigs(snc.QuorumSignatures)
+		if err != nil {
+			return nil, err
+		}
+		nc.QuorumSigs = sigs
+		return nc, nil
 	}
-	sigs, err := decodeQuorumSigs(snc.QuorumSignatures)
-	if err != nil {
-		return nil, err
-	}
-	nc.QuorumSigs = sigs
-	return nc, nil
+	return cert.NodeCertFromProto(snc)
 }
 
 func encodeSignedCRL(c *cert.CRL) *v1alpha1.SignedCRL {
 	if c == nil {
 		return nil
 	}
+	body := c.RawProtoBody()
+	if len(body) == 0 {
+		body = c.SigningBytes()
+	}
 	return &v1alpha1.SignedCRL{
-		BodyBytes:        c.SigningBytes(),
+		BodyBytes:        body,
 		QuorumSignatures: encodeQuorumSigs(c.QuorumSigs),
 	}
 }
@@ -196,16 +213,19 @@ func decodeSignedCRL(sc *v1alpha1.SignedCRL) (*cert.CRL, error) {
 	if sc == nil {
 		return nil, nil
 	}
-	c, err := cert.UnmarshalCRLBody(sc.BodyBytes)
-	if err != nil {
-		return nil, err
+	if bytes.HasPrefix(sc.BodyBytes, canonicalCRLPrefix) {
+		c, err := cert.UnmarshalCRLBody(sc.BodyBytes)
+		if err != nil {
+			return nil, err
+		}
+		sigs, err := decodeQuorumSigs(sc.QuorumSignatures)
+		if err != nil {
+			return nil, err
+		}
+		c.QuorumSigs = sigs
+		return c, nil
 	}
-	sigs, err := decodeQuorumSigs(sc.QuorumSignatures)
-	if err != nil {
-		return nil, err
-	}
-	c.QuorumSigs = sigs
-	return c, nil
+	return cert.CRLFromProto(sc)
 }
 
 func encodePSKMeta(raw [25]byte) *v1alpha1.PskMeta {

@@ -18,6 +18,8 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+
+	"golang.org/x/crypto/argon2"
 )
 
 const (
@@ -125,6 +127,22 @@ func DeriveSoftwareKEK(id string, passphrase, salt []byte) (*SoftwareKEK, error)
 	if err != nil {
 		return nil, err
 	}
+	defer clear(derived)
+	return NewSoftwareKEK(id, derived)
+}
+
+// DeriveArgon2KEK derives a 32-byte SoftwareKEK from a human passphrase and
+// 32-byte random salt using Argon2id (t=3, m=64 MiB, p=4, keyLen=32).
+func DeriveArgon2KEK(id string, passphrase, salt []byte) (*SoftwareKEK, error) {
+	if len(passphrase) == 0 || len(salt) < 16 {
+		return nil, ErrInvalidKeySize
+	}
+	const (
+		argonTime    uint32 = 3
+		argonMemory  uint32 = 64 * 1024
+		argonThreads uint8  = 4
+	)
+	derived := argon2.IDKey(passphrase, salt, argonTime, argonMemory, argonThreads, kekKeySize)
 	defer clear(derived)
 	return NewSoftwareKEK(id, derived)
 }
@@ -480,6 +498,16 @@ func (f *FileKeyStore) Close() error {
 	for k, v := range f.entries {
 		clear(v)
 		delete(f.entries, k)
+	}
+	return nil
+}
+
+// CloseWithSealer closes the FileKeyStore, wipes all in-memory entries, and
+// closes and zeroes the underlying KEKSealer.
+func (f *FileKeyStore) CloseWithSealer() error {
+	_ = f.Close()
+	if f.sealer != nil {
+		return f.sealer.Close()
 	}
 	return nil
 }

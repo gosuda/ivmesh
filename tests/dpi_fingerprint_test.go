@@ -170,47 +170,7 @@ func newDPIControlFixture(t *testing.T, meshID string) *dpiControlFixture {
 	}
 
 	sigSuite := sign.Default()
-	voting := make([]*v1alpha1.SignedReplicaCert, 3)
-	caPrivs := make([][]byte, 3)
-	caIDs := make([][]byte, 3)
-	for i := range 3 {
-		pub, priv, gerr := sigSuite.GenerateKey(rand.Reader)
-		if gerr != nil {
-			sm.Close()
-			t.Fatalf("replica CA GenerateKey: %v", gerr)
-		}
-		rid := []byte(fmt.Sprintf("dpi-rep-%d", i))
-		cb, merr := (&v1alpha1.ReplicaCertBody{
-			MeshId:        meshID,
-			ReplicaId:     rid,
-			SignSuiteId:   uint32(sigSuite.ID()),
-			PublicKey:     pub,
-			CanSignCa:     true,
-			NotBeforeUnix: 0,
-			NotAfterUnix:  1 << 40,
-			Serial:        uint64(i + 1),
-		}).MarshalVT()
-		if merr != nil {
-			sm.Close()
-			t.Fatalf("MarshalVT ReplicaCertBody: %v", merr)
-		}
-		voting[i] = &v1alpha1.SignedReplicaCert{BodyBytes: cb}
-		caPrivs[i] = priv
-		caIDs[i] = rid
-	}
-	tbBody, err := (&v1alpha1.ReplicaTrustBundleBody{
-		MeshId:                   meshID,
-		RootEpoch:                1,
-		RequiredQuorum:           2,
-		RootSignSuiteId:          uint32(sigSuite.ID()),
-		ActiveVotingReplicaCerts: voting,
-	}).MarshalVT()
-	if err != nil {
-		sm.Close()
-		t.Fatalf("MarshalVT ReplicaTrustBundleBody: %v", err)
-	}
-	trustBundle := &v1alpha1.SignedReplicaTrustBundle{BodyBytes: tbBody}
-
+	trust := newSimControlTrust(t, meshID)
 	pakHashSum := sha512.Sum512([]byte("dpi-probe-enroll-pak"))
 	pakHash := pakHashSum[:]
 	nodePub, nodePriv, err := sigSuite.GenerateKey(rand.Reader)
@@ -218,11 +178,7 @@ func newDPIControlFixture(t *testing.T, meshID string) *dpiControlFixture {
 		sm.Close()
 		t.Fatalf("node GenerateKey: %v", err)
 	}
-	repPub, repPriv, err := sigSuite.GenerateKey(rand.Reader)
-	if err != nil {
-		sm.Close()
-		t.Fatalf("control replica GenerateKey: %v", err)
-	}
+	repPub, repPriv := trust.repPubs[0], trust.repPrivs[0]
 	nodeID := bytes.Repeat([]byte{0x42}, 16)
 
 	initBatch, err := (&v1alpha1.ControlCommandBatch{
@@ -233,7 +189,7 @@ func newDPIControlFixture(t *testing.T, meshID string) *dpiControlFixture {
 				Body: &v1alpha1.ControlCommand_CreateMesh{
 					CreateMesh: &v1alpha1.CreateMeshCmd{
 						Profile:     &v1alpha1.MeshProfileSpec{Ipv4Cidr: "10.241.0.0/16"},
-						TrustBundle: trustBundle,
+						TrustBundle: trust.tb.CloneVT(),
 					},
 				},
 			},
@@ -274,37 +230,7 @@ func newDPIControlFixture(t *testing.T, meshID string) *dpiControlFixture {
 		t.Fatalf("init control batch commit: %v", err)
 	}
 
-	certBody, err := (&v1alpha1.NodeCertBody{
-		MeshId:              meshID,
-		NodeId:              nodeID,
-		IdentitySignSuiteId: uint32(sigSuite.ID()),
-		IdentityPubKey:      nodePub,
-		NotBeforeUnix:       time.Now().Add(-time.Minute).Unix(),
-		NotAfterUnix:        time.Now().Add(time.Hour).Unix(),
-		Serial:              1,
-	}).MarshalVT()
-	if err != nil {
-		sm.Close()
-		t.Fatalf("MarshalVT NodeCertBody: %v", err)
-	}
-	digest := sha512.Sum512(certBody)
-	sigs := make([]*v1alpha1.QuorumSignature, 0, 2)
-	for i := range 2 {
-		sig, serr := sigSuite.Sign(rand.Reader, caPrivs[i], digest[:])
-		if serr != nil {
-			sm.Close()
-			t.Fatalf("sign NodeCert: %v", serr)
-		}
-		sigs = append(sigs, &v1alpha1.QuorumSignature{
-			SignerReplicaId: caIDs[i],
-			SignSuiteId:     uint32(sigSuite.ID()),
-			Signature:       sig,
-		})
-	}
-	nodeCert := &v1alpha1.SignedNodeCert{
-		BodyBytes:        certBody,
-		QuorumSignatures: sigs,
-	}
+	nodeCert := trust.signProtoNodeCert(t, meshID, nodeID, nodePub, 1)
 
 	freshness := statemachine.NewStandbyFreshness(5*time.Second, 64)
 	freshness.ObservePrimaryFrame()
@@ -319,6 +245,7 @@ func newDPIControlFixture(t *testing.T, meshID string) *dpiControlFixture {
 			return replication.ReplicaMetricSnapshot{FaultDetectorLevel: 0}
 		},
 		IsPrimary:          func() bool { return true },
+		ReplicaCert:        trust.repCerts[0],
 		ReplicaSignSuiteID: sigSuite.ID(),
 		ReplicaSignPrivKey: repPriv,
 	})
@@ -385,7 +312,17 @@ func dpiControlHandshake(
 	if _, err := rand.Read(nonce); err != nil {
 		t.Fatalf("rand.Read nonce: %v", err)
 	}
-	cSig, err := s.Sign(rand.Reader, fx.nodePriv, simCtrlClientSignBytes(fx.meshID, nonce, eKP.PubClassical, eKP.PubPQ))
+	authMode := uint32(v1alpha1.ControlAuthMode_CONTROL_AUTH_MODE_NODE)
+	cSig, err := s.Sign(rand.Reader, fx.nodePriv, controlcrypto.HandshakeClientSignBytes(controlcrypto.HandshakeClientSignInput{
+		ProtocolVersion: v1alpha1.ProtocolVersion,
+		AuthMode:        authMode,
+		MeshID:          fx.meshID,
+		KEMSuiteID:      k.ID(),
+		OfferedAEADs:    []uint16{uint16(v1alpha1.AEADSuiteAES256GCM)},
+		ClientNonce:     nonce,
+		EpkC:            eKP.PubClassical,
+		EpkPQ:           eKP.PubPQ,
+	}))
 	if err != nil {
 		t.Fatalf("client Sign: %v", err)
 	}
@@ -416,17 +353,39 @@ func dpiControlHandshake(
 	}
 	var sid [controlcrypto.SessionIDSize]byte
 	copy(sid[:], hsResp.Msg.SessionId)
-	if !s.Verify(fx.repPub, simCtrlReplicaSignBytes(fx.meshID, sid, nonce, hsResp.Msg.CiphertextClassical, hsResp.Msg.CiphertextPq), hsResp.Msg.ReplicaSignature) {
+	var rcBodyBytes []byte
+	if hsResp.Msg.ReplicaCert != nil {
+		rcBodyBytes = hsResp.Msg.ReplicaCert.BodyBytes
+	}
+	repSign := controlcrypto.HandshakeReplicaSignBytes(controlcrypto.HandshakeReplicaSignInput{
+		ProtocolVersion:      v1alpha1.ProtocolVersion,
+		AuthMode:             authMode,
+		MeshID:               fx.meshID,
+		SessionID:            sid,
+		KEMSuiteID:           k.ID(),
+		SelectedAEAD:         uint16(hsResp.Msg.SelectedAead),
+		ClientNonce:          nonce,
+		EpkC:                 eKP.PubClassical,
+		EpkPQ:                eKP.PubPQ,
+		CtC:                  hsResp.Msg.CiphertextClassical,
+		CtPQ:                 hsResp.Msg.CiphertextPq,
+		ReplicaCertBodyBytes: rcBodyBytes,
+		ExpiresAtUnix:        hsResp.Msg.ExpiresAtUnix,
+	})
+	if !s.Verify(fx.repPub, repSign, hsResp.Msg.ReplicaSignature) {
 		t.Fatal("replica signature verification failed over Veil")
 	}
-	ms := simDeriveCtrlMasterSecret(simCtrlSecretInput{
-		meshID:      fx.meshID,
-		sessionID:   sid,
-		kemSuiteID:  k.ID(),
-		aeadSuiteID: uint16(hsResp.Msg.SelectedAead),
-		clientNonce: nonce,
-		ssC:         ssC,
-		ssPQ:        ssPQ,
+	ms := controlcrypto.DeriveMasterSecret(controlcrypto.MasterSecretParams{
+		ProtocolVersion: v1alpha1.ProtocolVersion,
+		AuthMode:        authMode,
+		MeshID:          fx.meshID,
+		SessionID:       sid,
+		KEMSuiteID:      k.ID(),
+		AEADSuiteID:     uint16(hsResp.Msg.SelectedAead),
+		ClientNonce:     nonce,
+		SSClassical:     ssC,
+		SSPQ:            ssPQ,
+		ExpiresAtUnix:   hsResp.Msg.ExpiresAtUnix,
 	})
 	sess, err := controlcrypto.NewSession(sid, uint16(hsResp.Msg.SelectedAead), ms, controlcrypto.AuthModeNode, false)
 	if err != nil {

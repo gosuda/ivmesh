@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/subtle"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -23,15 +24,15 @@ import (
 	"gosuda.org/ivmesh/internal/config"
 	"gosuda.org/ivmesh/internal/control/audit"
 	"gosuda.org/ivmesh/internal/control/server"
-	"gosuda.org/ivmesh/internal/control/statemachine"
 	"gosuda.org/ivmesh/internal/dataplane/engine"
-	"z.gfire.dev/supervsr/replication"
 )
 
 const (
 	adminSecretEnvVar  = "IVMESH_ADMIN_SECRET"
 	adminTLSCertEnvVar = "IVMESH_ADMIN_TLS_CERT"
 	adminTLSKeyEnvVar  = "IVMESH_ADMIN_TLS_KEY"
+	nodeRPCTLSCertEnv  = "IVMESH_NODE_RPC_TLS_CERT"
+	nodeRPCTLSKeyEnv   = "IVMESH_NODE_RPC_TLS_KEY"
 
 	httpReadHeaderTimeout = 10 * time.Second
 	httpReadTimeout       = 30 * time.Second
@@ -40,30 +41,32 @@ const (
 )
 
 type serveOptions struct {
-	adminSecret  []byte
-	adminTLSCert string
-	adminTLSKey  string
-	onIVNPReady  func(b32 string)
+	adminSecret    []byte
+	adminTLSCert   string
+	adminTLSKey    string
+	nodeRPCTLSCert string
+	nodeRPCTLSKey  string
+	bootstrapPath  string
+	onIVNPReady    func(b32 string)
 }
 
 func loadOrCreateIVNPIdentity(stateDir string) (*ivnp.Identity, error) {
 	idPath := filepath.Join(stateDir, "dest.identity")
-	raw, err := os.ReadFile(idPath)
-	if err == nil {
+	if err := checkPrivateFilePerms(idPath); err == nil {
+		raw, rerr := os.ReadFile(idPath)
+		if rerr != nil {
+			return nil, fmt.Errorf("read %s: %w", idPath, rerr)
+		}
 		defer clear(raw)
 		id, impErr := ivnp.ImportIdentity(raw)
 		if impErr != nil {
 			return nil, fmt.Errorf("import %s: %w", idPath, impErr)
 		}
 		return id, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("read %s: %w", idPath, err)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		return nil, fmt.Errorf("mkdir %s: %w", stateDir, err)
-	}
 	id, err := ivnp.GenerateIdentity()
 	if err != nil {
 		return nil, fmt.Errorf("generate identity: %w", err)
@@ -74,43 +77,10 @@ func loadOrCreateIVNPIdentity(stateDir string) (*ivnp.Identity, error) {
 		return nil, fmt.Errorf("export identity: %w", err)
 	}
 	defer clear(exported)
-
-	tmp, err := os.CreateTemp(stateDir, "dest.identity.*.tmp")
-	if err != nil {
+	if err := writeFileAtomic0600(idPath, exported); err != nil {
 		id.ReleaseSensitive()
-		return nil, fmt.Errorf("create temp identity file: %w", err)
+		return nil, err
 	}
-	tmpPath := tmp.Name()
-	cleanupTmp := true
-	defer func() {
-		if cleanupTmp {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		id.ReleaseSensitive()
-		return nil, fmt.Errorf("chmod temp identity file: %w", err)
-	}
-	if _, err := tmp.Write(exported); err != nil {
-		_ = tmp.Close()
-		id.ReleaseSensitive()
-		return nil, fmt.Errorf("write temp identity file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		id.ReleaseSensitive()
-		return nil, fmt.Errorf("sync temp identity file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		id.ReleaseSensitive()
-		return nil, fmt.Errorf("close temp identity file: %w", err)
-	}
-	if err := os.Rename(tmpPath, idPath); err != nil {
-		id.ReleaseSensitive()
-		return nil, fmt.Errorf("rename identity file: %w", err)
-	}
-	cleanupTmp = false
 	return id, nil
 }
 
@@ -126,7 +96,7 @@ func newRootCmd() *cobra.Command {
 		Use:   "ivmesh-control",
 		Short: "High-availability NIST Category 5 control plane for ivmesh",
 	}
-	root.AddCommand(newServeCmd(), newVersionCmd())
+	root.AddCommand(newServeCmd(), newKeygenCmd(), newBootstrapCmd(), newVersionCmd())
 	return root
 }
 
@@ -144,6 +114,9 @@ func newServeCmd() *cobra.Command {
 	var cfgPath string
 	var tlsCert string
 	var tlsKey string
+	var nodeTLSCert string
+	var nodeTLSKey string
+	var bootstrapPath string
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Run the ivmesh-control listeners",
@@ -156,15 +129,12 @@ func newServeCmd() *cobra.Command {
 				return err
 			}
 			opts := serveOptions{
-				adminSecret:  []byte(strings.TrimSpace(os.Getenv(adminSecretEnvVar))),
-				adminTLSCert: strings.TrimSpace(tlsCert),
-				adminTLSKey:  strings.TrimSpace(tlsKey),
-			}
-			if opts.adminTLSCert == "" {
-				opts.adminTLSCert = strings.TrimSpace(os.Getenv(adminTLSCertEnvVar))
-			}
-			if opts.adminTLSKey == "" {
-				opts.adminTLSKey = strings.TrimSpace(os.Getenv(adminTLSKeyEnvVar))
+				adminSecret:    []byte(strings.TrimSpace(os.Getenv(adminSecretEnvVar))),
+				adminTLSCert:   firstNonEmpty(tlsCert, os.Getenv(adminTLSCertEnvVar)),
+				adminTLSKey:    firstNonEmpty(tlsKey, os.Getenv(adminTLSKeyEnvVar)),
+				nodeRPCTLSCert: firstNonEmpty(nodeTLSCert, os.Getenv(nodeRPCTLSCertEnv)),
+				nodeRPCTLSKey:  firstNonEmpty(nodeTLSKey, os.Getenv(nodeRPCTLSKeyEnv)),
+				bootstrapPath:  strings.TrimSpace(bootstrapPath),
 			}
 			defer clear(opts.adminSecret)
 			return runServeWithOptions(cmd.Context(), cfg, opts)
@@ -173,26 +143,31 @@ func newServeCmd() *cobra.Command {
 	cmd.Flags().StringVar(&cfgPath, "config", "", "Path to ControlServerConfig YAML manifest")
 	cmd.Flags().StringVar(&tlsCert, "admin-tls-cert", "", "Path to TLS certificate for Admin WebUI listener")
 	cmd.Flags().StringVar(&tlsKey, "admin-tls-key", "", "Path to TLS private key for Admin WebUI listener")
+	cmd.Flags().StringVar(&nodeTLSCert, "node-rpc-tls-cert", "", "Path to TLS 1.3 certificate for Node Control listener")
+	cmd.Flags().StringVar(&nodeTLSKey, "node-rpc-tls-key", "", "Path to TLS 1.3 private key for Node Control listener")
+	cmd.Flags().StringVar(&bootstrapPath, "bootstrap", "", "Optional path to bootstrap.json manifest")
 	return cmd
 }
 
-func runServe(parentCtx context.Context, cfg *v1alpha1.ControlServerConfig) error {
-	secret := []byte(strings.TrimSpace(os.Getenv(adminSecretEnvVar)))
-	defer clear(secret)
-	return runServeWithOptions(parentCtx, cfg, serveOptions{
-		adminSecret:  secret,
-		adminTLSCert: strings.TrimSpace(os.Getenv(adminTLSCertEnvVar)),
-		adminTLSKey:  strings.TrimSpace(os.Getenv(adminTLSKeyEnvVar)),
-	})
+func firstNonEmpty(a, b string) string {
+	if s := strings.TrimSpace(a); s != "" {
+		return s
+	}
+	return strings.TrimSpace(b)
 }
 
 func buildAdminWebUIConfig(listenAddr string, adminSecret []byte, tlsActive bool) (server.AdminWebUIConfig, error) {
+	cfg, _, err := buildAdminWebUIConfigWithWipe(listenAddr, adminSecret, tlsActive)
+	return cfg, err
+}
+
+func buildAdminWebUIConfigWithWipe(listenAddr string, adminSecret []byte, tlsActive bool) (server.AdminWebUIConfig, func(), error) {
 	host, port, err := net.SplitHostPort(listenAddr)
 	if err != nil {
-		return server.AdminWebUIConfig{}, fmt.Errorf("ivmesh-control: invalid adminUiListenAddr %q: %w", listenAddr, err)
+		return server.AdminWebUIConfig{}, nil, fmt.Errorf("ivmesh-control: invalid adminUiListenAddr %q: %w", listenAddr, err)
 	}
 	if !isLoopbackHost(host) {
-		return server.AdminWebUIConfig{}, fmt.Errorf("ivmesh-control: adminUiListenAddr %q must bind a loopback address", listenAddr)
+		return server.AdminWebUIConfig{}, nil, fmt.Errorf("ivmesh-control: adminUiListenAddr %q must bind a loopback address", listenAddr)
 	}
 
 	seen := make(map[string]struct{}, 4)
@@ -210,11 +185,12 @@ func buildAdminWebUIConfig(listenAddr string, adminSecret []byte, tlsActive bool
 	addHost("::1")
 
 	var loginCheck func(secret []byte) bool
+	wipeSecret := func() {}
 	if len(adminSecret) == 0 {
-		// Fail closed when no admin login secret is configured.
 		loginCheck = func([]byte) bool { return false }
 	} else {
 		expected := append([]byte(nil), adminSecret...)
+		wipeSecret = func() { clear(expected) }
 		loginCheck = func(candidate []byte) bool {
 			return len(candidate) > 0 && subtle.ConstantTimeCompare(candidate, expected) == 1
 		}
@@ -224,7 +200,7 @@ func buildAdminWebUIConfig(listenAddr string, adminSecret []byte, tlsActive bool
 		AllowedHosts: allowed,
 		SecureCookie: tlsActive,
 		LoginCheck:   loginCheck,
-	}, nil
+	}, wipeSecret, nil
 }
 
 func isLoopbackHost(host string) bool {
@@ -239,93 +215,117 @@ func isLoopbackHost(host string) bool {
 	return err == nil && addr.IsLoopback()
 }
 
-func openAuditSink(cfg *v1alpha1.AuditSinkConfig) (audit.Sink, func(), error) {
+func openAuditSinkDetailed(cfg *v1alpha1.AuditSinkConfig) (audit.Sink, func(), *audit.AsyncSink, error) {
 	if cfg == nil || cfg.Mode == "" || cfg.Mode == "noop" {
-		return audit.NoopSink{}, func() {}, nil
+		return audit.NoopSink{}, func() {}, nil, nil
 	}
-	acfg := audit.Config{
-		QueueSize: int(cfg.BufferSize),
-	}
+	acfg := audit.Config{QueueSize: int(cfg.BufferSize)}
 	switch cfg.Mode {
 	case "sqlite":
 		acfg.SQLitePath = cfg.Path
 	case "jsonl":
 		acfg.JSONLPath = cfg.Path
 	default:
-		return nil, nil, fmt.Errorf("ivmesh-control: unsupported audit.mode %q", cfg.Mode)
+		return nil, nil, nil, fmt.Errorf("ivmesh-control: unsupported audit.mode %q", cfg.Mode)
 	}
 	asyncSink, err := audit.OpenAsyncSink(acfg)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return asyncSink, func() { _ = asyncSink.Close() }, nil
+	return asyncSink, func() { _ = asyncSink.Close() }, asyncSink, nil
 }
 
-func buildClusterConfig(vsr *v1alpha1.VsrTuningConfig) replication.ClusterConfig {
-	clusterCfg := replication.DefaultClusterConfig()
-	if vsr == nil {
-		return clusterCfg
+func startNodeControlListener(
+	ctx context.Context,
+	addr string,
+	ctrlSrv *server.ControlServer,
+	opts serveOptions,
+	logger *slog.Logger,
+	errCh chan<- error,
+) (*http.Server, error) {
+	if (opts.nodeRPCTLSCert == "") != (opts.nodeRPCTLSKey == "") {
+		return nil, errors.New("ivmesh-control: both node RPC TLS cert and key are required when enabling TLS")
 	}
-	if vsr.ClientsMax > 0 {
-		clusterCfg.ClientsMax = uint64(vsr.ClientsMax)
+	tlsActive := opts.nodeRPCTLSCert != "" && opts.nodeRPCTLSKey != ""
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("ivmesh-control: invalid nodeRpcListenAddr %q: %w", addr, err)
 	}
-	if vsr.PipelineMax > 0 {
-		clusterCfg.PipelineMax = uint64(vsr.PipelineMax)
-		clusterCfg.ViewChangeHeadersSuffixMax = uint64(vsr.PipelineMax) + 1
+	if !tlsActive && !isLoopbackHost(host) {
+		return nil, fmt.Errorf("ivmesh-control: non-loopback nodeRpcListenAddr %q requires TLS 1.3 cert and key", addr)
 	}
-	if vsr.JournalSlots > 0 {
-		clusterCfg.JournalSlots = uint64(vsr.JournalSlots)
-	}
-	if vsr.CompactionOps > 0 {
-		clusterCfg.CompactionOps = uint64(vsr.CompactionOps)
-	}
-	return clusterCfg
-}
-
-func startNodeControlListener(addr string, ctrlSrv *server.ControlServer, logger *slog.Logger, errCh chan<- error) (*http.Server, error) {
 	ctrlLn, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("ivmesh-control: listen node control %q: %w", addr, err)
 	}
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	if tlsActive {
+		protocols.SetHTTP2(true)
+	} else {
+		protocols.SetUnencryptedHTTP2(true)
+	}
 	ctrlHTTP := &http.Server{
 		Addr:              ctrlLn.Addr().String(),
 		Handler:           ctrlSrv.Handler(),
+		Protocols:         &protocols,
 		ReadHeaderTimeout: httpReadHeaderTimeout,
-		ReadTimeout:       httpReadTimeout,
-		WriteTimeout:      httpWriteTimeout,
+		ReadTimeout:       0,
+		WriteTimeout:      0,
 		IdleTimeout:       httpIdleTimeout,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+	if tlsActive {
+		ctrlHTTP.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS13}
 	}
 	go func() {
-		logger.Info("starting node control listener", "addr", ctrlHTTP.Addr)
-		if serveErr := ctrlHTTP.Serve(ctrlLn); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		logger.Info("starting node control listener", "addr", ctrlHTTP.Addr, "tls", tlsActive)
+		var serveErr error
+		if tlsActive {
+			serveErr = ctrlHTTP.ServeTLS(ctrlLn, opts.nodeRPCTLSCert, opts.nodeRPCTLSKey)
+		} else {
+			serveErr = ctrlHTTP.Serve(ctrlLn)
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- serveErr
 		}
 	}()
 	return ctrlHTTP, nil
 }
 
-func startAdminWebUIListener(addr string, opts serveOptions, logger *slog.Logger, errCh chan<- error) (*http.Server, error) {
+func startAdminWebUIListener(
+	addr string,
+	rt *controlRuntime,
+	opts serveOptions,
+	logger *slog.Logger,
+	errCh chan<- error,
+) (*http.Server, func(), error) {
 	if (opts.adminTLSCert == "") != (opts.adminTLSKey == "") {
-		return nil, fmt.Errorf("ivmesh-control: both admin TLS cert and key are required when enabling TLS")
+		return nil, nil, fmt.Errorf("ivmesh-control: both admin TLS cert and key are required when enabling TLS")
 	}
 	tlsActive := opts.adminTLSCert != "" && opts.adminTLSKey != ""
-	// Validate loopback host before binding.
-	if _, err := buildAdminWebUIConfig(addr, opts.adminSecret, tlsActive); err != nil {
-		return nil, err
+	if _, dryWipe, err := buildAdminWebUIConfigWithWipe(addr, opts.adminSecret, tlsActive); err != nil {
+		return nil, nil, err
+	} else if dryWipe != nil {
+		dryWipe()
 	}
 	adminLn, err := net.Listen("tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("ivmesh-control: listen admin webui %q: %w", addr, err)
+		return nil, nil, fmt.Errorf("ivmesh-control: listen admin webui %q: %w", addr, err)
 	}
-	uiCfg, err := buildAdminWebUIConfig(adminLn.Addr().String(), opts.adminSecret, tlsActive)
+	uiCfg, wipeSecret, err := buildAdminWebUIConfigWithWipe(adminLn.Addr().String(), opts.adminSecret, tlsActive)
 	if err != nil {
 		_ = adminLn.Close()
-		return nil, err
+		return nil, nil, err
+	}
+	if rt != nil {
+		rt.attachAdminWebUICallbacks(&uiCfg)
 	}
 	ui, err := server.NewAdminWebUI(uiCfg)
 	if err != nil {
+		wipeSecret()
 		_ = adminLn.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	adminHTTP := &http.Server{
 		Addr:              adminLn.Addr().String(),
@@ -334,6 +334,9 @@ func startAdminWebUIListener(addr string, opts serveOptions, logger *slog.Logger
 		ReadTimeout:       httpReadTimeout,
 		WriteTimeout:      httpWriteTimeout,
 		IdleTimeout:       httpIdleTimeout,
+	}
+	if tlsActive {
+		adminHTTP.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS13}
 	}
 	go func() {
 		logger.Info("starting admin webui listener", "addr", adminHTTP.Addr, "tls", tlsActive)
@@ -347,7 +350,7 @@ func startAdminWebUIListener(addr string, opts serveOptions, logger *slog.Logger
 			errCh <- serveErr
 		}
 	}()
-	return adminHTTP, nil
+	return adminHTTP, wipeSecret, nil
 }
 
 type ivnpListenerArgs struct {
@@ -398,6 +401,9 @@ func startIVNPListener(ctx context.Context, args ivnpListenerArgs) (func(), erro
 	if args.opts.onIVNPReady != nil {
 		args.opts.onIVNPReady(ivnpDest.B32())
 	}
+	if riWire, rerr := ivnpRouter.ExportLocalRouterInfo(engine.IVNPNetworkHandle); rerr == nil && args.spec.DataDir != "" {
+		_ = writeFileAtomic0600(filepath.Join(args.spec.DataDir, "ivnp", "routerinfo.bin"), riWire)
+	}
 	ivnpDone := make(chan struct{})
 	go func() {
 		defer close(ivnpDone)
@@ -416,41 +422,6 @@ func startIVNPListener(ctx context.Context, args ivnpListenerArgs) (func(), erro
 	return cleanup, nil
 }
 
-func initControlServer(spec *v1alpha1.ControlServerSpec) (*server.ControlServer, func(), error) {
-	sink, closeSink, err := openAuditSink(spec.Audit)
-	if err != nil {
-		return nil, nil, err
-	}
-	smCfg := statemachine.Config{
-		Cluster:   buildClusterConfig(spec.Vsr),
-		GroupID:   fmt.Sprintf("cluster-%d", spec.ClusterId),
-		AuditSink: sink,
-	}
-	if spec.Vsr != nil && spec.Vsr.CheckpointMax > 0 {
-		smCfg.CheckpointMax = spec.Vsr.CheckpointMax
-	}
-	sm, err := statemachine.New(smCfg)
-	if err != nil {
-		closeSink()
-		return nil, nil, err
-	}
-	ctrlSrv, err := server.NewControlServer(server.Config{
-		StateMachine: sm,
-		Freshness:    statemachine.NewStandbyFreshness(statemachine.DefaultStandbyMaxLag, statemachine.DefaultStandbyMaxCommitGap),
-	})
-	if err != nil {
-		_ = sm.Close()
-		closeSink()
-		return nil, nil, err
-	}
-	cleanup := func() {
-		ctrlSrv.CloseSessions()
-		_ = sm.Close()
-		closeSink()
-	}
-	return ctrlSrv, cleanup, nil
-}
-
 func runServeWithOptions(parentCtx context.Context, cfg *v1alpha1.ControlServerConfig, opts serveOptions) error {
 	if cfg == nil || cfg.Spec == nil {
 		return fmt.Errorf("ivmesh-control: ControlServerConfig spec is required")
@@ -466,14 +437,56 @@ func runServeWithOptions(parentCtx context.Context, cfg *v1alpha1.ControlServerC
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	ctrlSrv, closeCtrl, err := initControlServer(cfg.Spec)
+	rt, err := startControlRuntime(ctx, cfg.Spec, logger)
 	if err != nil {
 		return err
 	}
-	defer closeCtrl()
+	defer rt.Close()
 
+	if opts.bootstrapPath != "" {
+		if err := applyBootstrapManifest(ctx, rt, opts.bootstrapPath); err != nil {
+			return err
+		}
+	}
+
+	errCh := make(chan error, 3)
+	cleanupListeners, err := startServeListeners(ctx, serveListenersArgs{
+		cancelServe: cancelServe,
+		spec:        cfg.Spec,
+		rt:          rt,
+		opts:        opts,
+		logger:      logger,
+		errCh:       errCh,
+	})
+	if err != nil {
+		return err
+	}
+	defer cleanupListeners()
+
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-errCh:
+		return err
+	}
+}
+
+type serveListenersArgs struct {
+	cancelServe context.CancelFunc
+	spec        *v1alpha1.ControlServerSpec
+	rt          *controlRuntime
+	opts        serveOptions
+	logger      *slog.Logger
+	errCh       chan error
+}
+
+func startServeListeners(ctx context.Context, args serveListenersArgs) (func(), error) {
 	var ctrlHTTP, adminHTTP *http.Server
-	defer func() {
+	var wipeAdminSecret, cleanupIVNP func()
+	cleanup := func() {
+		if cleanupIVNP != nil {
+			cleanupIVNP()
+		}
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if ctrlHTTP != nil {
@@ -482,40 +495,39 @@ func runServeWithOptions(parentCtx context.Context, cfg *v1alpha1.ControlServerC
 		if adminHTTP != nil {
 			_ = adminHTTP.Shutdown(shutdownCtx)
 		}
-	}()
+		if wipeAdminSecret != nil {
+			wipeAdminSecret()
+		}
+	}
 
-	errCh := make(chan error, 3)
-	if cfg.Spec.NodeRpcListenAddr != "" {
-		ctrlHTTP, err = startNodeControlListener(cfg.Spec.NodeRpcListenAddr, ctrlSrv, logger, errCh)
+	var err error
+	if args.spec.NodeRpcListenAddr != "" {
+		ctrlHTTP, err = startNodeControlListener(ctx, args.spec.NodeRpcListenAddr, args.rt.ctrlSrv, args.opts, args.logger, args.errCh)
 		if err != nil {
-			return err
+			cleanup()
+			return nil, err
 		}
 	}
-	if cfg.Spec.AdminUiListenAddr != "" {
-		adminHTTP, err = startAdminWebUIListener(cfg.Spec.AdminUiListenAddr, opts, logger, errCh)
+	if args.spec.AdminUiListenAddr != "" {
+		adminHTTP, wipeAdminSecret, err = startAdminWebUIListener(args.spec.AdminUiListenAddr, args.rt, args.opts, args.logger, args.errCh)
 		if err != nil {
-			return err
+			cleanup()
+			return nil, err
 		}
 	}
-	if cfg.Spec.EnableIvnpListener {
-		cleanupIVNP, err := startIVNPListener(ctx, ivnpListenerArgs{
-			cancelServe: cancelServe,
-			spec:        cfg.Spec,
-			ctrlSrv:     ctrlSrv,
-			opts:        opts,
-			logger:      logger,
-			errCh:       errCh,
+	if args.spec.EnableIvnpListener {
+		cleanupIVNP, err = startIVNPListener(ctx, ivnpListenerArgs{
+			cancelServe: args.cancelServe,
+			spec:        args.spec,
+			ctrlSrv:     args.rt.ctrlSrv,
+			opts:        args.opts,
+			logger:      args.logger,
+			errCh:       args.errCh,
 		})
 		if err != nil {
-			return err
+			cleanup()
+			return nil, err
 		}
-		defer cleanupIVNP()
 	}
-
-	select {
-	case <-ctx.Done():
-		return nil
-	case err := <-errCh:
-		return err
-	}
+	return cleanup, nil
 }

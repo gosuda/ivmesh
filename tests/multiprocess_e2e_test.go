@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -161,7 +162,7 @@ func (mp *managedProcess) sigkillAndWait(t *testing.T, timeout time.Duration) {
 	}
 }
 
-func (mp *managedProcess) sigtermAndWait(t *testing.T, timeout time.Duration) {
+func (mp *managedProcess) sigtermAndWait(t *testing.T) {
 	t.Helper()
 	if err := mp.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatalf("SIGTERM %s: %v", mp.name, err)
@@ -171,7 +172,7 @@ func (mp *managedProcess) sigtermAndWait(t *testing.T, timeout time.Duration) {
 		if err != nil {
 			t.Fatalf("%s did not exit cleanly on SIGTERM: %v\nlogs:\n%s", mp.name, err, mp.logSnapshot())
 		}
-	case <-time.After(timeout):
+	case <-time.After(10 * time.Second):
 		_ = mp.cmd.Process.Signal(syscall.SIGKILL)
 		t.Fatalf("timed out waiting for %s clean SIGTERM exit\nlogs:\n%s", mp.name, mp.logSnapshot())
 	}
@@ -426,11 +427,111 @@ func verifySQLiteAuditIntegrity(t *testing.T, dbPath string) {
 	}
 }
 
+func keygenControlClusterReplicas(t *testing.T, ctrlBin, workDir string, count int) ([]string, []string, []*v1alpha1.ReplicaPeerConfig) {
+	t.Helper()
+	busAddrs := make([]string, count)
+	repDirs := make([]string, count)
+	replicaPeers := make([]*v1alpha1.ReplicaPeerConfig, count)
+	for i := range count {
+		busAddrs[i] = reserveTCP(t).String()
+		repDirs[i] = filepath.Join(workDir, fmt.Sprintf("replica-%d", i))
+		if err := os.MkdirAll(repDirs[i], 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", repDirs[i], err)
+		}
+		repID := fmt.Sprintf("ctrl-replica-%d", i)
+		if out, err := exec.Command(ctrlBin, "keygen", "--data-dir", repDirs[i], "--replica-id", repID).CombinedOutput(); err != nil {
+			t.Fatalf("ivmesh-control keygen replica-%d: %v\n%s", i, err, string(out))
+		}
+		pubRaw, err := os.ReadFile(filepath.Join(repDirs[i], "replica.pub.json"))
+		if err != nil {
+			t.Fatalf("read replica.pub.json %d: %v", i, err)
+		}
+		var pubRec struct {
+			SignSuiteID  uint32 `json:"signSuiteId"`
+			PublicKeyHex string `json:"publicKeyHex"`
+		}
+		if err := json.Unmarshal(pubRaw, &pubRec); err != nil {
+			t.Fatalf("parse replica.pub.json %d: %v", i, err)
+		}
+		pubBytes, err := hex.DecodeString(pubRec.PublicKeyHex)
+		if err != nil {
+			t.Fatalf("decode pubkey hex %d: %v", i, err)
+		}
+		replicaPeers[i] = &v1alpha1.ReplicaPeerConfig{
+			ReplicaIndex: uint32(i),
+			ReplicaId:    []byte(repID),
+			VsrBusAddr:   busAddrs[i],
+			SignSuiteId:  pubRec.SignSuiteID,
+			PublicKey:    pubBytes,
+		}
+	}
+	return busAddrs, repDirs, replicaPeers
+}
+
+func writeControlClusterReplicaConfig(
+	t *testing.T,
+	idx int,
+	repDir, busAddr, auditDBPath string,
+	replicaPeers []*v1alpha1.ReplicaPeerConfig,
+) string {
+	t.Helper()
+	cfgObj := &v1alpha1.ControlServerConfig{
+		ApiVersion: v1alpha1.APIVersion,
+		Kind:       v1alpha1.KindControlServerConfig,
+		Metadata:   &v1alpha1.ObjectMeta{Name: fmt.Sprintf("replica-%d", idx)},
+		Spec: &v1alpha1.ControlServerSpec{
+			ClusterId:         77,
+			ReplicaIndex:      uint32(idx),
+			ReplicaId:         []byte(fmt.Sprintf("ctrl-replica-%d", idx)),
+			DataDir:           repDir,
+			VsrFilePath:       filepath.Join(repDir, "vsr.dat"),
+			NodeRpcListenAddr: "127.0.0.1:0",
+			AdminUiListenAddr: "127.0.0.1:0",
+			VsrBusListenAddr:  busAddr,
+			IvnpNetId:         v1alpha1.DefaultIVNPNetID,
+			KemSuiteId:        uint32(v1alpha1.KEMSuiteP521MLKEM1024),
+			SignSuiteId:       uint32(v1alpha1.SignSuiteMLDSA87Ed448),
+			PreferredAeads: []uint32{
+				uint32(v1alpha1.AEADSuiteAES256GCM),
+				uint32(v1alpha1.AEADSuiteXChaCha20Poly1305),
+			},
+			Replicas: replicaPeers,
+			Vsr: &v1alpha1.VsrTuningConfig{
+				ActiveCount:            3,
+				ReplicationQuorumMax:   3,
+				PipelineMax:            4,
+				ClientsMax:             32,
+				JournalSlots:           128,
+				CompactionOps:          16,
+				MessageSizeMax:         65536,
+				BlockSize:              65536,
+				CheckpointMax:          1024,
+				PrimaryRequestQueueMax: 64,
+				RepairRequestsMax:      64,
+				ScrubReadConcurrency:   1,
+			},
+			Audit: &v1alpha1.AuditSinkConfig{
+				Mode:       "sqlite",
+				Path:       auditDBPath,
+				BufferSize: 1024,
+			},
+		},
+	}
+	rawYAML, err := config.MarshalYAML(cfgObj)
+	if err != nil {
+		t.Fatalf("MarshalYAML replica-%d: %v", idx, err)
+	}
+	cfgPath := filepath.Join(repDir, "control.yaml")
+	if err := os.WriteFile(cfgPath, rawYAML, 0o600); err != nil {
+		t.Fatalf("write config replica-%d: %v", idx, err)
+	}
+	return cfgPath
+}
+
 func TestE2EMultiProcessControlClusterCrashRecovery(t *testing.T) {
 	bins := buildE2EBinaries(t, "ivmesh-control")
 	ctrlBin := bins["ivmesh-control"]
 
-	// Verify version subcommand.
 	verOut, err := exec.Command(ctrlBin, "version").CombinedOutput()
 	if err != nil {
 		t.Fatalf("ivmesh-control version: %v\n%s", err, string(verOut))
@@ -439,21 +540,7 @@ func TestE2EMultiProcessControlClusterCrashRecovery(t *testing.T) {
 		t.Fatalf("ivmesh-control version = %q, want %q", got, v1alpha1.APIVersion)
 	}
 
-	workDir := t.TempDir()
-
-	busAddrs := make([]string, 3)
-	for i := range 3 {
-		busAddrs[i] = reserveTCP(t).String()
-	}
-	replicaPeers := make([]*v1alpha1.ReplicaPeerConfig, 3)
-	for i := range 3 {
-		replicaPeers[i] = &v1alpha1.ReplicaPeerConfig{
-			ReplicaIndex: uint32(i),
-			ReplicaId:    []byte(fmt.Sprintf("ctrl-replica-%d", i)),
-			VsrBusAddr:   busAddrs[i],
-			SignSuiteId:  uint32(v1alpha1.SignSuiteMLDSA87Ed448),
-		}
-	}
+	busAddrs, repDirs, replicaPeers := keygenControlClusterReplicas(t, ctrlBin, t.TempDir(), 3)
 
 	cfgPaths := make([]string, 3)
 	auditDBPaths := make([]string, 3)
@@ -461,62 +548,8 @@ func TestE2EMultiProcessControlClusterCrashRecovery(t *testing.T) {
 	eps := make([]controlReplicaEndpoints, 3)
 
 	for i := range 3 {
-		repDir := filepath.Join(workDir, fmt.Sprintf("replica-%d", i))
-		if err := os.MkdirAll(repDir, 0o700); err != nil {
-			t.Fatalf("mkdir %s: %v", repDir, err)
-		}
-		auditDBPaths[i] = filepath.Join(repDir, "audit.db")
-		cfgObj := &v1alpha1.ControlServerConfig{
-			ApiVersion: v1alpha1.APIVersion,
-			Kind:       v1alpha1.KindControlServerConfig,
-			Metadata:   &v1alpha1.ObjectMeta{Name: fmt.Sprintf("replica-%d", i)},
-			Spec: &v1alpha1.ControlServerSpec{
-				ClusterId:         77,
-				ReplicaIndex:      uint32(i),
-				ReplicaId:         []byte(fmt.Sprintf("ctrl-replica-%d", i)),
-				DataDir:           repDir,
-				VsrFilePath:       filepath.Join(repDir, "vsr.dat"),
-				NodeRpcListenAddr: "127.0.0.1:0",
-				AdminUiListenAddr: "127.0.0.1:0",
-				VsrBusListenAddr:  busAddrs[i],
-				IvnpNetId:         v1alpha1.DefaultIVNPNetID,
-				KemSuiteId:        uint32(v1alpha1.KEMSuiteP521MLKEM1024),
-				SignSuiteId:       uint32(v1alpha1.SignSuiteMLDSA87Ed448),
-				PreferredAeads: []uint32{
-					uint32(v1alpha1.AEADSuiteAES256GCM),
-					uint32(v1alpha1.AEADSuiteXChaCha20Poly1305),
-				},
-				Replicas: replicaPeers,
-				Vsr: &v1alpha1.VsrTuningConfig{
-					ActiveCount:            3,
-					ReplicationQuorumMax:   3,
-					PipelineMax:            4,
-					ClientsMax:             32,
-					JournalSlots:           128,
-					CompactionOps:          16,
-					MessageSizeMax:         65536,
-					BlockSize:              65536,
-					CheckpointMax:          1024,
-					PrimaryRequestQueueMax: 64,
-					RepairRequestsMax:      64,
-					ScrubReadConcurrency:   1,
-				},
-				Audit: &v1alpha1.AuditSinkConfig{
-					Mode:       "sqlite",
-					Path:       auditDBPaths[i],
-					BufferSize: 1024,
-				},
-			},
-		}
-		rawYAML, err := config.MarshalYAML(cfgObj)
-		if err != nil {
-			t.Fatalf("MarshalYAML replica-%d: %v", i, err)
-		}
-		cfgPaths[i] = filepath.Join(repDir, "control.yaml")
-		if err := os.WriteFile(cfgPaths[i], rawYAML, 0o600); err != nil {
-			t.Fatalf("write config replica-%d: %v", i, err)
-		}
-
+		auditDBPaths[i] = filepath.Join(repDirs[i], "audit.db")
+		cfgPaths[i] = writeControlClusterReplicaConfig(t, i, repDirs[i], busAddrs[i], auditDBPaths[i], replicaPeers)
 		procs[i] = startManagedProcess(
 			t,
 			fmt.Sprintf("ivmesh-control-%d", i),
@@ -527,7 +560,6 @@ func TestE2EMultiProcessControlClusterCrashRecovery(t *testing.T) {
 		eps[i] = waitControlReplicaReady(t, procs[i], 10*time.Second)
 	}
 
-	// Verify all 3 replicas serve health, Admin WebUI auth, and Cat-5 ConnectRPC.
 	for i := range 3 {
 		verifyControlReplicaHTTPAndRPC(t, fmt.Sprintf("replica-%d-initial", i), eps[i])
 	}
@@ -552,7 +584,7 @@ func TestE2EMultiProcessControlClusterCrashRecovery(t *testing.T) {
 
 	// Gracefully shut down all 3 processes on SIGTERM (zero orphans).
 	for i := range 3 {
-		procs[i].sigtermAndWait(t, 10*time.Second)
+		procs[i].sigtermAndWait(t)
 	}
 
 	// Verify on-disk SQLite audit DB integrity across all 3 replicas (including crashed & restarted replica 1).
@@ -914,8 +946,8 @@ func TestE2EMultiProcessDaemonCLIAndTray(t *testing.T) {
 	verifyE2ETrayAuthAndStatus(t, launchURL)
 
 	// 4. Clean SIGTERM shutdown of ivmesh-tray and ivmeshd (zero orphan processes).
-	trayProc.sigtermAndWait(t, 10*time.Second)
-	daemonProc.sigtermAndWait(t, 10*time.Second)
+	trayProc.sigtermAndWait(t)
+	daemonProc.sigtermAndWait(t)
 
 	// Confirm the LocalAPI listener is down after SIGTERM.
 	if c, err := net.DialTimeout("unix", sockPath, 150*time.Millisecond); err == nil {

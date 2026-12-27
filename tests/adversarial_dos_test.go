@@ -19,6 +19,7 @@ import (
 	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
 	ctrlserver "gosuda.org/ivmesh/internal/control/server"
 	"gosuda.org/ivmesh/internal/control/statemachine"
+	"gosuda.org/ivmesh/internal/crypto/cert"
 	"gosuda.org/ivmesh/internal/crypto/controlcrypto"
 	"gosuda.org/ivmesh/internal/crypto/handshake"
 	"gosuda.org/ivmesh/internal/crypto/kem"
@@ -63,14 +64,17 @@ func dosEnrollHandshake(t *testing.T, baseURL, meshID string) *controlcrypto.Ses
 	}
 	var sid [controlcrypto.SessionIDSize]byte
 	copy(sid[:], resp.Msg.SessionId)
-	ms := simDeriveCtrlMasterSecret(simCtrlSecretInput{
-		meshID:      meshID,
-		sessionID:   sid,
-		kemSuiteID:  k.ID(),
-		aeadSuiteID: uint16(resp.Msg.SelectedAead),
-		clientNonce: nonce,
-		ssC:         ssC,
-		ssPQ:        ssPQ,
+	ms := controlcrypto.DeriveMasterSecret(controlcrypto.MasterSecretParams{
+		ProtocolVersion: v1alpha1.ProtocolVersion,
+		AuthMode:        uint32(v1alpha1.ControlAuthMode_CONTROL_AUTH_MODE_ENROLL),
+		MeshID:          meshID,
+		SessionID:       sid,
+		KEMSuiteID:      k.ID(),
+		AEADSuiteID:     uint16(resp.Msg.SelectedAead),
+		ClientNonce:     nonce,
+		SSClassical:     ssC,
+		SSPQ:            ssPQ,
+		ExpiresAtUnix:   resp.Msg.ExpiresAtUnix,
 	})
 	sess, err := controlcrypto.NewSession(sid, uint16(resp.Msg.SelectedAead), ms, controlcrypto.AuthModeEnroll, false)
 	if err != nil {
@@ -87,6 +91,26 @@ type dosEnrollRPCReq struct {
 }
 
 func dosSendEnrollRPC(ctx context.Context, baseURL string, sess *controlcrypto.Session, req dosEnrollRPCReq) (*v1alpha1.ControlCommandBatchReply, error) {
+	s := sign.Default()
+	nodePub, nodePriv, err := s.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	epBody, err := (&v1alpha1.NodeEndpointsBody{
+		MeshId:        req.meshID,
+		NodeId:        req.nodeID,
+		Seq:           1,
+		ExpiresAtUnix: time.Now().Add(time.Hour).Unix(),
+		IvnpDestB32:   "dos-node.b32.ivnp",
+	}).MarshalVT()
+	if err != nil {
+		return nil, err
+	}
+	epDigest := cert.NodeEndpointsProtoSignDigest(epBody)
+	epSig, err := s.Sign(rand.Reader, nodePriv, epDigest[:])
+	if err != nil {
+		return nil, err
+	}
 	batchBytes, err := (&v1alpha1.ControlCommandBatch{
 		Commands: []*v1alpha1.ControlCommand{
 			{
@@ -94,10 +118,17 @@ func dosSendEnrollRPC(ctx context.Context, baseURL string, sess *controlcrypto.S
 				MeshId:          req.meshID,
 				Body: &v1alpha1.ControlCommand_EnrollNode{
 					EnrollNode: &v1alpha1.EnrollNodeCmd{
-						NodeId:          req.nodeID,
-						Hostname:        req.hostname,
-						PreAuthKeyHash:  req.pakHash,
-						LeaseTtlSeconds: 3600,
+						NodeId:              req.nodeID,
+						Hostname:            req.hostname,
+						IdentitySignSuiteId: uint32(s.ID()),
+						IdentityPubKey:      nodePub,
+						PreAuthKeyHash:      req.pakHash,
+						LeaseTtlSeconds:     3600,
+						InitialEndpoints: &v1alpha1.SignedNodeEndpoints{
+							BodyBytes:   epBody,
+							SignSuiteId: uint32(s.ID()),
+							Signature:   epSig,
+						},
 					},
 				},
 			},
@@ -740,6 +771,7 @@ func TestAdversarialSlowSyncStreamAndMassCRLRevocation(t *testing.T) {
 	ctrl, err := ctrlserver.NewControlServer(ctrlserver.Config{
 		StateMachine:       sm,
 		Submit:             submitFn,
+		ReplicaCert:        trust.repCerts[0],
 		ReplicaSignSuiteID: s.ID(),
 		ReplicaSignPrivKey: trust.repPrivs[0],
 	})
@@ -1035,6 +1067,7 @@ func TestAdversarialPreAuthKeyBruteForceAndReplay(t *testing.T) {
 	ctrl, err := ctrlserver.NewControlServer(ctrlserver.Config{
 		StateMachine:       sm,
 		Submit:             submitFn,
+		ReplicaCert:        trust.repCerts[0],
 		ReplicaSignSuiteID: s.ID(),
 		ReplicaSignPrivKey: trust.repPrivs[0],
 	})

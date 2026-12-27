@@ -551,7 +551,11 @@ func (e *Engine) maybePreparePeerRoute(peer *peerEntry) {
 	peer.routePrepping = true
 	peer.mu.Unlock()
 
-	e.wg.Go(func() { e.preparePeerRouteWorker(peer) })
+	if !e.goWorker(func() { e.preparePeerRouteWorker(peer) }) {
+		peer.mu.Lock()
+		peer.routePrepping = false
+		peer.mu.Unlock()
+	}
 }
 
 func (e *Engine) preparePeerRouteWorker(peer *peerEntry) {
@@ -594,7 +598,9 @@ func (e *Engine) preparePeerRouteWorker(peer *peerEntry) {
 		e.flushStagedToEgress(peer)
 	}
 
-	e.wg.Go(func() { e.serveControlStream(conn, peer) })
+	if !e.goWorker(func() { e.serveControlStream(conn, peer) }) {
+		_ = conn.Close()
+	}
 }
 
 func (e *Engine) idleReaperLoop() {

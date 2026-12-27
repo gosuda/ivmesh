@@ -29,7 +29,10 @@ jobs:
           fi
 
       - name: Run go vet
-        run: go vet ./...
+        run: |
+          go vet ./...
+          GOOS=darwin go vet ./...
+          GOOS=windows go vet ./...
 
   lint:
     name: Lint
@@ -94,7 +97,7 @@ jobs:
   network-suite:
     name: Network Suite
     runs-on: depot-ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -107,12 +110,12 @@ jobs:
         run: go test -count=1 -v ./tests -run '^(TestHotPathAllocations|TestMobileMemoryCeilingAndGoroutineStability)$'
 
       - name: Run network, adversarial, and multi-process E2E tests
-        run: go test -race -count=1 -v ./tests -run 'TestNetVerify|TestSim|TestAdversarial|TestE2EMultiProcess|TestDesignQA|TestNo|TestMobileMemoryCeiling|TestDPI'
+        run: go test -race -count=1 -v ./tests -run 'TestNetVerify|TestSim|TestAdversarial|TestE2E|TestDesignQA|TestNo|TestMobileMemoryCeiling|TestDPI'
 
       - name: Run Linux kernel netns and TUN integration tests
         run: |
           if sudo -n true 2>/dev/null && [ -c /dev/net/tun ]; then
-            sudo -E env "PATH=$PATH" go test -count=1 -v ./tests -run '^TestLinux(NftablesIsolationSyntax|KernelTUNNetnsEncryptedTraffic)$'
+            sudo -E env "PATH=$PATH" IVMESH_BULK_DURATION=3s IVMESH_SOAK_DURATION=8s IVMESH_MIN_LAN_MBPS=5 go test -count=1 -timeout=5m -v ./tests -run '^TestLinux(NftablesIsolationSyntax|KernelTUNNetnsEncryptedTraffic|KernelTUNNetnsBulkGoodput|OSNetKernelIntegration)$'
           else
             echo "skipping privileged Linux netns/TUN step (sudo or /dev/net/tun unavailable)"
           fi
@@ -181,7 +184,9 @@ jobs:
           cache: true
 
       - name: Run macOS platform tests
-        run: go test -race -count=1 ./internal/localapi/... ./internal/overlay/routing/... ./internal/dataplane/device/... ./pkg/mobile/... ./internal/webui/...
+        run: |
+          go test -race -count=1 ./internal/localapi/... ./internal/overlay/routing/... ./internal/overlay/osnet/... ./internal/overlay/dns/... ./internal/control/client/... ./internal/dataplane/device/... ./pkg/mobile/... ./internal/webui/... ./cmd/ivmeshd/... ./cmd/ivmesh-control/...
+          go test -race -count=1 -timeout=5m -v ./tests -run '^TestE2EMultiProcessFullStack$'
 
   test-windows:
     name: Test (Windows)
@@ -196,7 +201,7 @@ jobs:
           cache: true
 
       - name: Run Windows platform tests
-        run: go test -count=1 ./internal/localapi/... ./internal/overlay/routing/... ./internal/dataplane/device/... ./pkg/mobile/... ./internal/webui/...
+        run: go test -count=1 ./internal/localapi/... ./internal/overlay/routing/... ./internal/overlay/osnet/... ./internal/overlay/dns/... ./internal/control/client/... ./internal/dataplane/device/... ./pkg/mobile/... ./internal/webui/... ./cmd/ivmeshd/... ./cmd/ivmesh-control/...
 
   build:
     name: Go Build

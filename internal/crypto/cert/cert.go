@@ -115,6 +115,16 @@ type NodeCert struct {
 	Serial          uint64
 	KeyEpoch        uint64
 	QuorumSigs      []QuorumSignature
+	rawProtoBody    []byte
+}
+
+// RawProtoBody returns a defensive copy of the canonical vtprotobuf NodeCertBody
+// bytes when this certificate was decoded from a protobuf SignedNodeCert.
+func (nc *NodeCert) RawProtoBody() []byte {
+	if nc == nil || len(nc.rawProtoBody) == 0 {
+		return nil
+	}
+	return bytes.Clone(nc.rawProtoBody)
 }
 
 // NodeEndpoints is a node self-signed IVNP transport locator payload.
@@ -128,6 +138,16 @@ type NodeEndpoints struct {
 	IVNPRouterInfoWire []byte
 	SigSuiteID         uint16
 	Signature          []byte
+	rawProtoBody       []byte
+}
+
+// RawProtoBody returns a defensive copy of the canonical vtprotobuf NodeEndpointsBody
+// bytes when this record was decoded from a protobuf SignedNodeEndpoints.
+func (ne *NodeEndpoints) RawProtoBody() []byte {
+	if ne == nil || len(ne.rawProtoBody) == 0 {
+		return nil
+	}
+	return bytes.Clone(ne.rawProtoBody)
 }
 
 // CRL is a quorum-signed monotonic certificate revocation list.
@@ -139,16 +159,36 @@ type CRL struct {
 	RevokedSerials []uint64
 	RevokedNodeIDs [][NodeIDSize]byte
 	QuorumSigs     []QuorumSignature
+	rawProtoBody   []byte
+}
+
+// RawProtoBody returns a defensive copy of the canonical vtprotobuf CRLBody
+// bytes when this CRL was decoded from a protobuf SignedCRL.
+func (c *CRL) RawProtoBody() []byte {
+	if c == nil || len(c.rawProtoBody) == 0 {
+		return nil
+	}
+	return bytes.Clone(c.rawProtoBody)
 }
 
 // PolicyEpoch is a quorum-signed monotonic snapshot/hash of MeshPolicy.
 type PolicyEpoch struct {
-	MeshID      string
-	Epoch       uint64
-	IssuedAt    int64
-	PolicyHash  [64]byte
-	PolicyBytes []byte
-	QuorumSigs  []QuorumSignature
+	MeshID       string
+	Epoch        uint64
+	IssuedAt     int64
+	PolicyHash   [64]byte
+	PolicyBytes  []byte
+	QuorumSigs   []QuorumSignature
+	rawProtoBody []byte
+}
+
+// RawProtoBody returns a defensive copy of the canonical vtprotobuf PolicyEpochBody
+// bytes when this policy epoch was decoded from a protobuf SignedPolicyEpoch.
+func (p *PolicyEpoch) RawProtoBody() []byte {
+	if p == nil || len(p.rawProtoBody) == 0 {
+		return nil
+	}
+	return bytes.Clone(p.rawProtoBody)
 }
 
 // Signing helpers.
@@ -364,7 +404,14 @@ func VerifyNodeCert(nc *NodeCert, tb *ReplicaTrustBundle, crl *CRL, nowUnix int6
 	if nowUnix < nc.NotBefore || nowUnix > nc.NotAfter {
 		return ErrExpired
 	}
-	if err := VerifyQuorum(tb, nc.SigningBytes(), nc.QuorumSigs, nowUnix); err != nil {
+	var signMsg []byte
+	if len(nc.rawProtoBody) > 0 {
+		d := NodeCertProtoSignDigest(nc.rawProtoBody)
+		signMsg = d[:]
+	} else {
+		signMsg = nc.SigningBytes()
+	}
+	if err := VerifyQuorum(tb, signMsg, nc.QuorumSigs, nowUnix); err != nil {
 		return err
 	}
 	if crl != nil {
@@ -424,7 +471,14 @@ func VerifyNodeEndpoints(ne *NodeEndpoints, nc *NodeCert, nowUnix int64) error {
 	if err != nil {
 		return err
 	}
-	if !s.Verify(nc.IdentityPubKey, ne.signingBytes(), ne.Signature) {
+	var signMsg []byte
+	if len(ne.rawProtoBody) > 0 {
+		d := NodeEndpointsProtoSignDigest(ne.rawProtoBody)
+		signMsg = d[:]
+	} else {
+		signMsg = ne.signingBytes()
+	}
+	if !s.Verify(nc.IdentityPubKey, signMsg, ne.Signature) {
 		return ErrInvalidSignature
 	}
 	return nil
@@ -438,10 +492,20 @@ func VerifyCRL(c *CRL, tb *ReplicaTrustBundle, nowUnix int64) error {
 	if c.MeshID != tb.MeshID {
 		return ErrMeshMismatch
 	}
+	if len(c.rawProtoBody) > 0 && c.IssuedAt <= 0 {
+		return ErrInvalidEncoding
+	}
 	if nowUnix > c.ExpiresAt {
 		return ErrExpired
 	}
-	return VerifyQuorum(tb, c.SigningBytes(), c.QuorumSigs, nowUnix)
+	var signMsg []byte
+	if len(c.rawProtoBody) > 0 {
+		d := CRLProtoSignDigest(c.rawProtoBody)
+		signMsg = d[:]
+	} else {
+		signMsg = c.SigningBytes()
+	}
+	return VerifyQuorum(tb, signMsg, c.QuorumSigs, nowUnix)
 }
 
 // IsRevoked returns true if serial or nodeID appears in c.
@@ -463,7 +527,14 @@ func VerifyPolicyEpoch(p *PolicyEpoch, tb *ReplicaTrustBundle, nowUnix int64) er
 	if sha512.Sum512(p.PolicyBytes) != p.PolicyHash {
 		return ErrInvalidSignature
 	}
-	return VerifyQuorum(tb, p.SigningBytes(), p.QuorumSigs, nowUnix)
+	var signMsg []byte
+	if len(p.rawProtoBody) > 0 {
+		d := PolicyEpochProtoSignDigest(p.rawProtoBody)
+		signMsg = d[:]
+	} else {
+		signMsg = p.SigningBytes()
+	}
+	return VerifyQuorum(tb, signMsg, p.QuorumSigs, nowUnix)
 }
 
 // FindReplicaCert returns the voting or standby cert matching replicaID inside tb.

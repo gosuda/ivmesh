@@ -39,6 +39,7 @@ import (
 	"gosuda.org/ivmesh/internal/dataplane/engine"
 	"gosuda.org/ivmesh/internal/dataplane/l3"
 	"gosuda.org/ivmesh/internal/overlay/multimesh"
+	"gosuda.org/ivmesh/internal/overlay/osnet"
 	"gosuda.org/ivmesh/internal/overlay/routing"
 )
 
@@ -910,7 +911,7 @@ func runNetnsBulkClient(t *testing.T, ctx context.Context, cfg netnsWorkerConfig
 	if err := waitForFile(ctx, filepath.Join(cfg.SharedDir, "server.ready")); err != nil {
 		t.Fatal(err)
 	}
-	dur := max(time.Duration(cfg.BulkDurationMS)*time.Millisecond, 5*time.Second)
+	dur := max(time.Duration(cfg.BulkDurationMS)*time.Millisecond, time.Second)
 	flows := max(cfg.BulkFlows, 1)
 
 	conns := dialNetnsBulkFlows(t, ctx, cfg.PeerMeshIPv4, flows)
@@ -984,10 +985,16 @@ func applyNetnsNetem(t *testing.T, ns, dev string, args []string) {
 	}
 	tcBin, err := exec.LookPath("tc")
 	if err != nil {
+		if os.Getenv("IVMESH_REQUIRE_NETEM") == "1" {
+			t.Fatalf("tc required (IVMESH_REQUIRE_NETEM=1) but unavailable: %v", err)
+		}
 		t.Skip("tc unavailable for netem scenario")
 	}
 	cmdArgs := append([]string{"netns", "exec", ns, tcBin, "qdisc", "add", "dev", dev, "root", "netem"}, args...)
 	if out, err := exec.Command("ip", cmdArgs...).CombinedOutput(); err != nil {
+		if os.Getenv("IVMESH_REQUIRE_NETEM") == "1" {
+			t.Fatalf("tc netem on %s required (IVMESH_REQUIRE_NETEM=1) but failed: %v (%s)", dev, err, strings.TrimSpace(string(out)))
+		}
 		t.Skipf("tc netem on %s unavailable: %v (%s)", dev, err, strings.TrimSpace(string(out)))
 	}
 }
@@ -1067,35 +1074,45 @@ func TestLinuxKernelTUNNetnsBulkGoodput(t *testing.T) {
 		t.Skip("skipping Linux kernel netns bulk test: ip command not installed")
 	}
 
-	soakDurMS := 10000
-	if raw := strings.TrimSpace(os.Getenv("IVMESH_SOAK_DURATION")); raw != "" {
-		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-			soakDurMS = int(d.Milliseconds())
+	bulkDurMS := 5000
+	if raw := strings.TrimSpace(os.Getenv("IVMESH_BULK_DURATION")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil {
+			d = min(max(d, time.Second), 60*time.Second)
+			bulkDurMS = int(d.Milliseconds())
 		}
 	}
 
+	soakDurMS := 10000
+	if raw := strings.TrimSpace(os.Getenv("IVMESH_SOAK_DURATION")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			d = min(max(d, 3*time.Second), 10*time.Minute)
+			soakDurMS = int(d.Milliseconds())
+		}
+	}
+	rekeyIntervalMS := min(2000, max(1000, soakDurMS/5))
+
 	cases := []netnsBulkScenario{
-		{name: "LAN_Shaped", disablePadding: false, durationMS: 5000},
-		{name: "LAN_Unshaped", disablePadding: true, durationMS: 5000},
+		{name: "LAN_Shaped", disablePadding: false, durationMS: bulkDurMS},
+		{name: "LAN_Unshaped", disablePadding: true, durationMS: bulkDurMS},
 		{
 			name:           "WAN_50ms_Lossless_Shaped",
 			disablePadding: false,
 			netemArgsA:     []string{"delay", "25ms"},
 			netemArgsB:     []string{"delay", "25ms"},
-			durationMS:     5000,
+			durationMS:     bulkDurMS,
 		},
 		{
 			name:           "WAN_50ms_Loss0_1pct_Shaped",
 			disablePadding: false,
 			netemArgsA:     []string{"delay", "25ms", "loss", "0.1%"},
 			netemArgsB:     []string{"delay", "25ms"},
-			durationMS:     5000,
+			durationMS:     bulkDurMS,
 		},
 		{
 			name:            "Soak_Rekey_And_RevokePeer",
 			disablePadding:  false,
 			durationMS:      soakDurMS,
-			rekeyIntervalMS: 2000,
+			rekeyIntervalMS: rekeyIntervalMS,
 			revokeAtEnd:     true,
 		},
 	}
@@ -1103,6 +1120,130 @@ func TestLinuxKernelTUNNetnsBulkGoodput(t *testing.T) {
 		t.Run(tcCase.name, func(t *testing.T) {
 			runNetnsBulkScenario(t, tcCase)
 		})
+	}
+}
+
+// TestLinuxOSNetKernelIntegration exercises osnet.LinuxConfigurator against a
+// real Linux kernel TUN, routing tables, ip rules, and nftables inside an
+// isolated network namespace.
+func TestLinuxOSNetKernelIntegration(t *testing.T) {
+	if os.Getenv("IVMESH_OSNET_WORKER") == "1" {
+		runLinuxOSNetWorker(t)
+		return
+	}
+	if !hasCapNetAdmin() {
+		t.Skip("skipping Linux osnet kernel integration test: requires root or CAP_NET_ADMIN")
+	}
+	if _, err := os.Stat("/dev/net/tun"); err != nil {
+		t.Skipf("skipping Linux osnet kernel integration test: /dev/net/tun unavailable: %v", err)
+	}
+	for _, bin := range []string{"ip", "nft"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skipf("skipping Linux osnet kernel integration test: %s unavailable", bin)
+		}
+	}
+
+	nsName := fmt.Sprintf("ivm-osnet-%d", os.Getpid())
+	_, _ = runIPCmd("netns", "del", nsName)
+	if out, err := runIPCmd("netns", "add", nsName); err != nil {
+		t.Fatalf("ip netns add %s: %v (%s)", nsName, err, strings.TrimSpace(out))
+	}
+	t.Cleanup(func() { _, _ = runIPCmd("netns", "del", nsName) })
+	_, _ = runIPCmd("netns", "exec", nsName, "ip", "link", "set", "lo", "up")
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("ip", "netns", "exec", nsName, exe, "-test.run=^TestLinuxOSNetKernelIntegration$", "-test.v")
+	cmd.Env = append(os.Environ(), "IVMESH_OSNET_WORKER=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("osnet netns worker failed: %v\n%s", err, string(out))
+	}
+}
+
+func runLinuxOSNetWorker(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	ktun, err := device.NewKernelTUN("ivm0", 1280)
+	if err != nil {
+		t.Fatalf("NewKernelTUN: %v", err)
+	}
+	defer ktun.Close()
+
+	cfg := osnet.NewLinuxConfigurator(osnet.Options{StateDir: t.TempDir()})
+	defer func() { _ = cfg.Close(ctx) }()
+
+	if err := cfg.ConfigureLink(ctx, osnet.LinkConfig{
+		TUNName: ktun.Name(),
+		IPv4:    netip.MustParsePrefix("10.240.0.5/16"),
+		MTU:     1280,
+	}); err != nil {
+		t.Fatalf("ConfigureLink: %v", err)
+	}
+	if out, err := runIPCmd("addr", "show", "dev", ktun.Name()); err != nil || !strings.Contains(out, "10.240.0.5/16") {
+		t.Fatalf("ip addr show missing 10.240.0.5/16: err=%v out=%s", err, out)
+	}
+
+	if err := cfg.SyncRoutes(ctx, ktun.Name(), []netip.Prefix{netip.MustParsePrefix("10.42.0.0/16")}); err != nil {
+		t.Fatalf("SyncRoutes: %v", err)
+	}
+	if out, err := runIPCmd("route", "show", "dev", ktun.Name()); err != nil || !strings.Contains(out, "10.42.0.0/16") {
+		t.Fatalf("ip route show missing 10.42.0.0/16: err=%v out=%s", err, out)
+	}
+
+	verifyLinuxOSNetExitAndIsolation(t, ctx, cfg, ktun.Name())
+}
+
+func verifyLinuxOSNetExitAndIsolation(t *testing.T, ctx context.Context, cfg *osnet.LinuxConfigurator, tunName string) {
+	t.Helper()
+	if err := cfg.ApplyExitNode(ctx, routing.ExitNodeConfig{
+		TUNName:        tunName,
+		HasIPv4:        true,
+		HasIPv6:        false,
+		AllowLANAccess: true,
+	}, true); err != nil {
+		t.Fatalf("ApplyExitNode: %v", err)
+	}
+	if out6Rule, err := runIPCmd("-6", "rule", "show"); err != nil || strings.Contains(out6Rule, "5230:") {
+		t.Fatalf("expected IPv6 pref 5230 omitted on IPv4-only exit node: err=%v out=%s", err, out6Rule)
+	}
+	if out6Tbl, err := runIPCmd("-6", "route", "show", "table", strconv.Itoa(routing.DefaultLinuxRouteTable)); err != nil || !strings.Contains(out6Tbl, "blackhole default") {
+		t.Fatalf("expected IPv6 blackhole default in table %d: err=%v out=%s", routing.DefaultLinuxRouteTable, err, out6Tbl)
+	}
+
+	if err := cfg.SyncIsolation(ctx, &osnet.IsolationConfig{
+		LegacyInterfaces: []string{"tailscale0"},
+		LeakGuard: &multimesh.OutputLeakGuardSpec{
+			ExitTUN:           tunName,
+			GlobalDNSOverride: true,
+			BlockIPv6:         true,
+		},
+	}); err != nil {
+		t.Fatalf("SyncIsolation apply: %v", err)
+	}
+	nftOut, err := exec.Command("nft", "list", "table", "inet", "ivmesh").CombinedOutput()
+	if err != nil {
+		t.Fatalf("nft list table inet ivmesh: %v (%s)", err, string(nftOut))
+	}
+	nftText := string(nftOut)
+	for _, want := range []string{"chain forward", "chain output", `oifname != "lo"`, "meta nfproto ipv6 drop"} {
+		if !strings.Contains(nftText, want) {
+			t.Fatalf("nft list table inet ivmesh missing %q:\n%s", want, nftText)
+		}
+	}
+
+	if err := cfg.ClearExitNode(ctx, tunName, routing.DefaultLinuxRouteTable); err != nil {
+		t.Fatalf("ClearExitNode: %v", err)
+	}
+	if err := cfg.SyncIsolation(ctx, nil); err != nil {
+		t.Fatalf("SyncIsolation clear: %v", err)
+	}
+	if out, err := exec.Command("nft", "list", "table", "inet", "ivmesh").CombinedOutput(); err == nil {
+		t.Fatalf("expected table inet ivmesh deleted after SyncIsolation(nil), still got:\n%s", string(out))
 	}
 }
 
@@ -1136,7 +1277,22 @@ func verifyNetnsBulkReports(t *testing.T, caseName, sharedDir string, expectReke
 		rep.TCPRetrans, rep.TCPReordering, rep.HandshakesOK, srvRep.HandshakesOK,
 		rep.RekeysOK, rep.AuthDrops, srvRep.AuthDrops, rep.PostRevokeBlocked)
 
+	assertLANMinGoodput(t, caseName, rxMbps)
 	assertNetnsBulkInvariants(t, rep, srvRep, expectRekey, expectRevoke)
+}
+
+func assertLANMinGoodput(t *testing.T, caseName string, goodputMbps float64) {
+	t.Helper()
+	if !strings.HasPrefix(caseName, "LAN_") {
+		return
+	}
+	rawMin := strings.TrimSpace(os.Getenv("IVMESH_MIN_LAN_MBPS"))
+	if rawMin == "" {
+		return
+	}
+	if minMbps, err := strconv.ParseFloat(rawMin, 64); err == nil && minMbps > 0 && goodputMbps < minMbps {
+		t.Fatalf("%s goodput %.2f Mbps below IVMESH_MIN_LAN_MBPS=%.2f", caseName, goodputMbps, minMbps)
+	}
 }
 
 func assertNetnsBulkInvariants(t *testing.T, rep, srvRep netnsBulkReport, expectRekey, expectRevoke bool) {

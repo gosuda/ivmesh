@@ -27,9 +27,9 @@ func (sm *StateMachine) lookupMeshSlotAndRuntimeLocked(meshID string) (uint32, *
 
 // MeshSnapshot returns the latest immutable MeshReadSnapshot for meshID.
 func (sm *StateMachine) MeshSnapshot(meshID string) *MeshReadSnapshot {
-	sm.mu.Lock()
+	sm.mu.RLock()
 	_, rt, _ := sm.lookupMeshSlotAndRuntimeLocked(meshID)
-	sm.mu.Unlock()
+	sm.mu.RUnlock()
 	if rt == nil {
 		return nil
 	}
@@ -38,8 +38,8 @@ func (sm *StateMachine) MeshSnapshot(meshID string) *MeshReadSnapshot {
 
 // DeltaChain returns the MeshDelta chain for meshID.
 func (sm *StateMachine) DeltaChain(meshID string) *DeltaChain {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
 	if _, rt, ok := sm.lookupMeshSlotAndRuntimeLocked(meshID); ok && rt != nil {
 		return rt.delta
 	}
@@ -49,8 +49,8 @@ func (sm *StateMachine) DeltaChain(meshID string) *DeltaChain {
 // UnsealedSpecs returns a copy of all pending unsealed Phase-1 specs across
 // all meshes (used by voting replicas including StartOpen recovery rescan).
 func (sm *StateMachine) UnsealedSpecs() []PendingSpec {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
 	var out []PendingSpec
 	for _, slot := range sm.sortedMeshSlotsLocked() {
 		meta := sm.getMeshMetaLocked(slot)
@@ -69,8 +69,8 @@ func (sm *StateMachine) UnsealedSpecs() []PendingSpec {
 
 // MeshMeta returns a cloned copy of Domain 1 MeshMetaAndPolicyShard for meshID.
 func (sm *StateMachine) MeshMeta(meshID string) *v1alpha1.MeshMetaAndPolicyShard {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
 	slot, _, ok := sm.lookupMeshSlotAndRuntimeLocked(meshID)
 	if !ok {
 		return nil
@@ -84,8 +84,8 @@ func (sm *StateMachine) MeshMeta(meshID string) *v1alpha1.MeshMetaAndPolicyShard
 
 // ActiveNodes returns cloned approved non-revoked nodes for meshID.
 func (sm *StateMachine) ActiveNodes(meshID string) []*v1alpha1.NodeRecord {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
 	slot, _, ok := sm.lookupMeshSlotAndRuntimeLocked(meshID)
 	if !ok {
 		return nil
@@ -96,8 +96,8 @@ func (sm *StateMachine) ActiveNodes(meshID string) []*v1alpha1.NodeRecord {
 // NodeRecord returns a cloned NodeRecord for (meshID, nodeID), including
 // unapproved or revoked records, or nil if not found.
 func (sm *StateMachine) NodeRecord(meshID string, nodeID []byte) *v1alpha1.NodeRecord {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
 	slot, rt, ok := sm.lookupMeshSlotAndRuntimeLocked(meshID)
 	if !ok || rt == nil || len(nodeID) == 0 {
 		return nil
@@ -113,8 +113,8 @@ func (sm *StateMachine) NodeRecord(meshID string, nodeID []byte) *v1alpha1.NodeR
 // IsCertRevoked reports whether the given node or certificate serial is revoked
 // in DomainNodes, DomainCRLs, or the mesh's latest sealed CRL.
 func (sm *StateMachine) IsCertRevoked(meshID string, serial uint64, nodeID []byte) bool {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
 	slot, rt, ok := sm.lookupMeshSlotAndRuntimeLocked(meshID)
 	if !ok || rt == nil {
 		return false
@@ -173,22 +173,22 @@ func crlEntriesMatch(entries []*v1alpha1.RevokedCertEntry, serial uint64, nodeID
 
 // LastOp returns the highest committed op applied.
 func (sm *StateMachine) LastOp() protocol.Op {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
 	return sm.lastOp
 }
 
 // FormatVersion returns the authoritative ClusterMeta format version.
 func (sm *StateMachine) FormatVersion() uint32 {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
 	return sm.formatVersion
 }
 
 // CheckIPUniqueness verifies no two active nodes in any mesh share an IPv4 or IPv6 lease.
 func (sm *StateMachine) CheckIPUniqueness() error {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
 	for _, slot := range sm.sortedMeshSlotsLocked() {
 		if err := sm.checkMeshIPUniquenessLocked(slot); err != nil {
 			return err
@@ -228,9 +228,69 @@ func claimUniqueIP(used map[string]string, ip, nodeID, family string, slot uint3
 
 // ShardCount returns the total number of shards currently stored.
 func (sm *StateMachine) ShardCount() int {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
 	return sm.shards.Len()
+}
+
+// ListMeshes returns cloned MeshMetaAndPolicyShard snapshots for every mesh.
+func (sm *StateMachine) ListMeshes() []*v1alpha1.MeshMetaAndPolicyShard {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	slots := sm.sortedMeshSlotsLocked()
+	out := make([]*v1alpha1.MeshMetaAndPolicyShard, 0, len(slots))
+	for _, slot := range slots {
+		if m := sm.getMeshMetaLocked(slot); m != nil {
+			out = append(out, m.CloneVT())
+		}
+	}
+	return out
+}
+
+// ListAllNodes returns cloned NodeRecord entries (including pending and revoked) for meshID.
+func (sm *StateMachine) ListAllNodes(meshID string) []*v1alpha1.NodeRecord {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	slot, _, ok := sm.lookupMeshSlotAndRuntimeLocked(meshID)
+	if !ok {
+		return nil
+	}
+	var out []*v1alpha1.NodeRecord
+	for _, k := range sm.meshDomainKeysLocked(slot, DomainNodes) {
+		s, exists := sm.shards.Get(k)
+		if !exists || s.payload.GetNodesBucket() == nil {
+			continue
+		}
+		for _, n := range s.payload.GetNodesBucket().Nodes {
+			if n != nil {
+				out = append(out, n.CloneVT())
+			}
+		}
+	}
+	return out
+}
+
+// ListPreAuthKeys returns cloned PreAuthKeyRecord entries for meshID.
+func (sm *StateMachine) ListPreAuthKeys(meshID string) []*v1alpha1.PreAuthKeyRecord {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	slot, _, ok := sm.lookupMeshSlotAndRuntimeLocked(meshID)
+	if !ok {
+		return nil
+	}
+	var out []*v1alpha1.PreAuthKeyRecord
+	for _, k := range sm.meshDomainKeysLocked(slot, DomainUsersGroupsAndPreAuth) {
+		s, exists := sm.shards.Get(k)
+		if !exists || s.payload.GetUsersPreAuthBucket() == nil {
+			continue
+		}
+		for _, pak := range s.payload.GetUsersPreAuthBucket().PreAuthKeys {
+			if pak != nil {
+				out = append(out, pak.CloneVT())
+			}
+		}
+	}
+	return out
 }
 
 func (sm *StateMachine) sortedMeshSlotsLocked() []uint32 {

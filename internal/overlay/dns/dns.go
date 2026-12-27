@@ -97,6 +97,7 @@ type Config struct {
 	ExitNodeActive    bool
 	ExitNodeUpstreams []string // global DNS override when Exit Node is active or OverrideLocalDNS is set
 	OverrideLocalDNS  bool
+	IPv4Only          bool // suppresses ServiceIPv6 and AAAA responses (e.g. StrictCamouflage)
 	InteropZoneCIDRs  []netip.Prefix
 	Detector          LocalDaemonDetector
 	Forwarder         ForwardFunc
@@ -114,6 +115,7 @@ type Responder struct {
 	meshFQDNSuffix    string // e.g. "ops.ivmesh.internal."
 	serviceIPv4       netip.Addr
 	serviceIPv6       netip.Addr
+	ipv4Only          bool
 	ttl               uint32
 	peers             map[string]PeerRecord    // fqdn -> record
 	reverse           map[netip.Addr]string    // ip -> fqdn
@@ -181,13 +183,18 @@ func NewResponder(cfg Config) *Responder {
 		fwd = defaultForwardDNS
 	}
 
+	svcV6 := cfg.ServiceIPv6.WithZone("")
+	if cfg.IPv4Only {
+		svcV6 = netip.Addr{}
+	}
 	r := &Responder{
 		meshSlug:          slug,
 		meshSlugReserved:  reservedSlug,
 		domainSuffix:      suffix,
 		meshFQDNSuffix:    meshSuffix,
 		serviceIPv4:       cfg.ServiceIPv4.WithZone("").Unmap(),
-		serviceIPv6:       cfg.ServiceIPv6.WithZone(""),
+		serviceIPv6:       svcV6,
+		ipv4Only:          cfg.IPv4Only,
 		ttl:               ttl,
 		peers:             make(map[string]PeerRecord),
 		reverse:           make(map[netip.Addr]string),
@@ -216,15 +223,45 @@ func NewResponder(cfg Config) *Responder {
 }
 
 // IsServiceIP reports whether dst matches this responder's intercepted IPv4 or IPv6 service IP.
+// serviceIPv4 and serviceIPv6 are immutable after NewResponder, so no lock is required.
 func (r *Responder) IsServiceIP(dst netip.Addr) bool {
 	if !dst.IsValid() {
 		return false
 	}
 	dst = dst.WithZone("").Unmap()
-	r.mu.RLock()
-	defer r.mu.RUnlock()
 	return (r.serviceIPv4.IsValid() && dst == r.serviceIPv4) ||
 		(r.serviceIPv6.IsValid() && dst == r.serviceIPv6)
+}
+
+// ServiceIPv4 returns the responder's immutable IPv4 service address.
+func (r *Responder) ServiceIPv4() netip.Addr { return r.serviceIPv4 }
+
+// ServiceIPv6 returns the responder's immutable IPv6 service address (zero when IPv4Only).
+func (r *Responder) ServiceIPv6() netip.Addr { return r.serviceIPv6 }
+
+// LookupPeerIP resolves a MagicDNS FQDN or short peer hostname to a peer overlay IP.
+func (r *Responder) LookupPeerIP(host string) (netip.Addr, bool) {
+	trimmed := strings.ToLower(strings.TrimSpace(host))
+	if trimmed == "" {
+		return netip.Addr{}, false
+	}
+	candidates := []string{canonicalFQDN(trimmed)}
+	if !strings.Contains(trimmed, ".") && isValidDNSLabel(trimmed) {
+		candidates = append(candidates, canonicalFQDN(trimmed+"."+strings.TrimSuffix(r.meshFQDNSuffix, ".")))
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, fqdn := range candidates {
+		if rec, ok := r.peers[fqdn]; ok {
+			if rec.IPv4.IsValid() {
+				return rec.IPv4, true
+			}
+			if !r.ipv4Only && rec.IPv6.IsValid() {
+				return rec.IPv6, true
+			}
+		}
+	}
+	return netip.Addr{}, false
 }
 
 // SetPeers replaces the MagicDNS peer map (<node>.<mesh>.ivmesh.internal).
@@ -319,11 +356,35 @@ func (r *Responder) SetExitNodeOverride(active bool, upstreams []string) {
 // HandleWireQuery processes a raw DNS wire message (intercepted in-process before kernel TUN
 // injection) and returns the raw DNS wire response.
 func (r *Responder) HandleWireQuery(ctx context.Context, raw []byte) ([]byte, error) {
+	return r.HandleWireQueryMaxSize(ctx, raw, 0)
+}
+
+// HandleWireQueryMaxSize processes a raw DNS wire query and truncates the
+// response strictly to min(maxPayload, clientEDNS0Or512) before packing.
+func (r *Responder) HandleWireQueryMaxSize(ctx context.Context, raw []byte, maxPayload int) ([]byte, error) {
 	req := new(mdns.Msg)
 	if err := req.Unpack(raw); err != nil {
 		return nil, fmt.Errorf("dns: unpack query: %w", err)
 	}
 	resp := r.Resolve(ctx, req)
+
+	clientCap := 512
+	if opt := req.IsEdns0(); opt != nil && int(opt.UDPSize()) > clientCap {
+		clientCap = int(opt.UDPSize())
+	}
+	effectiveCap := clientCap
+	if maxPayload > 0 && maxPayload < effectiveCap {
+		effectiveCap = maxPayload
+	}
+	if effectiveCap > 0 {
+		resp.Truncate(effectiveCap)
+		if resp.Len() > effectiveCap {
+			resp.Answer = nil
+			resp.Ns = nil
+			resp.Extra = nil
+			resp.Truncated = true
+		}
+	}
 	return resp.Pack()
 }
 
@@ -407,6 +468,11 @@ func findBestSplitForwarder(qname string, splitList []SplitForwarder) *SplitForw
 }
 
 func (r *Responder) forwardExternal(ctx context.Context, req, resp *mdns.Msg, qname string, snap resolveSnapshot) *mdns.Msg {
+	if r.ipv4Only && len(req.Question) > 0 && req.Question[0].Qtype == mdns.TypeAAAA {
+		resp.Authoritative = false
+		resp.Rcode = mdns.RcodeSuccess
+		return resp
+	}
 	if r.isAutoDisabledLegacyDomain(qname) {
 		resp.Authoritative = false
 		resp.Rcode = mdns.RcodeRefused
@@ -508,6 +574,9 @@ func (r *Responder) forwardToList(ctx context.Context, upstreams []string, req *
 		if enforceInteropCIDR {
 			ans = filterAnswersByCIDR(ans, interopCIDRs)
 		}
+		if r.ipv4Only {
+			ans = stripAAAARecords(ans)
+		}
 		return ans, nil
 	}
 	if lastErr == nil {
@@ -550,7 +619,33 @@ func filterRRSliceByCIDR(rrs []mdns.RR, cidrs []netip.Prefix) []mdns.RR {
 	return kept
 }
 
+func stripAAAARecords(msg *mdns.Msg) *mdns.Msg {
+	if msg == nil {
+		return nil
+	}
+	msg.Answer = stripAAAASlice(msg.Answer)
+	msg.Ns = stripAAAASlice(msg.Ns)
+	msg.Extra = stripAAAASlice(msg.Extra)
+	return msg
+}
+
+func stripAAAASlice(rrs []mdns.RR) []mdns.RR {
+	if len(rrs) == 0 {
+		return rrs
+	}
+	kept := make([]mdns.RR, 0, len(rrs))
+	for _, rr := range rrs {
+		if _, isAAAA := rr.(*mdns.AAAA); !isAAAA {
+			kept = append(kept, rr)
+		}
+	}
+	return kept
+}
+
 func (r *Responder) appendAddrAnswers(resp *mdns.Msg, q mdns.Question, v4, v6 netip.Addr) {
+	if r.ipv4Only {
+		v6 = netip.Addr{}
+	}
 	switch q.Qtype {
 	case mdns.TypeA:
 		if v4.IsValid() {
@@ -638,32 +733,69 @@ type RollbackJournal struct {
 	Path string
 }
 
-// JournalEntry records a single reversible OS DNS change.
+// JournalEntry records a single reversible OS DNS or firewall leak-guard change.
 type JournalEntry struct {
-	Platform  string    `json:"platform"`
-	Target    string    `json:"target"`
-	Backup    string    `json:"backup"`
-	UpdatedAt time.Time `json:"updatedAt"`
-	GlobalDNS bool      `json:"globalDns"`
+	Platform      string    `json:"platform"`
+	Target        string    `json:"target"`
+	Backup        string    `json:"backup,omitempty"`
+	ManagedFiles  []string  `json:"managedFiles,omitempty"`
+	SymlinkTarget string    `json:"symlinkTarget,omitempty"`
+	FirewallGroup string    `json:"firewallGroup,omitempty"`
+	UpdatedAt     time.Time `json:"updatedAt"`
+	GlobalDNS     bool      `json:"globalDns"`
 }
 
-// Save atomically persists a DNS rollback journal entry.
+// Save atomically persists a DNS rollback journal entry (0600, synced, rejecting symlinks).
 func (j RollbackJournal) Save(entry JournalEntry) error {
 	if j.Path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(j.Path), 0o700); err != nil {
+	if info, err := os.Lstat(j.Path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("dns: refusing to overwrite symlink rollback journal %s", j.Path)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	dir := filepath.Dir(j.Path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(entry, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := j.Path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(j.Path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, j.Path)
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, j.Path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // Load reads an existing rollback journal entry if present.

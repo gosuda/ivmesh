@@ -9,6 +9,7 @@ import (
 	"time"
 
 	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
+	"gosuda.org/ivmesh/internal/crypto/cert"
 	"gosuda.org/ivmesh/internal/crypto/sign"
 	"z.gfire.dev/supervsr/replication"
 	"z.gfire.dev/supervsr/replication/protocol"
@@ -567,8 +568,17 @@ func assertConsistentBatchRev(t *testing.T, sm *StateMachine, meshID string, rep
 	if meta.MeshRevision != wantRev {
 		t.Fatalf("MeshMeta.MeshRevision = %d, want %d", meta.MeshRevision, wantRev)
 	}
+	var polSpec *v1alpha1.UnsealedSpec
+	for _, sp := range meta.UnsealedSpecs {
+		if sp.Kind == v1alpha1.SignatureTargetKind_SIGNATURE_TARGET_KIND_POLICY_EPOCH {
+			polSpec = sp
+		}
+	}
+	if polSpec == nil {
+		t.Fatal("expected pending unsealed policy spec")
+	}
 	var pb v1alpha1.PolicyEpochBody
-	if err := pb.UnmarshalVT(meta.SealedPolicy.BodyBytes); err != nil {
+	if err := pb.UnmarshalVT(polSpec.BodyBytes); err != nil {
 		t.Fatalf("unmarshal policy: %v", err)
 	}
 	if pb.MeshRevision != wantRev {
@@ -1038,7 +1048,8 @@ func buildCertSealBatchCmds(
 	if err != nil {
 		t.Fatal(err)
 	}
-	certDigest := sha512Bytes(certBodyBytes)
+	certDigestArr := cert.NodeCertProtoSignDigest(certBodyBytes)
+	certDigest := certDigestArr[:]
 	sig0, err := s.Sign(rand.Reader, repPrivs[0], certDigest)
 	if err != nil {
 		t.Fatal(err)

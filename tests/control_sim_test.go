@@ -308,13 +308,19 @@ func (h *ctlSimHarness) verifyQuorumSignAndRevoke(t *testing.T, repPrivs, repIDs
 		t.Fatal("Phase-1 CertSpecCommit must not be sealed")
 	}
 	ctlWaitOp(t, h.cluster, h.machines, specRep.ClusterOp)
-	pending := h.machines[0].UnsealedSpecs()
-	if len(pending) != 1 {
-		t.Fatalf("expected 1 unsealed spec, got %d", len(pending))
+	var certPending *v1alpha1.UnsealedSpec
+	for _, p := range h.machines[0].UnsealedSpecs() {
+		if p.Spec.Kind == v1alpha1.SignatureTargetKind_SIGNATURE_TARGET_KIND_NODE_CERT {
+			certPending = p.Spec
+			break
+		}
+	}
+	if certPending == nil {
+		t.Fatal("expected 1 unsealed NODE_CERT spec")
 	}
 	s := sign.Default()
-	sig0, _ := s.Sign(rand.Reader, repPrivs[0], pending[0].Spec.DigestSha512)
-	sig1, _ := s.Sign(rand.Reader, repPrivs[1], pending[0].Spec.DigestSha512)
+	sig0, _ := s.Sign(rand.Reader, repPrivs[0], certPending.DigestSha512)
+	sig1, _ := s.Sign(rand.Reader, repPrivs[1], certPending.DigestSha512)
 	sigRep := ctlReply(t, ctlSubmit(t, h.cluster, h.client, h.ev, ctlBatch(t, &v1alpha1.ControlCommand{
 		MeshId: "prod",
 		Body: &v1alpha1.ControlCommand_SignatureInstallBatch{
@@ -324,14 +330,14 @@ func (h *ctlSimHarness) verifyQuorumSignAndRevoke(t *testing.T, repPrivs, repIDs
 						Kind:                v1alpha1.SignatureTargetKind_SIGNATURE_TARGET_KIND_NODE_CERT,
 						TargetId:            ctlNodeID(1),
 						TargetEpochOrSerial: 1,
-						DigestSha512:        pending[0].Spec.DigestSha512,
+						DigestSha512:        certPending.DigestSha512,
 						Signature:           &v1alpha1.QuorumSignature{SignerReplicaId: repIDs[0], SignSuiteId: uint32(s.ID()), Signature: sig0},
 					},
 					{
 						Kind:                v1alpha1.SignatureTargetKind_SIGNATURE_TARGET_KIND_NODE_CERT,
 						TargetId:            ctlNodeID(1),
 						TargetEpochOrSerial: 1,
-						DigestSha512:        pending[0].Spec.DigestSha512,
+						DigestSha512:        certPending.DigestSha512,
 						Signature:           &v1alpha1.QuorumSignature{SignerReplicaId: repIDs[1], SignSuiteId: uint32(s.ID()), Signature: sig1},
 					},
 				},

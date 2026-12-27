@@ -22,8 +22,16 @@ const (
 	TailscaleLinuxFwMark     uint32 = 0x80000
 )
 
+// MountedMeshRoute associates a mounted mesh CIDR with its own TUN device
+// inside Linux Exit Node table 5300 so multi-mesh traffic never blackholes.
+type MountedMeshRoute struct {
+	Prefix netip.Prefix
+	Device string
+}
+
 // ExitNodeConfig specifies dual-stack Exit Node routing and loop prevention parameters.
 type ExitNodeConfig struct {
+	MeshSlug             string
 	TUNName              string
 	HasIPv4              bool
 	HasIPv6              bool
@@ -31,6 +39,7 @@ type ExitNodeConfig struct {
 	LinuxTable           int
 	LinuxFwMark          uint32
 	LinuxFwMarkMask      uint32
+	MountedMeshRoutes    []MountedMeshRoute
 	MountedMeshCIDRs     []netip.Prefix
 	ApprovedSubnetRoutes []netip.Prefix
 	UplinkInterface      string
@@ -66,10 +75,11 @@ type LinuxExitNodePlan struct {
 	Routes []RouteSpec
 }
 
-func buildExitNodeRules(table int, mark, mask uint32, allowLAN bool) []PolicyRule {
+func buildExitNodeRules(table int, mark, mask uint32, hasIPv4, hasIPv6, allowLAN bool) []PolicyRule {
 	tableStr := fmt.Sprintf("%d", table)
 	rules := make([]PolicyRule, 0, 6)
 	for _, fam := range []int{4, 6} {
+		famEnabled := (fam == 4 && hasIPv4) || (fam == 6 && hasIPv6)
 		// Priority 5210: bypass packets marked with ivmesh underlay fwmark (0x40000/0x40000) to main table.
 		rules = append(rules, PolicyRule{
 			Family:            fam,
@@ -79,8 +89,9 @@ func buildExitNodeRules(table int, mark, mask uint32, allowLAN bool) []PolicyRul
 			FwMark:            mark,
 			FwMarkMask:        mask,
 		})
-		if allowLAN {
-			// Priority 5230: preserve local LAN non-default routes when allow-lan-access is enabled.
+		if allowLAN && famEnabled {
+			// Priority 5230: preserve local LAN non-default routes ONLY for enabled IP families
+			// so disabled families cannot leak over on-link prefixes or SLAAC RDNSS.
 			rules = append(rules, PolicyRule{
 				Family:            fam,
 				Priority:          5230,
@@ -105,7 +116,7 @@ func buildExitNodeRules(table int, mark, mask uint32, allowLAN bool) []PolicyRul
 func buildExitNodeRoutes(cfg ExitNodeConfig, table int) []RouteSpec {
 	var routes []RouteSpec
 	seen := make(map[netip.Prefix]struct{})
-	addRoute := func(p netip.Prefix) {
+	addRoute := func(p netip.Prefix, dev string) {
 		p, ok := NormalizePrefix(p)
 		if !ok || p.Bits() == 0 {
 			return
@@ -118,18 +129,24 @@ func buildExitNodeRoutes(cfg ExitNodeConfig, table int) []RouteSpec {
 		if p.Addr().Is4() {
 			fam = 4
 		}
+		if dev == "" {
+			dev = cfg.TUNName
+		}
 		routes = append(routes, RouteSpec{
 			Family: fam,
 			Table:  table,
 			Dst:    p,
-			Device: cfg.TUNName,
+			Device: dev,
 		})
 	}
+	for _, mr := range cfg.MountedMeshRoutes {
+		addRoute(mr.Prefix, mr.Device)
+	}
 	for _, p := range cfg.MountedMeshCIDRs {
-		addRoute(p)
+		addRoute(p, cfg.TUNName)
 	}
 	for _, p := range cfg.ApprovedSubnetRoutes {
-		addRoute(p)
+		addRoute(p, cfg.TUNName)
 	}
 	routes = append(routes, defaultExitRoute(4, table, netip.MustParsePrefix("0.0.0.0/0"), cfg.TUNName, cfg.HasIPv4))
 	routes = append(routes, defaultExitRoute(6, table, netip.MustParsePrefix("::/0"), cfg.TUNName, cfg.HasIPv6))
@@ -174,7 +191,7 @@ func BuildLinuxExitNodePlan(cfg ExitNodeConfig) (LinuxExitNodePlan, error) {
 		Table:  table,
 		FwMark: mark,
 		Mask:   mask,
-		Rules:  buildExitNodeRules(table, mark, mask, cfg.AllowLANAccess),
+		Rules:  buildExitNodeRules(table, mark, mask, cfg.HasIPv4, cfg.HasIPv6, cfg.AllowLANAccess),
 		Routes: buildExitNodeRoutes(cfg, table),
 	}, nil
 }
@@ -233,6 +250,21 @@ func SocketControlFunc(cfg SocketControlConfig) func(network, address string, c 
 			ctrlErr = applyPlatformSocketBypass(fd, network, mark, cfg.ExitNodeActive, cfg.UplinkIndex)
 		})
 		if err != nil {
+			return err
+		}
+		return ctrlErr
+	}
+}
+
+// BindSocketToInterface returns a net.Dialer.Control hook binding sockets
+// strictly to the specified OS network interface (e.g. a mesh TUN device) so
+// traffic can never escape out the physical underlay NIC.
+func BindSocketToInterface(ifaceName string, ifaceIdx int) func(network, address string, c syscall.RawConn) error {
+	return func(network, _ string, c syscall.RawConn) error {
+		var ctrlErr error
+		if err := c.Control(func(fd uintptr) {
+			ctrlErr = bindPlatformSocketToInterface(fd, network, ifaceName, ifaceIdx)
+		}); err != nil {
 			return err
 		}
 		return ctrlErr

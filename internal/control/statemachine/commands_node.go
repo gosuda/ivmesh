@@ -3,9 +3,11 @@ package statemachine
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"sort"
 
 	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
+	"gosuda.org/ivmesh/internal/crypto/cert"
 	"z.gfire.dev/supervsr/replication/protocol"
 )
 
@@ -13,7 +15,7 @@ import (
 
 func (sm *StateMachine) applyCreateMeshLocked(
 	op protocol.Op,
-	_ uint64,
+	tsNano uint64,
 	meshID string,
 	cmd *v1alpha1.CreateMeshCmd,
 ) (*v1alpha1.ControlCommandResult, uint32, []DeltaEvent, []ShardKey) {
@@ -34,7 +36,7 @@ func (sm *StateMachine) applyCreateMeshLocked(
 	sm.nextMeshSlot++
 	sm.registerMeshInClusterMetaLocked(op, meshID, slot)
 	rt := sm.ensureMeshRuntimeLocked(slot, meshID)
-	meta := sm.initMeshMetaLocked(op, slot, meshID, cmd, rt)
+	meta := sm.initMeshMetaLocked(op, tsNano, slot, meshID, cmd, rt)
 
 	// Allocate Domain 2 bucket 0.
 	nKey := MakeShardKey(DomainNodes, slot, 0)
@@ -76,6 +78,7 @@ func (sm *StateMachine) registerMeshInClusterMetaLocked(op protocol.Op, meshID s
 
 func (sm *StateMachine) initMeshMetaLocked(
 	op protocol.Op,
+	tsNano uint64,
 	slot uint32,
 	meshID string,
 	cmd *v1alpha1.CreateMeshCmd,
@@ -93,21 +96,63 @@ func (sm *StateMachine) initMeshMetaLocked(
 
 	if cmd.InitialPolicy != nil {
 		stripped := stripPolicy(cmd.InitialPolicy)
+		issuedAt := max(int64(tsNano/1e9), 1)
 		bodyBytes, _ := (&v1alpha1.PolicyEpochBody{
 			MeshId:       meshID,
 			PolicyEpoch:  1,
+			RootEpoch:    extractTrustBundleRootEpoch(meta.TrustBundle),
 			MeshRevision: 1,
+			IssuedAtUnix: issuedAt,
 			Policy:       stripped,
 		}).MarshalVT()
 		meta.CurrentPolicyEpoch = 1
-		meta.SealedPolicy = &v1alpha1.SignedPolicyEpoch{BodyBytes: bodyBytes}
+		sm.enqueueUnsealedPolicySpecLocked(slot, meta, tsNano, 1, 1, bodyBytes)
 	}
 	sm.syncDomainTableLocked(meta, DomainNodes, rt.dirs[DomainNodes])
 	return meta
 }
 
+func extractTrustBundleRootEpoch(tb *v1alpha1.SignedReplicaTrustBundle) uint64 {
+	if tb == nil || len(tb.BodyBytes) == 0 {
+		return 0
+	}
+	var body v1alpha1.ReplicaTrustBundleBody
+	if err := body.UnmarshalVT(tb.BodyBytes); err != nil {
+		return 0
+	}
+	return body.RootEpoch
+}
+
+func (sm *StateMachine) enqueueUnsealedPolicySpecLocked(
+	slot uint32,
+	mMeta *v1alpha1.MeshMetaAndPolicyShard,
+	tsNano uint64,
+	epoch, rev uint64,
+	bodyBytes []byte,
+) {
+	digest := cert.PolicyEpochProtoSignDigest(bodyBytes)
+	exp := int64(tsNano) + UnsealedSpecTTLNs
+	spec := &v1alpha1.UnsealedSpec{
+		Kind:          v1alpha1.SignatureTargetKind_SIGNATURE_TARGET_KIND_POLICY_EPOCH,
+		SerialOrEpoch: epoch,
+		MeshRevision:  rev,
+		BodyBytes:     bytes.Clone(bodyBytes),
+		DigestSha512:  bytes.Clone(digest[:]),
+		ExpiresAtNano: exp,
+	}
+	mMeta.UnsealedSpecs = append(mMeta.UnsealedSpecs, spec)
+	sortUnsealedSpecs(mMeta.UnsealedSpecs)
+	sm.expiries.pushItem(expiryItem{
+		expiresAtNano: exp,
+		meshSlot:      slot,
+		kind:          expiryUnsealedSpec,
+		key:           unsealedSpecKey(spec.Kind, spec.TargetId, spec.SerialOrEpoch),
+	})
+}
+
 func (sm *StateMachine) applyUpdateTrustBundleLocked(
 	op protocol.Op,
+	tsNano uint64,
 	meshID string,
 	cmd *v1alpha1.UpdateTrustBundleCmd,
 ) (*v1alpha1.ControlCommandResult, uint32, []DeltaEvent, []ShardKey) {
@@ -118,6 +163,10 @@ func (sm *StateMachine) applyUpdateTrustBundleLocked(
 	if cmd == nil || cmd.TrustBundle == nil {
 		return errResult(v1alpha1.CommandStatus_COMMAND_STATUS_INVALID_ARGUMENT, "missing trust bundle"), 0, nil, nil
 	}
+	prevMeta := sm.getMeshMetaLocked(slot)
+	if err := validateTrustBundleRotation(prevMeta.TrustBundle, cmd.TrustBundle, meshID, int64(tsNano/1e9)); err != nil {
+		return errResult(v1alpha1.CommandStatus_COMMAND_STATUS_UNAUTHORIZED, err.Error()), 0, nil, nil
+	}
 	meta := sm.mutableMeshMetaLocked(slot, op)
 	meta.TrustBundle = cmd.TrustBundle.CloneVT()
 	rev := sm.nextBatchRevisionLocked(slot, op)
@@ -125,6 +174,31 @@ func (sm *StateMachine) applyUpdateTrustBundleLocked(
 		Status:       v1alpha1.CommandStatus_COMMAND_STATUS_OK,
 		MeshRevision: rev,
 	}, slot, []DeltaEvent{{Kind: DeltaMeshUpdated}}, nil
+}
+
+func validateTrustBundleRotation(
+	prev, next *v1alpha1.SignedReplicaTrustBundle,
+	meshID string,
+	nowUnix int64,
+) error {
+	if prev == nil || len(prev.BodyBytes) == 0 || len(prev.RootSignature) == 0 {
+		return nil
+	}
+	var prevBody v1alpha1.ReplicaTrustBundleBody
+	if err := prevBody.UnmarshalVT(prev.BodyBytes); err != nil {
+		return fmt.Errorf("statemachine: decode existing trust bundle: %w", err)
+	}
+	if len(prevBody.RootPublicKey) == 0 {
+		return nil
+	}
+	_, _, err := cert.VerifyAndConvertTrustBundle(next, cert.TrustBundleVerifyParams{
+		ExpectedMeshID:    meshID,
+		PinnedRootPub:     prevBody.RootPublicKey,
+		PinnedRootSuiteID: uint16(prevBody.RootSignSuiteId),
+		MinRootEpoch:      prevBody.RootEpoch + 1,
+		NowUnix:           nowUnix,
+	})
+	return err
 }
 
 type enrollIPAllocation struct {
@@ -563,6 +637,7 @@ func (sm *StateMachine) applyUpdateRoutesLocked(
 
 func (sm *StateMachine) applyUpdatePolicyLocked(
 	op protocol.Op,
+	tsNano uint64,
 	meshID string,
 	cmd *v1alpha1.UpdatePolicyCmd,
 ) (*v1alpha1.ControlCommandResult, uint32, []DeltaEvent, []ShardKey) {
@@ -581,22 +656,26 @@ func (sm *StateMachine) applyUpdatePolicyLocked(
 	mMeta := sm.mutableMeshMetaLocked(slot, op)
 	mMeta.CurrentPolicyEpoch++
 	stripped := stripPolicy(cmd.Policy)
+	issuedAt := max(int64(tsNano/1e9), 1)
 	bodyBytes, _ := (&v1alpha1.PolicyEpochBody{
 		MeshId:       meshID,
 		PolicyEpoch:  mMeta.CurrentPolicyEpoch,
+		RootEpoch:    extractTrustBundleRootEpoch(mMeta.TrustBundle),
 		MeshRevision: rev,
+		IssuedAtUnix: issuedAt,
 		Policy:       stripped,
 	}).MarshalVT()
-	mMeta.SealedPolicy = &v1alpha1.SignedPolicyEpoch{BodyBytes: bodyBytes}
+	sm.enqueueUnsealedPolicySpecLocked(slot, mMeta, tsNano, mMeta.CurrentPolicyEpoch, rev, bodyBytes)
 	return &v1alpha1.ControlCommandResult{
 		Status:                v1alpha1.CommandStatus_COMMAND_STATUS_OK,
 		MeshRevision:          rev,
 		AssignedSerialOrEpoch: mMeta.CurrentPolicyEpoch,
-	}, slot, []DeltaEvent{{Kind: DeltaPolicyUpdated}}, nil
+	}, slot, nil, nil
 }
 
 // applyRevokeNodeLocked removes the node from active visibility immediately in Phase 1
-// (emitting NodeRemoved without waiting for CRL sealing) and records the revoked serial in Domain 3.
+// (emitting NodeRemoved without waiting for CRL sealing), records the revoked serial
+// in Domain 3, and enqueues an unsealed CRL spec for Phase-2 quorum sealing.
 func (sm *StateMachine) applyRevokeNodeLocked(
 	op protocol.Op,
 	tsNano uint64,
@@ -627,10 +706,10 @@ func (sm *StateMachine) applyRevokeNodeLocked(
 		Reason:           cmd.Reason,
 	}
 	crlKey, crlEpoch := sm.recordRevokedCertLocked(slot, op, rt, entry)
+	sm.enqueueUnsealedCRLSpecLocked(slot, op, tsNano, meshID, crlEpoch, rev)
 
 	events := []DeltaEvent{
 		{Kind: DeltaNodeRemoved, EntityID: bytes.Clone(cmd.NodeId), BucketShardKey: shardKey},
-		{Kind: DeltaCRLUpdated, EntityID: bytes.Clone(cmd.NodeId), BucketShardKey: crlKey},
 	}
 	return &v1alpha1.ControlCommandResult{
 		Status:                v1alpha1.CommandStatus_COMMAND_STATUS_OK,
@@ -638,6 +717,68 @@ func (sm *StateMachine) applyRevokeNodeLocked(
 		NodeId:                bytes.Clone(cmd.NodeId),
 		AssignedSerialOrEpoch: crlEpoch,
 	}, slot, events, []ShardKey{shardKey, crlKey}
+}
+
+func (sm *StateMachine) enqueueUnsealedCRLSpecLocked(
+	slot uint32,
+	op protocol.Op,
+	tsNano uint64,
+	meshID string,
+	crlEpoch, rev uint64,
+) {
+	entries := sm.collectActiveCRLEntriesLocked(slot)
+	mMeta := sm.mutableMeshMetaLocked(slot, op)
+	issuedAt := max(int64(tsNano/1e9), 1)
+	bodyBytes, err := (&v1alpha1.CRLBody{
+		MeshId:       meshID,
+		CrlEpoch:     crlEpoch,
+		RootEpoch:    extractTrustBundleRootEpoch(mMeta.TrustBundle),
+		IssuedAtUnix: issuedAt,
+		Entries:      entries,
+	}).MarshalVT()
+	if err != nil {
+		return
+	}
+	digest := cert.CRLProtoSignDigest(bodyBytes)
+	exp := int64(tsNano) + UnsealedSpecTTLNs
+	spec := &v1alpha1.UnsealedSpec{
+		Kind:          v1alpha1.SignatureTargetKind_SIGNATURE_TARGET_KIND_CRL,
+		SerialOrEpoch: crlEpoch,
+		MeshRevision:  rev,
+		BodyBytes:     bodyBytes,
+		DigestSha512:  bytes.Clone(digest[:]),
+		ExpiresAtNano: exp,
+	}
+	mMeta.UnsealedSpecs = append(mMeta.UnsealedSpecs, spec)
+	sortUnsealedSpecs(mMeta.UnsealedSpecs)
+	sm.expiries.pushItem(expiryItem{
+		expiresAtNano: exp,
+		meshSlot:      slot,
+		kind:          expiryUnsealedSpec,
+		key:           unsealedSpecKey(spec.Kind, spec.TargetId, spec.SerialOrEpoch),
+	})
+}
+
+func (sm *StateMachine) collectActiveCRLEntriesLocked(slot uint32) []*v1alpha1.RevokedCertEntry {
+	var out []*v1alpha1.RevokedCertEntry
+	for _, k := range sm.meshDomainKeysLocked(slot, DomainCRLs) {
+		s, exists := sm.shards.Get(k)
+		if !exists || s.payload.GetCrlBucket() == nil {
+			continue
+		}
+		for _, e := range s.payload.GetCrlBucket().Entries {
+			if e != nil {
+				out = append(out, e.CloneVT())
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CertSerial != out[j].CertSerial {
+			return out[i].CertSerial < out[j].CertSerial
+		}
+		return bytes.Compare(out[i].NodeId, out[j].NodeId) < 0
+	})
+	return out
 }
 
 func (sm *StateMachine) markNodeRevokedLocked(

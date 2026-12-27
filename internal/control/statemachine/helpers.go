@@ -12,6 +12,7 @@ import (
 
 	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
 	"gosuda.org/ivmesh/internal/config"
+	"gosuda.org/ivmesh/internal/crypto/cert"
 	"gosuda.org/ivmesh/internal/crypto/sign"
 )
 
@@ -359,10 +360,8 @@ func unsealedSpecKey(kind v1alpha1.SignatureTargetKind, targetID []byte, serialO
 // NodeEndpointsSignBytes returns the domain-separated SHA-512 digest signed by
 // a node's identity key for SignedNodeEndpoints.
 func NodeEndpointsSignBytes(bodyBytes []byte) []byte {
-	h := sha512.New()
-	h.Write([]byte("ivmesh-node-endpoints-v1"))
-	h.Write(bodyBytes)
-	return h.Sum(nil)
+	d := cert.NodeEndpointsProtoSignDigest(bodyBytes)
+	return d[:]
 }
 
 type endpointVerifyInput struct {
@@ -395,6 +394,9 @@ func verifyEndpointsBody(in endpointVerifyInput) (v1alpha1.CommandStatus, string
 	}
 	if eb.MeshId != in.meshID || !bytes.Equal(eb.NodeId, in.nodeID) {
 		return v1alpha1.CommandStatus_COMMAND_STATUS_UNAUTHORIZED, "endpoints body mesh_id/node_id mismatch"
+	}
+	if eb.Seq == 0 {
+		return v1alpha1.CommandStatus_COMMAND_STATUS_INVALID_ARGUMENT, "endpoints seq must be >= 1"
 	}
 	if eb.ExpiresAtUnix <= 0 {
 		return v1alpha1.CommandStatus_COMMAND_STATUS_INVALID_ARGUMENT, "endpoints expires_at_unix required"

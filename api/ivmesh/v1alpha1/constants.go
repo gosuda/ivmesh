@@ -47,6 +47,7 @@ const (
 	// ConnectRPC procedure paths for ivmesh-control.
 	ProcedureControlAuthHandshake    = "/ivmesh.v1alpha1.ControlAuthService/Handshake"
 	ProcedureControlEnroll           = "/ivmesh.v1alpha1.ControlService/Enroll"
+	ProcedureControlFetchCert        = "/ivmesh.v1alpha1.ControlService/FetchCert"
 	ProcedureControlSubmitBatch      = "/ivmesh.v1alpha1.ControlService/SubmitBatch"
 	ProcedureControlLinearizableRead = "/ivmesh.v1alpha1.ControlService/LinearizableRead"
 	ProcedureControlSyncStream       = "/ivmesh.v1alpha1.ControlService/SyncStream"

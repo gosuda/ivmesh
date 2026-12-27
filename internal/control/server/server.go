@@ -18,6 +18,7 @@ import (
 
 	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
 	"gosuda.org/ivmesh/internal/control/statemachine"
+	"gosuda.org/ivmesh/internal/crypto/cert"
 	"gosuda.org/ivmesh/internal/crypto/controlcrypto"
 	"gosuda.org/ivmesh/internal/crypto/sign"
 	"z.gfire.dev/supervsr/replication"
@@ -32,15 +33,19 @@ const (
 	// DefaultMaxReplayNonces bounds the handshake replay nonce cache.
 	DefaultMaxReplayNonces = 65536
 
-	// DefaultMaxSessions bounds concurrent control sessions.
+	// DefaultMaxSessions bounds concurrent authenticated node control sessions.
 	DefaultMaxSessions = 16384
+
+	// DefaultMaxEnrollSessions bounds unauthenticated AuthModeEnroll sessions
+	// separately so enrollment floods cannot evict active AuthModeNode sessions.
+	DefaultMaxEnrollSessions = 1024
+
+	// DefaultEnrollSessionTTL caps AuthModeEnroll session lifetime (5 minutes).
+	DefaultEnrollSessionTTL = 5 * time.Minute
 
 	replayNonceTTL     = 5 * time.Minute
 	maxPruneStepsPerOp = 64
-
-	domCtrlChain   = "ivmesh-ctrl-chain-v1"
-	domCtrlConfirm = "ivmesh-ctrl-confirm-v1"
-	domCtrlRepSig  = "ivmesh-ctrl-replica-sig-v1"
+	maxFetchCertSkew   = 120
 )
 
 var (
@@ -66,15 +71,20 @@ type Config struct {
 	ReplicaCert             *v1alpha1.SignedReplicaCert
 	ReplicaSignSuiteID      uint16
 	ReplicaSignPrivKey      []byte
+	RequireReplicaSigning   bool
 	AllowClassicalDowngrade bool
 	OIDCVerifier            OIDCVerifier
+	// OnStateChanged optionally wakes background reconcilers after Enroll/SubmitBatch commits.
+	OnStateChanged func()
 	// AdminNodeAuthorizer optionally authorizes a verified AuthModeNode cert
 	// as an admin session allowed to submit administrative ControlCommands via
 	// SubmitBatch. When nil, no AuthModeNode session receives admin privileges.
 	AdminNodeAuthorizer func(meshID string, nodeID []byte, certBody *v1alpha1.NodeCertBody) bool
 	SessionTTL          time.Duration
+	EnrollSessionTTL    time.Duration
 	MaxReplayNonces     int
 	MaxSessions         int
+	MaxEnrollSessions   int
 }
 
 type sessionEntry struct {
@@ -95,6 +105,22 @@ type sessionRingEntry struct {
 	expiresAt time.Time
 }
 
+type sessionTable struct {
+	max   int
+	items map[[controlcrypto.SessionIDSize]byte]*sessionEntry
+	ring  []sessionRingEntry
+	head  int
+	count int
+}
+
+func newSessionTable(maxItems int) *sessionTable {
+	return &sessionTable{
+		max:   maxItems,
+		items: make(map[[controlcrypto.SessionIDSize]byte]*sessionEntry),
+		ring:  make([]sessionRingEntry, maxItems),
+	}
+}
+
 // ControlServer serves ConnectRPC Node Control RPCs wrapped in typed Cat-5
 // EncryptedEnvelope payloads over HTTPS/HTTP2 or IVNP h2c port 443.
 type ControlServer struct {
@@ -102,11 +128,8 @@ type ControlServer struct {
 	codec connect.Codec
 
 	mu              sync.RWMutex
-	maxSessions     int
-	sessions        map[[controlcrypto.SessionIDSize]byte]*sessionEntry
-	sessionRing     []sessionRingEntry
-	sessionHead     int
-	sessionCount    int
+	nodeSessions    *sessionTable
+	enrollSessions  *sessionTable
 	maxReplayNonces int
 	// replayNonces tracks recent client_nonce values during Handshake with bounded FIFO ring eviction.
 	replayNonces map[[32]byte]time.Time
@@ -123,8 +146,14 @@ func NewControlServer(cfg Config) (*ControlServer, error) {
 	if cfg.ReplicaSignSuiteID == 0 {
 		cfg.ReplicaSignSuiteID = sign.SuiteMLDSA87Ed448
 	}
+	if cfg.RequireReplicaSigning && (cfg.ReplicaCert == nil || len(cfg.ReplicaSignPrivKey) == 0) {
+		return nil, errors.New("server: replica cert and signing private key are required")
+	}
 	if cfg.SessionTTL <= 0 {
 		cfg.SessionTTL = controlcrypto.MaxSessionDuration
+	}
+	if cfg.EnrollSessionTTL <= 0 {
+		cfg.EnrollSessionTTL = DefaultEnrollSessionTTL
 	}
 	maxReplay := cfg.MaxReplayNonces
 	if maxReplay <= 0 {
@@ -134,12 +163,15 @@ func NewControlServer(cfg Config) (*ControlServer, error) {
 	if maxSess <= 0 {
 		maxSess = DefaultMaxSessions
 	}
+	maxEnroll := cfg.MaxEnrollSessions
+	if maxEnroll <= 0 {
+		maxEnroll = DefaultMaxEnrollSessions
+	}
 	return &ControlServer{
 		cfg:             cfg,
 		codec:           v1alpha1.VTProtoCodec{},
-		maxSessions:     maxSess,
-		sessions:        make(map[[controlcrypto.SessionIDSize]byte]*sessionEntry),
-		sessionRing:     make([]sessionRingEntry, maxSess),
+		nodeSessions:    newSessionTable(maxSess),
+		enrollSessions:  newSessionTable(maxEnroll),
 		maxReplayNonces: maxReplay,
 		replayNonces:    make(map[[32]byte]time.Time),
 		replayRing:      make([]nonceRingEntry, maxReplay),
@@ -160,6 +192,11 @@ func (s *ControlServer) Handler() http.Handler {
 	mux.Handle(v1alpha1.ProcedureControlEnroll, connect.NewUnaryHandler(
 		v1alpha1.ProcedureControlEnroll,
 		s.wrapUnary(v1alpha1.ProcedureControlEnroll, true, s.handleEnroll),
+		opts...,
+	))
+	mux.Handle(v1alpha1.ProcedureControlFetchCert, connect.NewUnaryHandler(
+		v1alpha1.ProcedureControlFetchCert,
+		s.wrapUnary(v1alpha1.ProcedureControlFetchCert, true, s.handleFetchCert),
 		opts...,
 	))
 	mux.Handle(v1alpha1.ProcedureControlSubmitBatch, connect.NewUnaryHandler(
@@ -331,15 +368,20 @@ func (s *ControlServer) lookupAndParseEnvelope(msg *v1alpha1.EncryptedEnvelope) 
 	var sid [controlcrypto.SessionIDSize]byte
 	copy(sid[:], msg.SessionId)
 	s.mu.RLock()
-	entry, ok := s.sessions[sid]
+	entry, ok := s.nodeSessions.items[sid]
+	tbl := s.nodeSessions
+	if !ok {
+		entry, ok = s.enrollSessions.items[sid]
+		tbl = s.enrollSessions
+	}
 	s.mu.RUnlock()
 	if !ok {
 		return nil, controlcrypto.EncryptedFrame{}, ErrSessionNotFound
 	}
 	if time.Now().After(entry.expiresAt) {
 		s.mu.Lock()
-		if cur, exists := s.sessions[sid]; exists && cur == entry {
-			delete(s.sessions, sid)
+		if cur, exists := tbl.items[sid]; exists && cur == entry {
+			delete(tbl.items, sid)
 		}
 		s.mu.Unlock()
 		entry.sess.Close()
@@ -373,6 +415,9 @@ func (s *ControlServer) handleEnroll(ctx context.Context, entry *sessionEntry, p
 	if err != nil {
 		return nil, err
 	}
+	if entry.sess.AuthMode() == controlcrypto.AuthModeEnroll && len(batch.Commands) != 1 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("enroll accepts a single command per request"))
+	}
 	for _, cmd := range batch.Commands {
 		if err := s.authorizeEnrollCommand(ctx, entry, cmd); err != nil {
 			return nil, err
@@ -382,7 +427,19 @@ func (s *ControlServer) handleEnroll(ctx context.Context, entry *sessionEntry, p
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	return s.cfg.Submit(ctx, statemachine.OpControlBatch, raw)
+	defer clear(raw)
+	defer func() {
+		for _, cmd := range batch.Commands {
+			if en := cmd.GetEnrollNode(); en != nil {
+				clear(en.PreAuthKeyHash)
+			}
+		}
+	}()
+	replyBytes, err := s.cfg.Submit(ctx, statemachine.OpControlBatch, raw)
+	if err == nil && s.cfg.OnStateChanged != nil {
+		s.cfg.OnStateChanged()
+	}
+	return replyBytes, err
 }
 
 func (s *ControlServer) authorizeEnrollCommand(ctx context.Context, entry *sessionEntry, cmd *v1alpha1.ControlCommand) error {
@@ -395,7 +452,86 @@ func (s *ControlServer) authorizeEnrollCommand(ctx context.Context, entry *sessi
 	if entry.meshID != "" && cmd.MeshId != entry.meshID {
 		return connect.NewError(connect.CodePermissionDenied, errors.New("mesh_id mismatch"))
 	}
-	return s.verifyEnrollCredentials(ctx, cmd.GetEnrollNode())
+	en := cmd.GetEnrollNode()
+	if en.InitialEndpoints == nil {
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("initial_endpoints proof of possession is required"))
+	}
+	return s.verifyEnrollCredentials(ctx, en)
+}
+
+func (s *ControlServer) handleFetchCert(_ context.Context, entry *sessionEntry, pt []byte) ([]byte, error) {
+	pop, eb, err := parseFetchCertPoP(entry, pt, time.Now().Unix())
+	if err != nil {
+		return nil, err
+	}
+	rec, err := s.verifyFetchCertNode(pop, eb)
+	if err != nil {
+		return nil, err
+	}
+	return rec.Cert.MarshalVT()
+}
+
+func parseFetchCertPoP(entry *sessionEntry, pt []byte, nowUnix int64) (*v1alpha1.SignedNodeEndpoints, *v1alpha1.NodeEndpointsBody, error) {
+	var pop v1alpha1.SignedNodeEndpoints
+	if err := pop.UnmarshalVT(pt); err != nil {
+		return nil, nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	if len(pop.BodyBytes) == 0 || len(pop.Signature) == 0 || pop.SignSuiteId == 0 || pop.SignSuiteId > 0xffff {
+		return nil, nil, connect.NewError(connect.CodeInvalidArgument, errors.New("signed proof of possession required"))
+	}
+	var eb v1alpha1.NodeEndpointsBody
+	if err := eb.UnmarshalVT(pop.BodyBytes); err != nil {
+		return nil, nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	if err := validateFetchCertPoPBody(entry, &eb, nowUnix); err != nil {
+		return nil, nil, err
+	}
+	return &pop, &eb, nil
+}
+
+func validateFetchCertPoPBody(entry *sessionEntry, eb *v1alpha1.NodeEndpointsBody, nowUnix int64) error {
+	if entry.meshID == "" || eb.MeshId != entry.meshID || len(eb.NodeId) != cert.NodeIDSize {
+		return connect.NewError(connect.CodePermissionDenied, errors.New("mesh_id or node_id mismatch"))
+	}
+	if eb.Seq != 0 {
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("fetch_cert proof of possession requires seq=0"))
+	}
+	sid := entry.sess.SessionID()
+	if !bytes.Equal(eb.IvnpRouterInfoWire, sid[:]) {
+		return connect.NewError(connect.CodeUnauthenticated, errors.New("fetch_cert session binding mismatch"))
+	}
+	if eb.ExpiresAtUnix < nowUnix || eb.ExpiresAtUnix > nowUnix+maxFetchCertSkew {
+		return connect.NewError(connect.CodeUnauthenticated, errors.New("fetch_cert proof of possession expired or skew too large"))
+	}
+	if entry.sess.AuthMode() == controlcrypto.AuthModeNode && !bytes.Equal(eb.NodeId, entry.nodeID) {
+		return connect.NewError(connect.CodePermissionDenied, errors.New("node may only fetch its own certificate"))
+	}
+	return nil
+}
+
+func (s *ControlServer) verifyFetchCertNode(pop *v1alpha1.SignedNodeEndpoints, eb *v1alpha1.NodeEndpointsBody) (*v1alpha1.NodeRecord, error) {
+	rec := s.cfg.StateMachine.NodeRecord(eb.MeshId, eb.NodeId)
+	if rec == nil {
+		return nil, connect.NewError(connect.CodeNotFound, errors.New("node not found"))
+	}
+	if rec.Revoked {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("node revoked"))
+	}
+	if pop.SignSuiteId != rec.IdentitySignSuiteId || len(rec.IdentityPubKey) == 0 {
+		return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("node identity key mismatch"))
+	}
+	ns, err := sign.Lookup(uint16(rec.IdentitySignSuiteId))
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	digest := cert.NodeEndpointsProtoSignDigest(pop.BodyBytes)
+	if !ns.Verify(rec.IdentityPubKey, digest[:], pop.Signature) {
+		return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("fetch_cert proof of possession signature invalid"))
+	}
+	if !rec.Approved || rec.Cert == nil || len(rec.Cert.BodyBytes) == 0 {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("node certificate pending approval or quorum sealing"))
+	}
+	return rec, nil
 }
 
 func (s *ControlServer) verifyEnrollCredentials(ctx context.Context, en *v1alpha1.EnrollNodeCmd) error {
@@ -434,7 +570,11 @@ func (s *ControlServer) handleSubmitBatch(ctx context.Context, entry *sessionEnt
 			return nil, err
 		}
 	}
-	return s.cfg.Submit(ctx, statemachine.OpControlBatch, pt)
+	replyBytes, err := s.cfg.Submit(ctx, statemachine.OpControlBatch, pt)
+	if err == nil && s.cfg.OnStateChanged != nil {
+		s.cfg.OnStateChanged()
+	}
+	return replyBytes, err
 }
 
 func authorizeBatchCommand(entry *sessionEntry, cmd *v1alpha1.ControlCommand) error {
@@ -488,7 +628,11 @@ func (s *ControlServer) handleUpdateEndpoints(ctx context.Context, entry *sessio
 			return nil, err
 		}
 	}
-	return s.cfg.Submit(ctx, statemachine.OpControlBatch, pt)
+	replyBytes, err := s.cfg.Submit(ctx, statemachine.OpControlBatch, pt)
+	if err == nil && s.cfg.OnStateChanged != nil {
+		s.cfg.OnStateChanged()
+	}
+	return replyBytes, err
 }
 
 func validateUpdateEndpointsCommand(entry *sessionEntry, cmd *v1alpha1.ControlCommand) error {
@@ -515,11 +659,13 @@ func validateUpdateEndpointsCommand(entry *sessionEntry, cmd *v1alpha1.ControlCo
 func (s *ControlServer) CloseSessions() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for k, e := range s.sessions {
-		e.sess.Close()
-		delete(s.sessions, k)
+	for _, tbl := range []*sessionTable{s.nodeSessions, s.enrollSessions} {
+		for k, e := range tbl.items {
+			e.sess.Close()
+			delete(tbl.items, k)
+		}
+		clear(tbl.ring)
+		tbl.head = 0
+		tbl.count = 0
 	}
-	clear(s.sessionRing)
-	s.sessionHead = 0
-	s.sessionCount = 0
 }

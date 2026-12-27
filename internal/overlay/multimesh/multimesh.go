@@ -24,17 +24,20 @@ var (
 	ErrReservedMeshSlug      = errors.New("multimesh: reserved mesh slug")
 )
 
+func isValidInterfaceChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+}
+
 // ValidateInterfaceName validates a Linux network interface name against
-// IFNAMSIZ (1..15 bytes) and safe charset ^[a-zA-Z0-9_.-]{1,15}$ (excluding "." and "..").
+// IFNAMSIZ (1..15 bytes) and safe charset ^[a-zA-Z0-9_.][a-zA-Z0-9_.-]{0,14}$
+// (excluding leading '-', ".", and "..").
 func ValidateInterfaceName(name string) error {
-	if len(name) == 0 || len(name) > 15 || name == "." || name == ".." {
+	if len(name) == 0 || len(name) > 15 || name == "." || name == ".." || name[0] == '-' {
 		return fmt.Errorf("%w: %q", ErrInvalidInterfaceName, name)
 	}
 	for i := 0; i < len(name); i++ {
-		c := name[i]
-		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-		isDigit := c >= '0' && c <= '9'
-		if !isAlpha && !isDigit && c != '_' && c != '.' && c != '-' {
+		if !isValidInterfaceChar(name[i]) {
 			return fmt.Errorf("%w: %q", ErrInvalidInterfaceName, name)
 		}
 	}
@@ -268,12 +271,24 @@ func (m *Manager) List() []MeshMount {
 	return out
 }
 
+// OutputLeakGuardSpec configures optional Linux `chain output` DNS and IPv6
+// leak-guard drop rules inside `table inet ivmesh`.
+type OutputLeakGuardSpec struct {
+	ExitTUN           string
+	FwMark            uint32
+	FwMarkMask        uint32
+	GlobalDNSOverride bool
+	BlockIPv6         bool
+}
+
 // NftablesPlan represents the deterministic Linux `table inet ivmesh` ruleset
-// enforcing inter-mesh and legacy-VPN isolation in the FORWARD hook.
+// enforcing inter-mesh/legacy-VPN isolation in FORWARD and optional leak-guard
+// rules in OUTPUT.
 type NftablesPlan struct {
-	TableName string
-	ChainName string
-	Rules     []string
+	TableName   string
+	ChainName   string
+	Rules       []string
+	OutputRules []string
 }
 
 // Render returns the nftables ruleset text for `table inet ivmesh`.
@@ -288,8 +303,24 @@ func (p NftablesPlan) Render() string {
 		b.WriteString("\n")
 	}
 	b.WriteString("  }\n")
+	if len(p.OutputRules) > 0 {
+		b.WriteString("  chain output {\n")
+		b.WriteString("    type filter hook output priority 0; policy accept;\n")
+		for _, r := range p.OutputRules {
+			b.WriteString("    ")
+			b.WriteString(r)
+			b.WriteString("\n")
+		}
+		b.WriteString("  }\n")
+	}
 	b.WriteString("}\n")
 	return b.String()
+}
+
+// RenderAtomic prefixes the ruleset with `table inet <name>` and `flush table inet <name>`
+// so `nft -f -` atomically replaces previous rules in a single kernel transaction.
+func (p NftablesPlan) RenderAtomic() string {
+	return fmt.Sprintf("table inet %s\nflush table inet %s\n%s", p.TableName, p.TableName, p.Render())
 }
 
 // BuildIsolationNftables produces the Linux `table inet ivmesh` FORWARD rules blocking
@@ -348,6 +379,53 @@ func buildBridgeRules(br BridgeRuleSpec) ([]string, error) {
 
 // BuildIsolationNftables constructs the standalone Linux `table inet ivmesh` plan.
 func BuildIsolationNftables(legacyIfaces []string, bridgeExceptions []BridgeRuleSpec) (NftablesPlan, error) {
+	return BuildIsolationNftablesWithLeakGuard(legacyIfaces, bridgeExceptions, nil)
+}
+
+func buildOutputLeakGuardRules(lg *OutputLeakGuardSpec) ([]string, error) {
+	if lg == nil || (!lg.GlobalDNSOverride && !lg.BlockIPv6) {
+		return nil, nil
+	}
+	if lg.ExitTUN != "" {
+		if err := ValidateInterfaceName(lg.ExitTUN); err != nil {
+			return nil, fmt.Errorf("multimesh: leak-guard exit TUN: %w", err)
+		}
+	}
+	mark := lg.FwMark
+	if mark == 0 {
+		mark = routing.DefaultLinuxFwMark
+	}
+	mask := lg.FwMarkMask
+	if mask == 0 {
+		mask = routing.DefaultLinuxFwMarkMask
+	}
+	// Exempt loopback ("lo") so systemd-resolved (127.0.0.53) and local IPC stay reachable.
+	prefix := `oifname != "lo"`
+	if lg.ExitTUN != "" {
+		prefix += fmt.Sprintf(` oifname != "%s"`, lg.ExitTUN)
+	}
+	prefix += fmt.Sprintf(` meta mark & 0x%x != 0x%x`, mask, mark)
+
+	var out []string
+	if lg.GlobalDNSOverride {
+		out = append(out,
+			prefix+` udp dport { 53, 853, 5353, 5355 } drop`,
+			prefix+` tcp dport { 53, 853 } drop`,
+		)
+	}
+	if lg.BlockIPv6 {
+		out = append(out, prefix+` meta nfproto ipv6 drop`)
+	}
+	return out, nil
+}
+
+// BuildIsolationNftablesWithLeakGuard constructs the standalone Linux `table inet ivmesh`
+// plan including optional OUTPUT chain DNS and IPv6 leak-guard drop rules.
+func BuildIsolationNftablesWithLeakGuard(
+	legacyIfaces []string,
+	bridgeExceptions []BridgeRuleSpec,
+	leakGuard *OutputLeakGuardSpec,
+) (NftablesPlan, error) {
 	var rules []string
 
 	// Explicit paired Level 2 Interop Zone L3 bridge exceptions (IPv4 "ip" and IPv6 "ip6").
@@ -381,10 +459,16 @@ func BuildIsolationNftables(legacyIfaces []string, bridgeExceptions []BridgeRule
 		)
 	}
 
+	outputRules, err := buildOutputLeakGuardRules(leakGuard)
+	if err != nil {
+		return NftablesPlan{}, err
+	}
+
 	return NftablesPlan{
-		TableName: "ivmesh",
-		ChainName: "forward",
-		Rules:     rules,
+		TableName:   "ivmesh",
+		ChainName:   "forward",
+		Rules:       rules,
+		OutputRules: outputRules,
 	}, nil
 }
 

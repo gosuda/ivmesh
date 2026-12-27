@@ -63,10 +63,14 @@ func (e *Engine) controlAcceptLoop() {
 			continue
 		}
 		c := conn
-		e.wg.Go(func() {
+		if !e.goWorker(func() {
 			defer e.ctrlActive.Add(-1)
 			e.handleAcceptedControlConn(c)
-		})
+		}) {
+			e.ctrlActive.Add(-1)
+			_ = c.Close()
+			return
+		}
 	}
 }
 
@@ -192,7 +196,7 @@ func (e *Engine) handleInboundHandshake(r net.Conn, rawConn net.Conn, peer *peer
 		peer.mu.Unlock()
 		return ErrPeerRevoked
 	}
-	if peer.handshaking && handshake.ShouldKeepDial(e.cfg.Handshake.LocalCert.NodeID, peer.nodeID) {
+	if peer.handshaking && handshake.ShouldKeepDial(e.localCertPtr.Load().NodeID, peer.nodeID) {
 		peer.mu.Unlock()
 		return errors.New("engine: glare resolved in favor of local outbound dial")
 	}
@@ -237,7 +241,7 @@ func (e *Engine) handleInboundRekey(r net.Conn, peer *peerEntry) error {
 	}
 	var abortOutbound context.CancelFunc
 	if peer.rekeying {
-		if handshake.ShouldKeepDial(e.cfg.Handshake.LocalCert.NodeID, peer.nodeID) {
+		if handshake.ShouldKeepDial(e.localCertPtr.Load().NodeID, peer.nodeID) {
 			peer.mu.Unlock()
 			return errors.New("engine: rekey glare resolved in favor of local outbound rekey")
 		}
@@ -347,11 +351,15 @@ func (e *Engine) maybeStartHandshake(peer *peerEntry) {
 		e.removeRxSessionAndClear(expired)
 	}
 
-	e.wg.Go(func() {
+	if !e.goWorker(func() {
 		ctx, cancel := context.WithTimeout(e.ctx, handshake.StreamTimeout)
 		defer cancel()
 		_ = e.performOutboundHandshakeLockedFlag(ctx, peer)
-	})
+	}) {
+		peer.mu.Lock()
+		peer.handshaking = false
+		peer.mu.Unlock()
+	}
 }
 
 func (e *Engine) performOutboundHandshake(ctx context.Context, peer *peerEntry) error {
@@ -428,7 +436,10 @@ func (e *Engine) performOutboundHandshakeLockedFlag(ctx context.Context, peer *p
 	}
 
 	// Keep listening on the control stream for peer-initiated soft rekeys.
-	e.wg.Go(func() { e.serveControlStream(conn, peer) })
+	if !e.goWorker(func() { e.serveControlStream(conn, peer) }) {
+		_ = conn.Close()
+		return ErrEngineClosed
+	}
 	return nil
 }
 
@@ -442,11 +453,15 @@ func (e *Engine) maybeStartRekey(peer *peerEntry) {
 	peer.rekeyAborted = false
 	peer.mu.Unlock()
 
-	e.wg.Go(func() {
+	if !e.goWorker(func() {
 		ctx, cancel := context.WithTimeout(e.ctx, handshake.StreamTimeout)
 		defer cancel()
 		_ = e.performOutboundRekeyLockedFlag(ctx, peer, nil)
-	})
+	}) {
+		peer.mu.Lock()
+		peer.rekeying = false
+		peer.mu.Unlock()
+	}
 }
 
 func (e *Engine) performOutboundRekey(ctx context.Context, peer *peerEntry, updatedLocalCert *cert.NodeCert) error {
@@ -899,6 +914,12 @@ func (e *Engine) expirePrevSession(peer *peerEntry, target *handshake.SessionSta
 
 func (e *Engine) snapshotHandshakeConfig(remoteDest ivnp.Hash) handshake.Config {
 	cfg := e.cfg.Handshake
+	if lc := e.localCertPtr.Load(); lc != nil {
+		cfg.LocalCert = lc
+	}
+	if tb := e.trustBundlePtr.Load(); tb != nil {
+		cfg.TrustBundle = tb
+	}
 	if cfg.Rand == nil {
 		cfg.Rand = rand.Reader
 	}

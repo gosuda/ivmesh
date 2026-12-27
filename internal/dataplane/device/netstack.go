@@ -61,6 +61,7 @@ type NetstackDevice struct {
 
 	readCtx    context.Context
 	readCancel context.CancelFunc
+	writeMu    sync.Mutex
 	closeOnce  sync.Once
 }
 
@@ -406,6 +407,8 @@ func (n *NetstackDevice) WriteBatch(bufs [][]byte, offset int) (int, error) {
 	if offset < 0 {
 		return 0, ErrInvalidOffset
 	}
+	n.writeMu.Lock()
+	defer n.writeMu.Unlock()
 	if n.readCtx.Err() != nil {
 		return 0, ErrClosed
 	}
@@ -444,8 +447,10 @@ func (n *NetstackDevice) BatchSize() int { return n.batchSize }
 func (n *NetstackDevice) Close() error {
 	n.closeOnce.Do(func() {
 		n.readCancel()
+		n.writeMu.Lock()
 		n.linkEP.Close()
 		n.stack.Close()
+		n.writeMu.Unlock()
 	})
 	return nil
 }

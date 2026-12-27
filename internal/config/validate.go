@@ -323,7 +323,7 @@ func validateMeshProfileMTU(spec *v1alpha1.MeshProfileSpec, effectiveDisableVQUI
 		if spec.TunMtu != 0 && spec.TunMtu != v1alpha1.StrictCamouflageMTU {
 			return fmt.Errorf("config: strictCamouflage requires tunMtu=%d, got %d", v1alpha1.StrictCamouflageMTU, spec.TunMtu)
 		}
-		return nil
+		return validateStrictCamouflageSpec(spec)
 	}
 	if spec.MtuOverride != 0 {
 		if !effectiveDisableVQUIC {
@@ -570,6 +570,22 @@ func ApplyControlServerConfigDefaults(cfg *v1alpha1.ControlServerConfig) {
 	if spec.Vsr == nil {
 		spec.Vsr = &v1alpha1.VsrTuningConfig{}
 	}
+	if spec.Vsr.ActiveCount == 0 && len(spec.Replicas) > 0 {
+		var active, standby uint32
+		for _, r := range spec.Replicas {
+			if r != nil && r.IsStandby {
+				standby++
+			} else {
+				active++
+			}
+		}
+		if active > 0 {
+			spec.Vsr.ActiveCount = active
+			if spec.Vsr.StandbyCount == 0 {
+				spec.Vsr.StandbyCount = standby
+			}
+		}
+	}
 	applyVSRTuningDefaults(spec.Vsr)
 	applyAuditSinkDefaults(spec)
 }
@@ -582,7 +598,7 @@ func defaultUint32(dst *uint32, val uint32) {
 
 func applyVSRTuningDefaults(vsr *v1alpha1.VsrTuningConfig) {
 	defaultUint32(&vsr.ActiveCount, 3)
-	defaultUint32(&vsr.ReplicationQuorumMax, 3)
+	defaultUint32(&vsr.ReplicationQuorumMax, min(3, vsr.ActiveCount))
 	defaultUint32(&vsr.PipelineMax, 8)
 	defaultUint32(&vsr.ClientsMax, 128)
 	defaultUint32(&vsr.JournalSlots, 1024)
@@ -632,6 +648,10 @@ func ValidateControlServerConfig(cfg *v1alpha1.ControlServerConfig) error {
 	if err := validateVSRTuning(spec.Vsr); err != nil {
 		return err
 	}
+	if len(spec.Replicas) > 0 && len(spec.Replicas) != int(spec.Vsr.ActiveCount+spec.Vsr.StandbyCount) {
+		return fmt.Errorf("config: replicas count %d must equal vsr.activeCount+vsr.standbyCount (%d)",
+			len(spec.Replicas), spec.Vsr.ActiveCount+spec.Vsr.StandbyCount)
+	}
 	return validateControlAuditAndVeil(spec)
 }
 
@@ -666,8 +686,8 @@ func validateVSRTuning(vsr *v1alpha1.VsrTuningConfig) error {
 }
 
 func validateVSRMembership(vsr *v1alpha1.VsrTuningConfig) error {
-	if vsr.ActiveCount < 1 || vsr.ActiveCount > 6 {
-		return fmt.Errorf("config: vsr.activeCount %d must be in 1..6", vsr.ActiveCount)
+	if vsr.ActiveCount < 1 || vsr.ActiveCount > 5 || vsr.ActiveCount%2 == 0 {
+		return fmt.Errorf("config: vsr.activeCount %d must be an odd quorum count in {1, 3, 5}", vsr.ActiveCount)
 	}
 	if vsr.StandbyCount > 6 {
 		return fmt.Errorf("config: vsr.standbyCount %d must be in 0..6", vsr.StandbyCount)
@@ -689,8 +709,10 @@ func validateVSRStorageAndQueues(vsr *v1alpha1.VsrTuningConfig) error {
 	if !isPowerOfTwo(vsr.CompactionOps) {
 		return fmt.Errorf("config: vsr.compactionOps %d must be a power of two", vsr.CompactionOps)
 	}
-	if !isPowerOfTwo(vsr.JournalSlots) || vsr.JournalSlots <= vsr.CompactionOps+2*vsr.PipelineMax {
-		return fmt.Errorf("config: vsr.journalSlots %d must be a power of two > compactionOps+2*pipelineMax (%d)", vsr.JournalSlots, vsr.CompactionOps+2*vsr.PipelineMax)
+	rounded := ((2*vsr.PipelineMax + vsr.CompactionOps - 1) / vsr.CompactionOps) * vsr.CompactionOps
+	if !isPowerOfTwo(vsr.JournalSlots) || vsr.JournalSlots <= vsr.CompactionOps+rounded {
+		return fmt.Errorf("config: vsr.journalSlots %d must be a power of two > compactionOps+roundUp(2*pipelineMax, compactionOps) (%d)",
+			vsr.JournalSlots, vsr.CompactionOps+rounded)
 	}
 	if vsr.CheckpointMax == 0 || vsr.PrimaryRequestQueueMax == 0 || vsr.RepairRequestsMax == 0 {
 		return fmt.Errorf("config: vsr checkpointMax, primaryRequestQueueMax, and repairRequestsMax must be > 0")
@@ -926,27 +948,4 @@ func isRestrictedFallbackIP(ip netip.Addr) bool {
 		ip.IsMulticast() ||
 		cgnatPrefix.Contains(ip) ||
 		thisNetworkPrefix.Contains(ip)
-}
-
-func isPowerOfTwo(v uint32) bool {
-	return v > 0 && (v&(v-1)) == 0
-}
-
-func validateLoopbackListenAddr(addr string) error {
-	host, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
-	if err != nil {
-		return err
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 0 || port > 65535 {
-		return fmt.Errorf("invalid port %q", portStr)
-	}
-	if strings.EqualFold(host, "localhost") {
-		return nil
-	}
-	ip, err := netip.ParseAddr(host)
-	if err != nil || !ip.Unmap().IsLoopback() || ip.Zone() != "" {
-		return fmt.Errorf("non-loopback host %q", host)
-	}
-	return nil
 }

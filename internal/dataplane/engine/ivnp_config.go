@@ -154,18 +154,19 @@ type IVNPOptions struct {
 	PartitionSecret      []byte
 	PartitionKeyOverride *[32]byte // optional explicit 32-byte partition key
 
-	Mode             NetworkMode
-	Profile          ResourceProfile
-	IsRelay          bool // sets ParticipationContributor on listening routers
-	RelayCount       int  // >= 2 raises NetDB MinRouters/FloodfillK to 2
-	StateDir         string
-	Logger           *slog.Logger
-	ReadyMode        ivnp.DestinationReadyMode
-	WaitReadyOnStart bool // when false and ReadyMode is zero, uses ReadyAsync so Engine.New never blocks before peers are imported
-	Identity         *ivnp.Identity
-	SocketControl    ivnp.SocketControlFunc
-	PeerAdmission    ivnp.PeerAdmissionFunc
-	PeerAddressPol   ivnp.PeerAddressPolicy
+	Mode              NetworkMode
+	Profile           ResourceProfile
+	IsRelay           bool // sets ParticipationContributor on listening routers
+	RelayCount        int  // >= 2 raises NetDB MinRouters/FloodfillK to 2
+	MaxTransitTunnels int  // optional hard cap on transit tunnels (e.g. standalone control replica)
+	StateDir          string
+	Logger            *slog.Logger
+	ReadyMode         ivnp.DestinationReadyMode
+	WaitReadyOnStart  bool // when false and ReadyMode is zero, uses ReadyAsync so Engine.New never blocks before peers are imported
+	Identity          *ivnp.Identity
+	SocketControl     ivnp.SocketControlFunc
+	PeerAdmission     ivnp.PeerAdmissionFunc
+	PeerAddressPol    ivnp.PeerAddressPolicy
 
 	// Veil transport configuration. At least one of EnableVQUIC or EnableVTLS
 	// must be true (defaults to VQUIC + VTLS enabled when both are false).
@@ -291,6 +292,11 @@ func buildIVNPNetworkOptions(opts IVNPOptions, useVTLS, useVQUIC bool) []ivnp.Ne
 	}
 	if opts.PeerAddressPol != ivnp.PeerAddressPolicyDefault {
 		netOpts = append(netOpts, ivnp.WithPeerAddressPolicy(opts.PeerAddressPol))
+	}
+	if opts.MaxTransitTunnels > 0 {
+		netOpts = append(netOpts, ivnp.WithTransitLimits(ivnp.TransitLimits{
+			MaxTunnels: opts.MaxTransitTunnels,
+		}))
 	}
 	if useVTLS {
 		netOpts = append(netOpts, ivnp.WithVTLS(buildVeilTransportConfig(opts, veilTransportSpec{
@@ -580,6 +586,9 @@ func IVNPOptionsFromMeshProfile(prof *v1alpha1.MeshProfileSpec) (IVNPOptions, er
 	if !opts.vquicEnabled() && !opts.vtlsEnabled() {
 		return IVNPOptions{}, errors.New("engine: at least one Veil transport (VQUIC or VTLS) must be enabled")
 	}
+	if opts.PeerAddressPol == ivnp.PeerAddressPolicyDefault && shouldUsePeerAddressPolicyAny(&opts) {
+		opts.PeerAddressPol = ivnp.PeerAddressPolicyAny
+	}
 	return opts, nil
 }
 
@@ -600,13 +609,28 @@ func IVNPOptionsFromControlSpec(spec *v1alpha1.ControlServerSpec) (IVNPOptions, 
 	if netID == 0 {
 		netID = DefaultIVNPNetID
 	}
+	mode := ModeDedicatedDirectFirst
+	isRelay := false
+	maxTransitTunnels := 0
+	if len(spec.IvnpBootstrapPeers) == 0 {
+		// A standalone Pure-Veil control replica with no external relay seeds
+		// acts as a Contributor and publishes a 0-hop LeaseSet immediately so
+		// enrolling nodes can resolve and dial ivnp://<b32>:443. Each 1-hop
+		// client builds up to ~16 exploratory+client tunnels through the sole
+		// router, so transit tunnels are capped at 256 to support standalone
+		// deployments while preventing unbounded relay abuse.
+		mode = ModeDirectZeroHop
+		isRelay = true
+		maxTransitTunnels = 256
+	}
 	opts := IVNPOptions{
-		MeshID:          meshID,
-		NetID:           netID,
-		PartitionSecret: append([]byte(nil), spec.IvnpPartitionSecret...),
-		Mode:            ModeDedicatedDirectFirst,
-		Profile:         ProfileDesktop,
-		IsRelay:         false,
+		MeshID:            meshID,
+		NetID:             netID,
+		PartitionSecret:   append([]byte(nil), spec.IvnpPartitionSecret...),
+		Mode:              mode,
+		Profile:           ProfileDesktop,
+		IsRelay:           isRelay,
+		MaxTransitTunnels: maxTransitTunnels,
 	}
 	if dir := strings.TrimSpace(spec.DataDir); dir != "" {
 		opts.StateDir = filepath.Join(dir, "ivnp")
@@ -623,7 +647,44 @@ func IVNPOptionsFromControlSpec(spec *v1alpha1.ControlServerSpec) (IVNPOptions, 
 	if err := applyControlDefaultBinds(&opts); err != nil {
 		return IVNPOptions{}, err
 	}
+	if opts.PeerAddressPol == ivnp.PeerAddressPolicyDefault && shouldUsePeerAddressPolicyAny(&opts) {
+		opts.PeerAddressPol = ivnp.PeerAddressPolicyAny
+	}
 	return opts, nil
+}
+
+func isLoopbackAddrPort(ap netip.AddrPort) bool {
+	if !ap.IsValid() {
+		return false
+	}
+	return ap.Addr().Unmap().IsLoopback()
+}
+
+func isLocalOrPrivateAddrPort(ap netip.AddrPort) bool {
+	if !ap.IsValid() {
+		return false
+	}
+	ip := ap.Addr().Unmap()
+	return ip.IsLoopback() || ip.IsPrivate()
+}
+
+func isPublicAdvertisedAddrPort(ap netip.AddrPort) bool {
+	if !ap.IsValid() {
+		return false
+	}
+	ip := ap.Addr().Unmap()
+	return !ip.IsUnspecified() && !ip.IsLoopback() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast()
+}
+
+func shouldUsePeerAddressPolicyAny(opts *IVNPOptions) bool {
+	if isLocalOrPrivateAddrPort(opts.VTLSAdvertised) || isLocalOrPrivateAddrPort(opts.VQUICAdvertised) {
+		return true
+	}
+	hasPublicAdv := isPublicAdvertisedAddrPort(opts.VTLSAdvertised) || isPublicAdvertisedAddrPort(opts.VQUICAdvertised)
+	if !hasPublicAdv && (isLoopbackAddrPort(opts.VTLSBind) || isLoopbackAddrPort(opts.VQUICBind)) {
+		return true
+	}
+	return false
 }
 
 func applyControlDefaultBinds(opts *IVNPOptions) error {

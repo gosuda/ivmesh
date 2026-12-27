@@ -3,9 +3,7 @@ package tests
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha512"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1194,75 +1192,9 @@ func TestSimPathShrinkAndRelayedToDirectPromotion(t *testing.T) {
 
 // --- Scenario 4: Transient Control-Plane Outage, Multi-Homing Failover & Out-of-Band CRL Gossip ---
 
-type simCtrlSecretInput struct {
-	meshID      string
-	sessionID   [controlcrypto.SessionIDSize]byte
-	kemSuiteID  uint16
-	aeadSuiteID uint16
-	clientNonce []byte
-	ssC         []byte
-	ssPQ        []byte
-}
-
-func simDeriveCtrlMasterSecret(in simCtrlSecretInput) []byte {
-	writeLen := func(w io.Writer, b []byte) {
-		var lb [4]byte
-		binary.BigEndian.PutUint32(lb[:], uint32(len(b)))
-		_, _ = w.Write(lb[:])
-		_, _ = w.Write(b)
-	}
-	h := sha512.New()
-	h.Write([]byte("ivmesh-ctrl-chain-v1"))
-	var b [4]byte
-	binary.BigEndian.PutUint32(b[:], uint32(len(in.meshID)))
-	h.Write(b[:])
-	h.Write([]byte(in.meshID))
-	h.Write(in.sessionID[:])
-	binary.BigEndian.PutUint16(b[:2], in.kemSuiteID)
-	h.Write(b[:2])
-	binary.BigEndian.PutUint16(b[:2], in.aeadSuiteID)
-	h.Write(b[:2])
-	h.Write(in.clientNonce)
-	writeLen(h, in.ssC)
-	writeLen(h, in.ssPQ)
-	return h.Sum(nil)
-}
-
-func simCtrlClientSignBytes(meshID string, nonce, epkC, epkPQ []byte) []byte {
-	writeLen := func(w io.Writer, b []byte) {
-		var lb [4]byte
-		binary.BigEndian.PutUint32(lb[:], uint32(len(b)))
-		_, _ = w.Write(lb[:])
-		_, _ = w.Write(b)
-	}
-	h := sha512.New()
-	h.Write([]byte("ivmesh-ctrl-client-sig-v1"))
-	writeLen(h, []byte(meshID))
-	writeLen(h, nonce)
-	writeLen(h, epkC)
-	writeLen(h, epkPQ)
-	return h.Sum(nil)
-}
-
-func simCtrlReplicaSignBytes(meshID string, sid [controlcrypto.SessionIDSize]byte, nonce, ctC, ctPQ []byte) []byte {
-	writeLen := func(w io.Writer, b []byte) {
-		var lb [4]byte
-		binary.BigEndian.PutUint32(lb[:], uint32(len(b)))
-		_, _ = w.Write(lb[:])
-		_, _ = w.Write(b)
-	}
-	h := sha512.New()
-	h.Write([]byte("ivmesh-ctrl-replica-sig-v1"))
-	writeLen(h, []byte(meshID))
-	h.Write(sid[:])
-	writeLen(h, nonce)
-	writeLen(h, ctC)
-	writeLen(h, ctPQ)
-	return h.Sum(nil)
-}
-
 type simControlTrust struct {
 	tb       *v1alpha1.SignedReplicaTrustBundle
+	repCerts []*v1alpha1.SignedReplicaCert
 	repIDs   [][]byte
 	repPubs  [][]byte
 	repPrivs [][]byte
@@ -1271,7 +1203,7 @@ type simControlTrust struct {
 func newSimControlTrust(t *testing.T, meshID string) *simControlTrust {
 	t.Helper()
 	s := sign.Default()
-	_, rootPriv, err := s.GenerateKey(rand.Reader)
+	rootPub, rootPriv, err := s.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1299,12 +1231,16 @@ func newSimControlTrust(t *testing.T, meshID string) *simControlTrust {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rcDigest := sha512.Sum512(cb)
+		rcDigest := cert.ReplicaCertProtoSignDigest(cb)
 		rcSig, err := s.Sign(rand.Reader, rootPriv, rcDigest[:])
 		if err != nil {
 			t.Fatal(err)
 		}
-		voting[i] = &v1alpha1.SignedReplicaCert{BodyBytes: cb, RootSignature: rcSig}
+		voting[i] = &v1alpha1.SignedReplicaCert{
+			BodyBytes:       cb,
+			RootSignSuiteId: uint32(s.ID()),
+			RootSignature:   rcSig,
+		}
 		repIDs[i] = rid
 		repPubs[i] = pub
 		repPrivs[i] = priv
@@ -1314,18 +1250,25 @@ func newSimControlTrust(t *testing.T, meshID string) *simControlTrust {
 		RootEpoch:                1,
 		RequiredQuorum:           2,
 		RootSignSuiteId:          uint32(s.ID()),
+		RootPublicKey:            rootPub,
 		ActiveVotingReplicaCerts: voting,
+		IssuedAtUnix:             now,
 	}).MarshalVT()
 	if err != nil {
 		t.Fatal(err)
 	}
-	tbDigest := sha512.Sum512(tbBody)
+	tbDigest := cert.TrustBundleProtoSignDigest(tbBody)
 	tbSig, err := s.Sign(rand.Reader, rootPriv, tbDigest[:])
 	if err != nil {
 		t.Fatal(err)
 	}
 	return &simControlTrust{
-		tb:       &v1alpha1.SignedReplicaTrustBundle{BodyBytes: tbBody, RootSignature: tbSig},
+		tb: &v1alpha1.SignedReplicaTrustBundle{
+			BodyBytes:       tbBody,
+			RootSignSuiteId: uint32(s.ID()),
+			RootSignature:   tbSig,
+		},
+		repCerts: voting,
 		repIDs:   repIDs,
 		repPubs:  repPubs,
 		repPrivs: repPrivs,
@@ -1349,7 +1292,7 @@ func (ct *simControlTrust) signProtoNodeCert(t *testing.T, meshID string, nodeID
 	if err != nil {
 		t.Fatal(err)
 	}
-	digest := sha512.Sum512(body)
+	digest := cert.NodeCertProtoSignDigest(body)
 	sigs := make([]*v1alpha1.QuorumSignature, len(ct.repPrivs))
 	for i := range ct.repPrivs {
 		sig, err := s.Sign(rand.Reader, ct.repPrivs[i], digest[:])
@@ -1386,7 +1329,18 @@ func simControlHandshakeNode(t *testing.T, ctx context.Context, in simCtrlHandsh
 	}
 	nonce := make([]byte, 32)
 	_, _ = rand.Read(nonce)
-	cSig, err := s.Sign(rand.Reader, in.nodePriv, simCtrlClientSignBytes(in.meshID, nonce, eKP.PubClassical, eKP.PubPQ))
+	authMode := uint32(v1alpha1.ControlAuthMode_CONTROL_AUTH_MODE_NODE)
+	offered := []uint16{uint16(v1alpha1.AEADSuiteAES256GCM)}
+	cSig, err := s.Sign(rand.Reader, in.nodePriv, controlcrypto.HandshakeClientSignBytes(controlcrypto.HandshakeClientSignInput{
+		ProtocolVersion: v1alpha1.ProtocolVersion,
+		AuthMode:        authMode,
+		MeshID:          in.meshID,
+		KEMSuiteID:      k.ID(),
+		OfferedAEADs:    offered,
+		ClientNonce:     nonce,
+		EpkC:            eKP.PubClassical,
+		EpkPQ:           eKP.PubPQ,
+	}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1419,24 +1373,43 @@ func simControlHandshakeNode(t *testing.T, ctx context.Context, in simCtrlHandsh
 	}
 	var sid [controlcrypto.SessionIDSize]byte
 	copy(sid[:], resp.Msg.SessionId)
-	ms := simDeriveCtrlMasterSecret(simCtrlSecretInput{
-		meshID:      in.meshID,
-		sessionID:   sid,
-		kemSuiteID:  k.ID(),
-		aeadSuiteID: uint16(resp.Msg.SelectedAead),
-		clientNonce: nonce,
-		ssC:         ssC,
-		ssPQ:        ssPQ,
+	ms := controlcrypto.DeriveMasterSecret(controlcrypto.MasterSecretParams{
+		ProtocolVersion: v1alpha1.ProtocolVersion,
+		AuthMode:        authMode,
+		MeshID:          in.meshID,
+		SessionID:       sid,
+		KEMSuiteID:      k.ID(),
+		AEADSuiteID:     uint16(resp.Msg.SelectedAead),
+		ClientNonce:     nonce,
+		SSClassical:     ssC,
+		SSPQ:            ssPQ,
+		ExpiresAtUnix:   resp.Msg.ExpiresAtUnix,
 	})
 
-	mac := hmac.New(sha512.New, ms)
-	mac.Write([]byte("ivmesh-ctrl-confirm-v1"))
-	mac.Write(sid[:])
-	mac.Write(nonce)
-	if !bytes.Equal(mac.Sum(nil)[:32], resp.Msg.Confirm) {
+	wantConfirm := controlcrypto.ComputeHandshakeConfirm(ms, sid, authMode, resp.Msg.ExpiresAtUnix, nonce)
+	if !bytes.Equal(wantConfirm, resp.Msg.Confirm) {
 		t.Fatal("control handshake confirm MAC mismatch")
 	}
-	if !s.Verify(in.repPub, simCtrlReplicaSignBytes(in.meshID, sid, nonce, resp.Msg.CiphertextClassical, resp.Msg.CiphertextPq), resp.Msg.ReplicaSignature) {
+	var rcBodyBytes []byte
+	if resp.Msg.ReplicaCert != nil {
+		rcBodyBytes = resp.Msg.ReplicaCert.BodyBytes
+	}
+	repSign := controlcrypto.HandshakeReplicaSignBytes(controlcrypto.HandshakeReplicaSignInput{
+		ProtocolVersion:      v1alpha1.ProtocolVersion,
+		AuthMode:             authMode,
+		MeshID:               in.meshID,
+		SessionID:            sid,
+		KEMSuiteID:           k.ID(),
+		SelectedAEAD:         uint16(resp.Msg.SelectedAead),
+		ClientNonce:          nonce,
+		EpkC:                 eKP.PubClassical,
+		EpkPQ:                eKP.PubPQ,
+		CtC:                  resp.Msg.CiphertextClassical,
+		CtPQ:                 resp.Msg.CiphertextPq,
+		ReplicaCertBodyBytes: rcBodyBytes,
+		ExpiresAtUnix:        resp.Msg.ExpiresAtUnix,
+	})
+	if !s.Verify(in.repPub, repSign, resp.Msg.ReplicaSignature) {
 		t.Fatal("control replica signature verify failed")
 	}
 
@@ -1608,6 +1581,7 @@ func newSimCtrlPair(t *testing.T, nodeA *simPeerNode) *simCtrlPair {
 			return replication.ReplicaMetricSnapshot{FaultDetectorLevel: 0}
 		},
 		IsPrimary:          func() bool { return true },
+		ReplicaCert:        p.trust.repCerts[0],
 		ReplicaSignSuiteID: s.ID(),
 		ReplicaSignPrivKey: p.trust.repPrivs[0],
 		SessionTTL:         2 * time.Second,
@@ -1634,6 +1608,7 @@ func newSimCtrlPair(t *testing.T, nodeA *simPeerNode) *simCtrlPair {
 			return replication.ReplicaMetricSnapshot{FaultDetectorLevel: p.standbyFaultLevel.Load()}
 		},
 		IsPrimary:          func() bool { return false },
+		ReplicaCert:        p.trust.repCerts[1],
 		ReplicaSignSuiteID: s.ID(),
 		ReplicaSignPrivKey: p.trust.repPrivs[1],
 	})

@@ -30,6 +30,7 @@ import (
 	"gosuda.org/ivmesh/internal/dataplane/device"
 	"gosuda.org/ivmesh/internal/dataplane/engine"
 	"gosuda.org/ivmesh/internal/dataplane/l3"
+	"gosuda.org/ivmesh/internal/overlay/dns"
 	"gosuda.org/ivmesh/pkg/mobile"
 )
 
@@ -1198,6 +1199,51 @@ func TestHotPathAllocations(t *testing.T) {
 	assertEnvelopeZeroAllocs(t, assertZeroAllocs, t0, t0.Add(time.Second))
 	assertACLAndCryptoKeyZeroAllocs(t, assertZeroAllocs, ipA4, ipB4, pktV4)
 	assertCoDelBatchZeroAllocs(t, assertZeroAllocs)
+	assertDNSFastRejectZeroAllocs(t, assertZeroAllocs, ipA4, pktV4)
+}
+
+func assertDNSFastRejectZeroAllocs(t *testing.T, assertZeroAllocs func(string, float64), localV4 netip.Addr, pktV4 []byte) {
+	t.Helper()
+	resp := dns.NewResponder(dns.Config{
+		MeshSlug:    "ops",
+		ServiceIPv4: netip.MustParseAddr("10.240.0.1"),
+		Detector:    dns.StaticDetector{},
+	})
+	ai := dns.NewAsyncPacketInterceptor(dns.InterceptorConfig{
+		Responder: resp,
+		LocalIPv4: localV4,
+		MTU:       1280,
+	})
+	defer ai.Close()
+	info, err := l3.Parse(pktV4)
+	if err != nil {
+		t.Fatalf("l3.Parse: %v", err)
+	}
+	assertZeroAllocs("dns.AsyncPacketInterceptor.Intercept(FastReject)", testing.AllocsPerRun(200, func() {
+		if ai.Intercept(pktV4, info) {
+			t.Fatal("non-DNS packet unexpectedly intercepted")
+		}
+	}))
+
+	// Also exercise the full fast-reject chain with UDP/53 to a non-service peer IP.
+	udp53Peer := make([]byte, 32)
+	udp53Peer[0] = 0x45
+	binary.BigEndian.PutUint16(udp53Peer[2:4], 32)
+	udp53Peer[9] = l3.ProtoUDP
+	copy(udp53Peer[12:16], localV4.AsSlice())
+	copy(udp53Peer[16:20], netip.MustParseAddr("10.240.0.42").AsSlice())
+	binary.BigEndian.PutUint16(udp53Peer[20:22], 51234)
+	binary.BigEndian.PutUint16(udp53Peer[22:24], 53)
+	binary.BigEndian.PutUint16(udp53Peer[24:26], 12)
+	udp53Info, err := l3.Parse(udp53Peer)
+	if err != nil {
+		t.Fatalf("l3.Parse udp53Peer: %v", err)
+	}
+	assertZeroAllocs("dns.AsyncPacketInterceptor.Intercept(UDP53NonServiceIP)", testing.AllocsPerRun(200, func() {
+		if ai.Intercept(udp53Peer, udp53Info) {
+			t.Fatal("UDP/53 to non-service IP unexpectedly intercepted")
+		}
+	}))
 }
 
 func waitForGoroutinesNear(t *testing.T, baseline, tolerance int, timeout time.Duration) int {

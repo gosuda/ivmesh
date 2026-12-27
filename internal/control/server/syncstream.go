@@ -212,6 +212,7 @@ func (s *ControlServer) buildFullMeshDelta(
 	d := &v1alpha1.MeshDelta{
 		MeshId:     meshID,
 		FullResync: true,
+		SelfCert:   viewer.Cert.CloneVT(),
 	}
 	if snap != nil {
 		d.MeshRevision = snap.Revision
@@ -242,14 +243,12 @@ func (s *ControlServer) buildFullMeshDelta(
 }
 
 type incrementalDeltaBuilder struct {
-	server      *ControlServer
-	meshID      string
-	tbl         *statemachine.SelectorClassTable
-	viewer      *v1alpha1.NodeRecord
-	activeNodes []*v1alpha1.NodeRecord
-	nodesByID   map[string]*v1alpha1.NodeRecord
-	knownPeers  map[string]struct{}
-	delta       *v1alpha1.MeshDelta
+	server     *ControlServer
+	meshID     string
+	tbl        *statemachine.SelectorClassTable
+	viewer     *v1alpha1.NodeRecord
+	knownPeers map[string]struct{}
+	delta      *v1alpha1.MeshDelta
 }
 
 func (s *ControlServer) buildIncrementalDelta(
@@ -276,16 +275,13 @@ func (s *ControlServer) buildIncrementalDelta(
 			LastModifiedRevision: bv.Revision,
 		})
 	}
-	activeNodes := s.cfg.StateMachine.ActiveNodes(delta.MeshID)
 	b := &incrementalDeltaBuilder{
-		server:      s,
-		meshID:      delta.MeshID,
-		tbl:         tbl,
-		viewer:      viewer,
-		activeNodes: activeNodes,
-		nodesByID:   indexActiveNodes(activeNodes),
-		knownPeers:  knownPeers,
-		delta:       d,
+		server:     s,
+		meshID:     delta.MeshID,
+		tbl:        tbl,
+		viewer:     viewer,
+		knownPeers: knownPeers,
+		delta:      d,
 	}
 
 	policyChanged := false
@@ -303,41 +299,62 @@ func (s *ControlServer) buildIncrementalDelta(
 	return d, nil
 }
 
-func indexActiveNodes(nodes []*v1alpha1.NodeRecord) map[string]*v1alpha1.NodeRecord {
-	nodesByID := make(map[string]*v1alpha1.NodeRecord, len(nodes))
-	for _, n := range nodes {
-		nodesByID[string(n.NodeId)] = n
+func (b *incrementalDeltaBuilder) lookupActiveNode(entityID []byte) *v1alpha1.NodeRecord {
+	n := b.server.cfg.StateMachine.NodeRecord(b.meshID, entityID)
+	if n == nil || n.Revoked || !n.Approved {
+		return nil
 	}
-	return nodesByID
+	return n
 }
 
 func (b *incrementalDeltaBuilder) applyEvent(ev statemachine.DeltaEvent) bool {
 	switch ev.Kind {
 	case statemachine.DeltaNodeAdded:
-		id := string(ev.EntityID)
-		if n := b.nodesByID[id]; n != nil && canSeePeer(b.tbl, b.viewer, n) {
-			b.knownPeers[id] = struct{}{}
-			b.delta.NodesAdded = append(b.delta.NodesAdded, nodeRecordToPeerState(n))
+		b.applyNodeAdded(ev.EntityID)
+	case statemachine.DeltaCertSealed:
+		if bytes.Equal(ev.EntityID, b.viewer.NodeId) && b.viewer.Cert != nil {
+			b.delta.SelfCert = b.viewer.Cert.CloneVT()
 		}
-	case statemachine.DeltaNodeUpdated, statemachine.DeltaEndpointsUpdated, statemachine.DeltaCertSealed:
+		b.applyNodeUpdate(ev.EntityID)
+	case statemachine.DeltaNodeUpdated, statemachine.DeltaEndpointsUpdated:
 		b.applyNodeUpdate(ev.EntityID)
 	case statemachine.DeltaNodeRemoved:
-		id := string(ev.EntityID)
-		if _, known := b.knownPeers[id]; known {
-			delete(b.knownPeers, id)
-			b.delta.NodesRemoved = append(b.delta.NodesRemoved, bytes.Clone(ev.EntityID))
-		}
+		b.applyNodeRemoved(ev.EntityID)
+	case statemachine.DeltaPolicyUpdated, statemachine.DeltaCRLUpdated, statemachine.DeltaMeshUpdated:
+		return b.applyMetaEvent(ev.Kind)
+	}
+	return false
+}
+
+func (b *incrementalDeltaBuilder) applyNodeAdded(entityID []byte) {
+	if n := b.lookupActiveNode(entityID); n != nil && canSeePeer(b.tbl, b.viewer, n) {
+		b.knownPeers[string(entityID)] = struct{}{}
+		b.delta.NodesAdded = append(b.delta.NodesAdded, nodeRecordToPeerState(n))
+	}
+}
+
+func (b *incrementalDeltaBuilder) applyNodeRemoved(entityID []byte) {
+	id := string(entityID)
+	if _, known := b.knownPeers[id]; known {
+		delete(b.knownPeers, id)
+		b.delta.NodesRemoved = append(b.delta.NodesRemoved, bytes.Clone(entityID))
+	}
+}
+
+func (b *incrementalDeltaBuilder) applyMetaEvent(kind statemachine.DeltaKind) bool {
+	meta := b.server.cfg.StateMachine.MeshMeta(b.meshID)
+	switch kind {
 	case statemachine.DeltaPolicyUpdated:
-		if meta := b.server.cfg.StateMachine.MeshMeta(b.meshID); meta != nil {
+		if meta != nil {
 			b.delta.PolicyEpoch = meta.SealedPolicy.CloneVT()
 		}
 		return true
 	case statemachine.DeltaCRLUpdated:
-		if meta := b.server.cfg.StateMachine.MeshMeta(b.meshID); meta != nil {
+		if meta != nil {
 			b.delta.Crl = meta.LatestCrl.CloneVT()
 		}
 	case statemachine.DeltaMeshUpdated:
-		if meta := b.server.cfg.StateMachine.MeshMeta(b.meshID); meta != nil {
+		if meta != nil {
 			b.delta.TrustBundle = meta.TrustBundle.CloneVT()
 		}
 	}
@@ -346,7 +363,7 @@ func (b *incrementalDeltaBuilder) applyEvent(ev statemachine.DeltaEvent) bool {
 
 func (b *incrementalDeltaBuilder) applyNodeUpdate(entityID []byte) {
 	id := string(entityID)
-	n := b.nodesByID[id]
+	n := b.lookupActiveNode(entityID)
 	if n != nil && canSeePeer(b.tbl, b.viewer, n) {
 		if _, known := b.knownPeers[id]; known {
 			b.delta.NodesUpdated = append(b.delta.NodesUpdated, nodeRecordToPeerState(n))
@@ -363,8 +380,9 @@ func (b *incrementalDeltaBuilder) applyNodeUpdate(entityID []byte) {
 }
 
 func (b *incrementalDeltaBuilder) reconcilePolicyVisibility() {
-	visibleNow := make(map[string]*v1alpha1.NodeRecord, len(b.activeNodes))
-	for _, n := range b.activeNodes {
+	activeNodes := b.server.cfg.StateMachine.ActiveNodes(b.meshID)
+	visibleNow := make(map[string]*v1alpha1.NodeRecord, len(activeNodes))
+	for _, n := range activeNodes {
 		if !canSeePeer(b.tbl, b.viewer, n) {
 			continue
 		}
@@ -385,5 +403,5 @@ func (b *incrementalDeltaBuilder) reconcilePolicyVisibility() {
 
 func isMeshDeltaEmpty(d *v1alpha1.MeshDelta) bool {
 	return len(d.NodesAdded) == 0 && len(d.NodesUpdated) == 0 && len(d.NodesRemoved) == 0 &&
-		d.PolicyEpoch == nil && d.Crl == nil && d.TrustBundle == nil
+		d.PolicyEpoch == nil && d.Crl == nil && d.TrustBundle == nil && d.SelfCert == nil
 }

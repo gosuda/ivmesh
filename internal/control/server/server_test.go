@@ -22,6 +22,7 @@ import (
 
 	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
 	"gosuda.org/ivmesh/internal/control/statemachine"
+	"gosuda.org/ivmesh/internal/crypto/cert"
 	"gosuda.org/ivmesh/internal/crypto/controlcrypto"
 	"gosuda.org/ivmesh/internal/crypto/kem"
 	"gosuda.org/ivmesh/internal/crypto/sign"
@@ -30,15 +31,22 @@ import (
 )
 
 type testReplicaCA struct {
-	meshID string
-	bundle *v1alpha1.SignedReplicaTrustBundle
-	privs  [][]byte
-	ids    [][]byte
+	meshID   string
+	rootPub  []byte
+	rootPriv []byte
+	bundle   *v1alpha1.SignedReplicaTrustBundle
+	repCerts []*v1alpha1.SignedReplicaCert
+	privs    [][]byte
+	ids      [][]byte
 }
 
 func newTestReplicaCA(t *testing.T, meshID string) *testReplicaCA {
 	t.Helper()
 	s := sign.Default()
+	rootPub, rootPriv, err := s.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("root GenerateKey: %v", err)
+	}
 	voting := make([]*v1alpha1.SignedReplicaCert, 3)
 	var privs, ids [][]byte
 	for i := range 3 {
@@ -60,7 +68,16 @@ func newTestReplicaCA(t *testing.T, meshID string) *testReplicaCA {
 		if err != nil {
 			t.Fatalf("MarshalVT ReplicaCertBody: %v", err)
 		}
-		voting[i] = &v1alpha1.SignedReplicaCert{BodyBytes: cb}
+		rcDigest := cert.ReplicaCertProtoSignDigest(cb)
+		rcSig, err := s.Sign(rand.Reader, rootPriv, rcDigest[:])
+		if err != nil {
+			t.Fatalf("Sign ReplicaCert: %v", err)
+		}
+		voting[i] = &v1alpha1.SignedReplicaCert{
+			BodyBytes:       cb,
+			RootSignSuiteId: uint32(s.ID()),
+			RootSignature:   rcSig,
+		}
 		privs = append(privs, priv)
 		ids = append(ids, rid)
 	}
@@ -69,16 +86,30 @@ func newTestReplicaCA(t *testing.T, meshID string) *testReplicaCA {
 		RootEpoch:                1,
 		RequiredQuorum:           2,
 		RootSignSuiteId:          uint32(s.ID()),
+		RootPublicKey:            rootPub,
 		ActiveVotingReplicaCerts: voting,
+		IssuedAtUnix:             1,
 	}).MarshalVT()
 	if err != nil {
 		t.Fatalf("MarshalVT ReplicaTrustBundleBody: %v", err)
 	}
+	tbDigest := cert.TrustBundleProtoSignDigest(tbBody)
+	tbSig, err := s.Sign(rand.Reader, rootPriv, tbDigest[:])
+	if err != nil {
+		t.Fatalf("Sign TrustBundle: %v", err)
+	}
 	return &testReplicaCA{
-		meshID: meshID,
-		bundle: &v1alpha1.SignedReplicaTrustBundle{BodyBytes: tbBody},
-		privs:  privs,
-		ids:    ids,
+		meshID:   meshID,
+		rootPub:  rootPub,
+		rootPriv: rootPriv,
+		bundle: &v1alpha1.SignedReplicaTrustBundle{
+			BodyBytes:       tbBody,
+			RootSignSuiteId: uint32(s.ID()),
+			RootSignature:   tbSig,
+		},
+		repCerts: voting,
+		privs:    privs,
+		ids:      ids,
 	}
 }
 
@@ -88,7 +119,7 @@ func (ca *testReplicaCA) signNodeCert(t *testing.T, cb *v1alpha1.NodeCertBody, s
 	if err != nil {
 		t.Fatalf("MarshalVT NodeCertBody: %v", err)
 	}
-	digest := sha512.Sum512(bodyBytes)
+	digest := cert.NodeCertProtoSignDigest(bodyBytes)
 	s := sign.Default()
 	sigs := make([]*v1alpha1.QuorumSignature, 0, len(signerIdxs))
 	for _, idx := range signerIdxs {
@@ -105,6 +136,68 @@ func (ca *testReplicaCA) signNodeCert(t *testing.T, cb *v1alpha1.NodeCertBody, s
 	return &v1alpha1.SignedNodeCert{
 		BodyBytes:        bodyBytes,
 		QuorumSignatures: sigs,
+	}
+}
+
+func (ca *testReplicaCA) sealPendingSpecs(t *testing.T, sm *statemachine.StateMachine, submitFn SubmitFunc) {
+	t.Helper()
+	s := sign.Default()
+	for _, p := range sm.UnsealedSpecs() {
+		if p.MeshID != ca.meshID {
+			continue
+		}
+		var items []*v1alpha1.SignatureInstallItem
+		for _, idx := range []int{0, 1} {
+			sig, err := s.Sign(rand.Reader, ca.privs[idx], p.Spec.DigestSha512)
+			if err != nil {
+				t.Fatalf("Sign pending spec: %v", err)
+			}
+			items = append(items, &v1alpha1.SignatureInstallItem{
+				Kind:                p.Spec.Kind,
+				TargetId:            p.Spec.TargetId,
+				TargetEpochOrSerial: p.Spec.SerialOrEpoch,
+				DigestSha512:        p.Spec.DigestSha512,
+				Signature: &v1alpha1.QuorumSignature{
+					SignerReplicaId: ca.ids[idx],
+					SignSuiteId:     uint32(s.ID()),
+					Signature:       sig,
+				},
+			})
+		}
+		raw, _ := (&v1alpha1.ControlCommandBatch{
+			Commands: []*v1alpha1.ControlCommand{{
+				MeshId: ca.meshID,
+				Body: &v1alpha1.ControlCommand_SignatureInstallBatch{
+					SignatureInstallBatch: &v1alpha1.SignatureInstallBatchCmd{Items: items},
+				},
+			}},
+		}).MarshalVT()
+		if _, err := submitFn(context.Background(), statemachine.OpControlBatch, raw); err != nil {
+			t.Fatalf("sealPendingSpecs submit: %v", err)
+		}
+	}
+}
+
+func makeSignedInitialEndpoints(t *testing.T, meshID string, nodeID []byte, s sign.Suite, priv []byte) *v1alpha1.SignedNodeEndpoints {
+	t.Helper()
+	body, err := (&v1alpha1.NodeEndpointsBody{
+		MeshId:        meshID,
+		NodeId:        nodeID,
+		Seq:           1,
+		ExpiresAtUnix: time.Now().Add(time.Hour).Unix(),
+		IvnpDestB32:   "init.b32.ivnp",
+	}).MarshalVT()
+	if err != nil {
+		t.Fatalf("MarshalVT endpoints: %v", err)
+	}
+	sig, err := s.Sign(rand.Reader, priv, statemachine.NodeEndpointsSignBytes(body))
+	if err != nil {
+		t.Fatalf("Sign endpoints: %v", err)
+	}
+	return &v1alpha1.SignedNodeEndpoints{
+		BodyBytes:   body,
+		SignSuiteId: uint32(s.ID()),
+		Signature:   sig,
 	}
 }
 
@@ -174,14 +267,17 @@ func doHandshakeEnroll(t *testing.T, baseURL string) (*controlcrypto.Session, [c
 	}
 	var sid [controlcrypto.SessionIDSize]byte
 	copy(sid[:], resp.Msg.SessionId)
-	ms := deriveControlMasterSecret(masterSecretParams{
-		meshID:      meshID,
-		sessionID:   sid,
-		kemSuiteID:  k.ID(),
-		aeadSuiteID: uint16(resp.Msg.SelectedAead),
-		clientNonce: nonce,
-		ssClassical: ssC,
-		ssPQ:        ssPQ,
+	ms := controlcrypto.DeriveMasterSecret(controlcrypto.MasterSecretParams{
+		ProtocolVersion: v1alpha1.ProtocolVersion,
+		AuthMode:        uint32(v1alpha1.ControlAuthMode_CONTROL_AUTH_MODE_ENROLL),
+		MeshID:          meshID,
+		SessionID:       sid,
+		KEMSuiteID:      k.ID(),
+		AEADSuiteID:     uint16(resp.Msg.SelectedAead),
+		ClientNonce:     nonce,
+		SSClassical:     ssC,
+		SSPQ:            ssPQ,
+		ExpiresAtUnix:   resp.Msg.ExpiresAtUnix,
 	})
 	sess, err := controlcrypto.NewSession(sid, uint16(resp.Msg.SelectedAead), ms, controlcrypto.AuthModeEnroll, false)
 	if err != nil {
@@ -229,7 +325,16 @@ func doHandshakeNodeWithInput(t *testing.T, in nodeHandshakeInput) (*controlcryp
 	_, _ = rand.Read(nonce)
 	var cSig []byte
 	if len(in.nodePriv) > 0 {
-		cSig, err = s.Sign(rand.Reader, in.nodePriv, controlHandshakeClientSignBytes(in.meshID, nonce, eKP.PubClassical, eKP.PubPQ))
+		cSig, err = s.Sign(rand.Reader, in.nodePriv, controlcrypto.HandshakeClientSignBytes(controlcrypto.HandshakeClientSignInput{
+			ProtocolVersion: v1alpha1.ProtocolVersion,
+			AuthMode:        uint32(v1alpha1.ControlAuthMode_CONTROL_AUTH_MODE_NODE),
+			MeshID:          in.meshID,
+			KEMSuiteID:      k.ID(),
+			OfferedAEADs:    []uint16{uint16(v1alpha1.AEADSuiteXChaCha20Poly1305)},
+			ClientNonce:     nonce,
+			EpkC:            eKP.PubClassical,
+			EpkPQ:           eKP.PubPQ,
+		}))
 		if err != nil {
 			t.Fatalf("client Sign: %v", err)
 		}
@@ -260,17 +365,35 @@ func doHandshakeNodeWithInput(t *testing.T, in nodeHandshakeInput) (*controlcryp
 	}
 	var sid [controlcrypto.SessionIDSize]byte
 	copy(sid[:], resp.Msg.SessionId)
-	ms := deriveControlMasterSecret(masterSecretParams{
-		meshID:      in.meshID,
-		sessionID:   sid,
-		kemSuiteID:  k.ID(),
-		aeadSuiteID: uint16(resp.Msg.SelectedAead),
-		clientNonce: nonce,
-		ssClassical: ssC,
-		ssPQ:        ssPQ,
+	ms := controlcrypto.DeriveMasterSecret(controlcrypto.MasterSecretParams{
+		ProtocolVersion: v1alpha1.ProtocolVersion,
+		AuthMode:        uint32(v1alpha1.ControlAuthMode_CONTROL_AUTH_MODE_NODE),
+		MeshID:          in.meshID,
+		SessionID:       sid,
+		KEMSuiteID:      k.ID(),
+		AEADSuiteID:     uint16(resp.Msg.SelectedAead),
+		ClientNonce:     nonce,
+		SSClassical:     ssC,
+		SSPQ:            ssPQ,
+		ExpiresAtUnix:   resp.Msg.ExpiresAtUnix,
 	})
-	if len(in.repPub) > 0 {
-		if !s.Verify(in.repPub, controlHandshakeReplicaSignBytes(in.meshID, sid, nonce, resp.Msg.CiphertextClassical, resp.Msg.CiphertextPq), resp.Msg.ReplicaSignature) {
+	if len(in.repPub) > 0 && resp.Msg.ReplicaCert != nil {
+		repInput := controlcrypto.HandshakeReplicaSignBytes(controlcrypto.HandshakeReplicaSignInput{
+			ProtocolVersion:      v1alpha1.ProtocolVersion,
+			AuthMode:             uint32(v1alpha1.ControlAuthMode_CONTROL_AUTH_MODE_NODE),
+			MeshID:               in.meshID,
+			SessionID:            sid,
+			KEMSuiteID:           k.ID(),
+			SelectedAEAD:         uint16(resp.Msg.SelectedAead),
+			ClientNonce:          nonce,
+			EpkC:                 eKP.PubClassical,
+			EpkPQ:                eKP.PubPQ,
+			CtC:                  resp.Msg.CiphertextClassical,
+			CtPQ:                 resp.Msg.CiphertextPq,
+			ReplicaCertBodyBytes: resp.Msg.ReplicaCert.BodyBytes,
+			ExpiresAtUnix:        resp.Msg.ExpiresAtUnix,
+		})
+		if !s.Verify(in.repPub, repInput, resp.Msg.ReplicaSignature) {
 			t.Fatal("replica signature verify failed")
 		}
 	}
@@ -376,8 +499,9 @@ func TestControlServerHandshakeEnvelopeAndSyncStream(t *testing.T) {
 			return replication.ReplicaMetricSnapshot{FaultDetectorLevel: 0}
 		},
 		IsPrimary:          func() bool { return true },
+		ReplicaCert:        ca.repCerts[0],
 		ReplicaSignSuiteID: s.ID(),
-		ReplicaSignPrivKey: repPriv,
+		ReplicaSignPrivKey: ca.privs[0],
 	})
 	if err != nil {
 		t.Fatalf("NewControlServer: %v", err)
@@ -387,7 +511,16 @@ func TestControlServerHandshakeEnvelopeAndSyncStream(t *testing.T) {
 	ts := httptest.NewServer(ctrl.Handler())
 	defer ts.Close()
 
-	runEnrollPhaseChecks(t, ts.URL, s, nodeID, nodePub, pakHash)
+	runEnrollPhaseChecks(t, &enrollPhaseFixture{
+		baseURL:  ts.URL,
+		suite:    s,
+		nodeID:   nodeID,
+		nodePub:  nodePub,
+		nodePriv: nodePriv,
+		pakHash:  pakHash,
+	})
+	var rep0Body v1alpha1.ReplicaCertBody
+	_ = rep0Body.UnmarshalVT(ca.repCerts[0].BodyBytes)
 	runNodeReadAndSyncChecks(t, &nodeReadSyncFixture{
 		baseURL:  ts.URL,
 		ca:       ca,
@@ -395,8 +528,10 @@ func TestControlServerHandshakeEnvelopeAndSyncStream(t *testing.T) {
 		nodeID:   nodeID,
 		nodePub:  nodePub,
 		nodePriv: nodePriv,
-		repPub:   repPub,
+		repPub:   rep0Body.PublicKey,
 	})
+	_ = repPub
+	_ = repPriv
 }
 
 type nodeReadSyncFixture struct {
@@ -409,15 +544,24 @@ type nodeReadSyncFixture struct {
 	repPub   []byte
 }
 
-func runEnrollPhaseChecks(t *testing.T, baseURL string, s sign.Suite, nodeID, nodePub, pakHash []byte) {
+type enrollPhaseFixture struct {
+	baseURL  string
+	suite    sign.Suite
+	nodeID   []byte
+	nodePub  []byte
+	nodePriv []byte
+	pakHash  []byte
+}
+
+func runEnrollPhaseChecks(t *testing.T, fx *enrollPhaseFixture) {
 	t.Helper()
-	enrollSess, sid, err := doHandshakeEnroll(t, baseURL)
+	enrollSess, sid, err := doHandshakeEnroll(t, fx.baseURL)
 	if err != nil {
 		t.Fatalf("Enroll Handshake: %v", err)
 	}
 	defer enrollSess.Close()
 
-	if _, err := callEncryptedUnary(t, baseURL, v1alpha1.ProcedureControlSubmitBatch, enrollSess, sid, []byte("nope")); err == nil {
+	if _, err := callEncryptedUnary(t, fx.baseURL, v1alpha1.ProcedureControlSubmitBatch, enrollSess, sid, []byte("nope")); err == nil {
 		t.Fatal("expected AuthModeEnroll to reject SubmitBatch")
 	}
 
@@ -427,17 +571,18 @@ func runEnrollPhaseChecks(t *testing.T, baseURL string, s sign.Suite, nodeID, no
 			MeshId:          "ops",
 			Body: &v1alpha1.ControlCommand_EnrollNode{
 				EnrollNode: &v1alpha1.EnrollNodeCmd{
-					NodeId:              nodeID,
+					NodeId:              fx.nodeID,
 					Hostname:            "web-1",
-					IdentitySignSuiteId: uint32(s.ID()),
-					IdentityPubKey:      nodePub,
-					PreAuthKeyHash:      pakHash,
+					IdentitySignSuiteId: uint32(fx.suite.ID()),
+					IdentityPubKey:      fx.nodePub,
+					PreAuthKeyHash:      fx.pakHash,
 					LeaseTtlSeconds:     3600,
+					InitialEndpoints:    makeSignedInitialEndpoints(t, "ops", fx.nodeID, fx.suite, fx.nodePriv),
 				},
 			},
 		}},
 	}).MarshalVT()
-	ptEnr, err := callEncryptedUnary(t, baseURL, v1alpha1.ProcedureControlEnroll, enrollSess, sid, enrollBatch)
+	ptEnr, err := callEncryptedUnary(t, fx.baseURL, v1alpha1.ProcedureControlEnroll, enrollSess, sid, enrollBatch)
 	if err != nil {
 		t.Fatalf("Enroll RPC failed: %v", err)
 	}
@@ -579,6 +724,7 @@ func TestControlServerAuthModeNodeCertVerification(t *testing.T) {
 	if _, err := submitFn(context.Background(), statemachine.OpControlBatch, seedBatch); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
+	ca.sealPendingSpecs(t, sm, submitFn)
 
 	ctrl, err := NewControlServer(Config{
 		StateMachine:       sm,
@@ -803,6 +949,7 @@ func TestControlServerSessionAuthzTenantAndACLStream(t *testing.T) {
 	if _, err := submitFn(context.Background(), statemachine.OpControlBatch, seedBatch); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
+	caOps.sealPendingSpecs(t, sm, submitFn)
 
 	ctrl, err := NewControlServer(Config{
 		StateMachine:       sm,
@@ -841,6 +988,7 @@ func TestControlServerSessionAuthzTenantAndACLStream(t *testing.T) {
 
 	authzFx := &authzTestFixture{
 		baseURL:  ts.URL,
+		sm:       sm,
 		submitFn: submitFn,
 		caOps:    caOps,
 		suite:    s,
@@ -883,6 +1031,7 @@ func TestControlServerSessionAuthzTenantAndACLStream(t *testing.T) {
 
 type authzTestFixture struct {
 	baseURL   string
+	sm        *statemachine.StateMachine
 	submitFn  SubmitFunc
 	caOps     *testReplicaCA
 	suite     sign.Suite
@@ -907,7 +1056,7 @@ func assertEnrollFailClosedAndIsolation(t *testing.T, baseURL string, s sign.Sui
 	}
 	defer enrSess.Close()
 
-	newNodePub, _, _ := s.GenerateKey(rand.Reader)
+	newNodePub, newNodePriv, _ := s.GenerateKey(rand.Reader)
 	noAuthEnr, _ := (&v1alpha1.ControlCommandBatch{
 		Commands: []*v1alpha1.ControlCommand{{
 			ClientRequestId: bytes.Repeat([]byte{0x50}, 16),
@@ -919,6 +1068,7 @@ func assertEnrollFailClosedAndIsolation(t *testing.T, baseURL string, s sign.Sui
 					UserId:              "alice",
 					IdentitySignSuiteId: uint32(s.ID()),
 					IdentityPubKey:      newNodePub,
+					InitialEndpoints:    makeSignedInitialEndpoints(t, "ops", bytes.Repeat([]byte{0x50}, 16), s, newNodePriv),
 				},
 			},
 		}},
@@ -938,6 +1088,7 @@ func assertEnrollFailClosedAndIsolation(t *testing.T, baseURL string, s sign.Sui
 					UserId:              "oidc:good-oidc-token",
 					IdentitySignSuiteId: uint32(s.ID()),
 					IdentityPubKey:      newNodePub,
+					InitialEndpoints:    makeSignedInitialEndpoints(t, "other", bytes.Repeat([]byte{0x51}, 16), s, newNodePriv),
 				},
 			},
 		}},
@@ -959,6 +1110,7 @@ func assertEnrollFailClosedAndIsolation(t *testing.T, baseURL string, s sign.Sui
 					IdentityPubKey:      newNodePub,
 					RequestedTags:       []string{"isolated"},
 					LeaseTtlSeconds:     3600,
+					InitialEndpoints:    makeSignedInitialEndpoints(t, "ops", bytes.Repeat([]byte{0x52}, 16), s, newNodePriv),
 				},
 			},
 		}},
@@ -1091,6 +1243,7 @@ func (fx *authzTestFixture) assertACLFilteredSyncStream(t *testing.T) {
 
 	submitHiddenIsoEndpoints(t, fx.submitFn, fx.suite, fx.isoID, fx.isoPriv, fx.now)
 	submitPolicyAllowIso(t, fx.baseURL, fx.adminSess, fx.adminSID)
+	fx.caOps.sealPendingSpecs(t, fx.sm, fx.submitFn)
 
 	nextDelta := readStreamDelta(t, apiStream, apiSC, fx.apiSID)
 	if nextDelta.PolicyEpoch == nil {
@@ -1211,8 +1364,10 @@ func TestControlServerBoundedReplayNoncesAndSessions(t *testing.T) {
 		ReplicaSignSuiteID: s.ID(),
 		ReplicaSignPrivKey: repPriv,
 		SessionTTL:         60 * time.Millisecond,
+		EnrollSessionTTL:   60 * time.Millisecond,
 		MaxReplayNonces:    4,
 		MaxSessions:        3,
+		MaxEnrollSessions:  3,
 	})
 	if err != nil {
 		t.Fatalf("NewControlServer: %v", err)
@@ -1230,7 +1385,7 @@ func TestControlServerBoundedReplayNoncesAndSessions(t *testing.T) {
 		sess.Close()
 		ctrl.mu.RLock()
 		nNonces := len(ctrl.replayNonces)
-		nSess := len(ctrl.sessions)
+		nSess := len(ctrl.enrollSessions.items)
 		ctrl.mu.RUnlock()
 		if nNonces > 4 {
 			t.Fatalf("replayNonces exceeded cap 4: got %d", nNonces)
@@ -1248,7 +1403,7 @@ func TestControlServerBoundedReplayNoncesAndSessions(t *testing.T) {
 	}
 	sess.Close()
 	ctrl.mu.RLock()
-	nSess := len(ctrl.sessions)
+	nSess := len(ctrl.enrollSessions.items)
 	ctrl.mu.RUnlock()
 	if nSess != 1 {
 		t.Fatalf("expected expired sessions swept leaving 1 active session, got %d", nSess)

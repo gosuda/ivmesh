@@ -3,13 +3,9 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha512"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"time"
 
 	"connectrpc.com/connect"
@@ -133,6 +129,18 @@ func (s *ControlServer) authenticateHandshakeClient(msg *v1alpha1.ControlHandsha
 }
 
 func (s *ControlServer) verifyHandshakeNodeCert(msg *v1alpha1.ControlHandshakeRequest, now time.Time) (*v1alpha1.NodeCertBody, error) {
+	nowUnix := now.Unix()
+	cb, err := parseHandshakeNodeCertBody(msg, nowUnix)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.verifyNodeCertQuorumAgainstMesh(msg, cb, nowUnix); err != nil {
+		return nil, err
+	}
+	return cb, nil
+}
+
+func parseHandshakeNodeCertBody(msg *v1alpha1.ControlHandshakeRequest, nowUnix int64) (*v1alpha1.NodeCertBody, error) {
 	if msg.NodeCert == nil || len(msg.NodeCert.BodyBytes) == 0 || len(msg.ClientSignature) == 0 {
 		return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("node cert and signature required"))
 	}
@@ -146,27 +154,43 @@ func (s *ControlServer) verifyHandshakeNodeCert(msg *v1alpha1.ControlHandshakeRe
 	if len(cb.NodeId) != cert.NodeIDSize {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid node_id in cert"))
 	}
-	nowUnix := now.Unix()
 	if cb.NotAfterUnix <= 0 || cb.NotAfterUnix < cb.NotBeforeUnix || nowUnix < cb.NotBeforeUnix || nowUnix > cb.NotAfterUnix {
 		return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("node cert expired or not yet valid"))
 	}
+	return &cb, nil
+}
+
+func (s *ControlServer) verifyNodeCertQuorumAgainstMesh(msg *v1alpha1.ControlHandshakeRequest, cb *v1alpha1.NodeCertBody, nowUnix int64) error {
 	meta := s.cfg.StateMachine.MeshMeta(msg.MeshId)
-	if meta == nil {
-		return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("mesh not found"))
+	if meta == nil || meta.TrustBundle == nil || len(meta.TrustBundle.BodyBytes) == 0 {
+		return connect.NewError(connect.CodeUnauthenticated, errors.New("mesh not found"))
 	}
-	certTB, err := protoTrustBundleToCert(meta.TrustBundle, msg.MeshId)
+	var tbBody v1alpha1.ReplicaTrustBundleBody
+	if err := tbBody.UnmarshalVT(meta.TrustBundle.BodyBytes); err != nil {
+		return connect.NewError(connect.CodeUnauthenticated, fmt.Errorf("invalid mesh trust bundle: %w", err))
+	}
+	certTB, _, err := cert.VerifyAndConvertTrustBundle(meta.TrustBundle, cert.TrustBundleVerifyParams{
+		ExpectedMeshID:    msg.MeshId,
+		PinnedRootPub:     tbBody.RootPublicKey,
+		PinnedRootSuiteID: uint16(tbBody.RootSignSuiteId),
+		MinRootEpoch:      0,
+		NowUnix:           nowUnix,
+	})
 	if err != nil {
-		return nil, connect.NewError(connect.CodeUnauthenticated, fmt.Errorf("invalid mesh trust bundle: %w", err))
+		return connect.NewError(connect.CodeUnauthenticated, fmt.Errorf("invalid mesh trust bundle: %w", err))
 	}
-	certSigs := protoQuorumSigsToCert(msg.NodeCert.QuorumSignatures)
-	bodyDigest := sha512.Sum512(msg.NodeCert.BodyBytes)
+	certSigs, err := cert.QuorumSigsFromProto(msg.NodeCert.QuorumSignatures)
+	if err != nil {
+		return connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	bodyDigest := cert.NodeCertProtoSignDigest(msg.NodeCert.BodyBytes)
 	if err := cert.VerifyQuorum(certTB, bodyDigest[:], certSigs, nowUnix); err != nil {
-		return nil, connect.NewError(connect.CodeUnauthenticated, fmt.Errorf("node cert quorum verification failed: %w", err))
+		return connect.NewError(connect.CodeUnauthenticated, fmt.Errorf("node cert quorum verification failed: %w", err))
 	}
 	if s.cfg.StateMachine.IsCertRevoked(msg.MeshId, cb.Serial, cb.NodeId) {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("node cert revoked"))
+		return connect.NewError(connect.CodePermissionDenied, errors.New("node cert revoked"))
 	}
-	return &cb, nil
+	return nil
 }
 
 func (s *ControlServer) verifyEnrolledNodeForHandshake(
@@ -194,7 +218,20 @@ func (s *ControlServer) verifyEnrolledNodeForHandshake(
 	if err != nil {
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	clientMsg := controlHandshakeClientSignBytes(msg.MeshId, msg.ClientNonce, msg.EphemPubClassical, msg.EphemPubPq)
+	offered := make([]uint16, len(msg.OfferedAeads))
+	for i, a := range msg.OfferedAeads {
+		offered[i] = uint16(a)
+	}
+	clientMsg := controlcrypto.HandshakeClientSignBytes(controlcrypto.HandshakeClientSignInput{
+		ProtocolVersion: msg.ProtocolVersion,
+		AuthMode:        uint32(msg.AuthMode),
+		MeshID:          msg.MeshId,
+		KEMSuiteID:      uint16(msg.KemSuiteId),
+		OfferedAEADs:    offered,
+		ClientNonce:     msg.ClientNonce,
+		EpkC:            msg.EphemPubClassical,
+		EpkPQ:           msg.EphemPubPq,
+	})
 	if !ns.Verify(cb.IdentityPubKey, clientMsg, msg.ClientSignature) {
 		return connect.NewError(connect.CodeUnauthenticated, errors.New("client signature verification failed"))
 	}
@@ -220,33 +257,40 @@ func (s *ControlServer) completeHandshakeSession(
 	if _, err := rand.Read(sessionID[:]); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	masterSecret := deriveControlMasterSecret(masterSecretParams{
-		meshID:      msg.MeshId,
-		sessionID:   sessionID,
-		kemSuiteID:  uint16(msg.KemSuiteId),
-		aeadSuiteID: aeadSuite.ID(),
-		clientNonce: msg.ClientNonce,
-		ssClassical: encap.SSClassical,
-		ssPQ:        encap.SSPQ,
+	mode := controlcrypto.AuthModeNode
+	ttl := s.cfg.SessionTTL
+	if msg.AuthMode == v1alpha1.ControlAuthMode_CONTROL_AUTH_MODE_ENROLL {
+		mode = controlcrypto.AuthModeEnroll
+		ttl = s.cfg.EnrollSessionTTL
+	}
+	exp := now.Add(ttl)
+	expUnix := exp.Unix()
+
+	masterSecret := controlcrypto.DeriveMasterSecret(controlcrypto.MasterSecretParams{
+		ProtocolVersion: msg.ProtocolVersion,
+		AuthMode:        uint32(msg.AuthMode),
+		MeshID:          msg.MeshId,
+		SessionID:       sessionID,
+		KEMSuiteID:      uint16(msg.KemSuiteId),
+		AEADSuiteID:     aeadSuite.ID(),
+		ClientNonce:     msg.ClientNonce,
+		SSClassical:     encap.SSClassical,
+		SSPQ:            encap.SSPQ,
+		ExpiresAtUnix:   expUnix,
 	})
 	defer clear(masterSecret)
 
-	confirm := computeHandshakeConfirm(masterSecret, sessionID, msg.ClientNonce)
-	replicaSig, err := s.signHandshakeReplicaResponse(msg.MeshId, sessionID, msg.ClientNonce, encap.CTClassical, encap.CTPQ)
+	confirm := controlcrypto.ComputeHandshakeConfirm(masterSecret, sessionID, uint32(msg.AuthMode), expUnix, msg.ClientNonce)
+	replicaSig, err := s.signHandshakeReplicaResponse(msg, sessionID, aeadSuite.ID(), encap.CTClassical, encap.CTPQ, expUnix)
 	if err != nil {
 		return nil, err
 	}
 
-	mode := controlcrypto.AuthModeNode
-	if msg.AuthMode == v1alpha1.ControlAuthMode_CONTROL_AUTH_MODE_ENROLL {
-		mode = controlcrypto.AuthModeEnroll
-	}
 	sess, err := controlcrypto.NewSession(sessionID, aeadSuite.ID(), masterSecret, mode, true)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	exp := now.Add(s.cfg.SessionTTL)
-	s.storeHandshakeSession(sessionID, &sessionEntry{
+	s.storeHandshakeSession(mode, sessionID, &sessionEntry{
 		sess:      sess,
 		meshID:    msg.MeshId,
 		nodeID:    nodeID,
@@ -262,31 +306,42 @@ func (s *ControlServer) completeHandshakeSession(
 		ReplicaCert:         s.cfg.ReplicaCert.CloneVT(),
 		ReplicaSignature:    replicaSig,
 		Confirm:             confirm,
-		ExpiresAtUnix:       exp.Unix(),
+		ExpiresAtUnix:       expUnix,
 	}), nil
 }
 
-func computeHandshakeConfirm(masterSecret []byte, sessionID [controlcrypto.SessionIDSize]byte, clientNonce []byte) []byte {
-	mac := hmac.New(sha512.New, masterSecret)
-	mac.Write([]byte(domCtrlConfirm))
-	mac.Write(sessionID[:])
-	mac.Write(clientNonce)
-	return mac.Sum(nil)[:32]
-}
-
 func (s *ControlServer) signHandshakeReplicaResponse(
-	meshID string,
+	msg *v1alpha1.ControlHandshakeRequest,
 	sessionID [controlcrypto.SessionIDSize]byte,
-	clientNonce, ctC, ctPQ []byte,
+	selectedAEAD uint16,
+	ctC, ctPQ []byte,
+	expiresAtUnix int64,
 ) ([]byte, error) {
-	if len(s.cfg.ReplicaSignPrivKey) == 0 {
+	if len(s.cfg.ReplicaSignPrivKey) == 0 || s.cfg.ReplicaCert == nil {
+		if s.cfg.RequireReplicaSigning {
+			return nil, connect.NewError(connect.CodeInternal, errors.New("replica signing credentials not configured"))
+		}
 		return nil, nil
 	}
 	rs, err := sign.Lookup(s.cfg.ReplicaSignSuiteID)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	repMsg := controlHandshakeReplicaSignBytes(meshID, sessionID, clientNonce, ctC, ctPQ)
+	repMsg := controlcrypto.HandshakeReplicaSignBytes(controlcrypto.HandshakeReplicaSignInput{
+		ProtocolVersion:      msg.ProtocolVersion,
+		AuthMode:             uint32(msg.AuthMode),
+		MeshID:               msg.MeshId,
+		SessionID:            sessionID,
+		KEMSuiteID:           uint16(msg.KemSuiteId),
+		SelectedAEAD:         selectedAEAD,
+		ClientNonce:          msg.ClientNonce,
+		EpkC:                 msg.EphemPubClassical,
+		EpkPQ:                msg.EphemPubPq,
+		CtC:                  ctC,
+		CtPQ:                 ctPQ,
+		ReplicaCertBodyBytes: s.cfg.ReplicaCert.BodyBytes,
+		ExpiresAtUnix:        expiresAtUnix,
+	})
 	replicaSig, err := rs.Sign(rand.Reader, s.cfg.ReplicaSignPrivKey, repMsg)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
@@ -294,163 +349,54 @@ func (s *ControlServer) signHandshakeReplicaResponse(
 	return replicaSig, nil
 }
 
-func (s *ControlServer) storeHandshakeSession(sessionID [controlcrypto.SessionIDSize]byte, entry *sessionEntry, now time.Time) {
+func (s *ControlServer) storeHandshakeSession(
+	mode controlcrypto.AuthMode,
+	sessionID [controlcrypto.SessionIDSize]byte,
+	entry *sessionEntry,
+	now time.Time,
+) {
 	var evicted []*controlcrypto.Session
 	s.mu.Lock()
-	for steps := 0; steps < maxPruneStepsPerOp && s.sessionCount > 0; steps++ {
-		head := s.sessionRing[s.sessionHead]
-		existing, ok := s.sessions[head.id]
+	tbl := s.nodeSessions
+	if mode == controlcrypto.AuthModeEnroll {
+		tbl = s.enrollSessions
+	}
+	for steps := 0; steps < maxPruneStepsPerOp && tbl.count > 0; steps++ {
+		head := tbl.ring[tbl.head]
+		existing, ok := tbl.items[head.id]
 		if !ok {
-			s.sessionHead = (s.sessionHead + 1) % len(s.sessionRing)
-			s.sessionCount--
+			tbl.head = (tbl.head + 1) % len(tbl.ring)
+			tbl.count--
 			continue
 		}
 		if !now.After(existing.expiresAt) {
 			break
 		}
-		delete(s.sessions, head.id)
+		delete(tbl.items, head.id)
 		evicted = append(evicted, existing.sess)
-		s.sessionHead = (s.sessionHead + 1) % len(s.sessionRing)
-		s.sessionCount--
+		tbl.head = (tbl.head + 1) % len(tbl.ring)
+		tbl.count--
 	}
-	for s.sessionCount >= len(s.sessionRing) || len(s.sessions) >= s.maxSessions {
-		if s.sessionCount == 0 {
+	for tbl.count >= len(tbl.ring) || len(tbl.items) >= tbl.max {
+		if tbl.count == 0 {
 			break
 		}
-		oldest := s.sessionRing[s.sessionHead]
-		if existing, ok := s.sessions[oldest.id]; ok {
-			delete(s.sessions, oldest.id)
+		oldest := tbl.ring[tbl.head]
+		if existing, ok := tbl.items[oldest.id]; ok {
+			delete(tbl.items, oldest.id)
 			evicted = append(evicted, existing.sess)
 		}
-		s.sessionHead = (s.sessionHead + 1) % len(s.sessionRing)
-		s.sessionCount--
+		tbl.head = (tbl.head + 1) % len(tbl.ring)
+		tbl.count--
 	}
-	s.sessions[sessionID] = entry
-	s.sessionRing[(s.sessionHead+s.sessionCount)%len(s.sessionRing)] = sessionRingEntry{
+	tbl.items[sessionID] = entry
+	tbl.ring[(tbl.head+tbl.count)%len(tbl.ring)] = sessionRingEntry{
 		id:        sessionID,
 		expiresAt: entry.expiresAt,
 	}
-	s.sessionCount++
+	tbl.count++
 	s.mu.Unlock()
 	for _, oldSess := range evicted {
 		oldSess.Close()
 	}
-}
-
-func protoTrustBundleToCert(tb *v1alpha1.SignedReplicaTrustBundle, meshID string) (*cert.ReplicaTrustBundle, error) {
-	if tb == nil || len(tb.BodyBytes) == 0 {
-		return nil, cert.ErrInvalidBundle
-	}
-	var body v1alpha1.ReplicaTrustBundleBody
-	if err := body.UnmarshalVT(tb.BodyBytes); err != nil {
-		return nil, fmt.Errorf("%w: %w", cert.ErrInvalidBundle, err)
-	}
-	if body.MeshId != meshID || body.RequiredQuorum == 0 {
-		return nil, cert.ErrInvalidBundle
-	}
-	voting := make([]cert.ReplicaCert, 0, len(body.ActiveVotingReplicaCerts))
-	for _, rcSigned := range body.ActiveVotingReplicaCerts {
-		if rcSigned == nil || len(rcSigned.BodyBytes) == 0 {
-			continue
-		}
-		var rc v1alpha1.ReplicaCertBody
-		if err := rc.UnmarshalVT(rcSigned.BodyBytes); err != nil {
-			continue
-		}
-		if rc.MeshId != meshID || !rc.CanSignCa {
-			continue
-		}
-		voting = append(voting, cert.ReplicaCert{
-			MeshID:    rc.MeshId,
-			ReplicaID: string(rc.ReplicaId),
-			SuiteID:   uint16(rc.SignSuiteId),
-			PubKey:    rc.PublicKey,
-			CanSignCA: rc.CanSignCa,
-			NotBefore: rc.NotBeforeUnix,
-			NotAfter:  rc.NotAfterUnix,
-			Serial:    rc.Serial,
-		})
-	}
-	if len(voting) < int(body.RequiredQuorum) {
-		return nil, cert.ErrInvalidBundle
-	}
-	return &cert.ReplicaTrustBundle{
-		RootEpoch:                body.RootEpoch,
-		MeshID:                   body.MeshId,
-		RequiredQuorum:           body.RequiredQuorum,
-		ActiveVotingReplicaCerts: voting,
-	}, nil
-}
-
-func protoQuorumSigsToCert(sigs []*v1alpha1.QuorumSignature) []cert.QuorumSignature {
-	out := make([]cert.QuorumSignature, 0, len(sigs))
-	for _, qs := range sigs {
-		if qs == nil {
-			continue
-		}
-		out = append(out, cert.QuorumSignature{
-			SignerReplicaID: string(qs.SignerReplicaId),
-			SuiteID:         uint16(qs.SignSuiteId),
-			Signature:       qs.Signature,
-		})
-	}
-	return out
-}
-
-// Handshake transcript helpers.
-
-type masterSecretParams struct {
-	meshID      string
-	sessionID   [controlcrypto.SessionIDSize]byte
-	kemSuiteID  uint16
-	aeadSuiteID uint16
-	clientNonce []byte
-	ssClassical []byte
-	ssPQ        []byte
-}
-
-func deriveControlMasterSecret(p masterSecretParams) []byte {
-	h := sha512.New()
-	h.Write([]byte(domCtrlChain))
-	var b [4]byte
-	binary.BigEndian.PutUint32(b[:], uint32(len(p.meshID)))
-	h.Write(b[:])
-	h.Write([]byte(p.meshID))
-	h.Write(p.sessionID[:])
-	binary.BigEndian.PutUint16(b[:2], p.kemSuiteID)
-	h.Write(b[:2])
-	binary.BigEndian.PutUint16(b[:2], p.aeadSuiteID)
-	h.Write(b[:2])
-	h.Write(p.clientNonce)
-	writeLenBytes(h, p.ssClassical)
-	writeLenBytes(h, p.ssPQ)
-	return h.Sum(nil)
-}
-
-func controlHandshakeClientSignBytes(meshID string, nonce, epkC, epkPQ []byte) []byte {
-	h := sha512.New()
-	h.Write([]byte("ivmesh-ctrl-client-sig-v1"))
-	writeLenBytes(h, []byte(meshID))
-	writeLenBytes(h, nonce)
-	writeLenBytes(h, epkC)
-	writeLenBytes(h, epkPQ)
-	return h.Sum(nil)
-}
-
-func controlHandshakeReplicaSignBytes(meshID string, sid [controlcrypto.SessionIDSize]byte, nonce, ctC, ctPQ []byte) []byte {
-	h := sha512.New()
-	h.Write([]byte(domCtrlRepSig))
-	writeLenBytes(h, []byte(meshID))
-	h.Write(sid[:])
-	writeLenBytes(h, nonce)
-	writeLenBytes(h, ctC)
-	writeLenBytes(h, ctPQ)
-	return h.Sum(nil)
-}
-
-func writeLenBytes(w io.Writer, b []byte) {
-	var lenBuf [4]byte
-	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(b)))
-	_, _ = w.Write(lenBuf[:])
-	_, _ = w.Write(b)
 }

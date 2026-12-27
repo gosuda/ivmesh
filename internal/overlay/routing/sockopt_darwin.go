@@ -28,3 +28,7 @@ func applyPlatformSocketBypass(fd uintptr, network string, _ uint32, exitNodeAct
 	}
 	return nil
 }
+
+func bindPlatformSocketToInterface(fd uintptr, network, _ string, ifaceIdx int) error {
+	return applyPlatformSocketBypass(fd, network, 0, ifaceIdx > 0, ifaceIdx)
+}

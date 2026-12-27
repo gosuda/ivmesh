@@ -314,7 +314,7 @@ func (sm *StateMachine) applyCommandLocked(
 	case *v1alpha1.ControlCommand_CreateMesh:
 		return sm.applyCreateMeshLocked(op, tsNano, cmd.MeshId, body.CreateMesh)
 	case *v1alpha1.ControlCommand_UpdateTrustBundle:
-		return sm.applyUpdateTrustBundleLocked(op, cmd.MeshId, body.UpdateTrustBundle)
+		return sm.applyUpdateTrustBundleLocked(op, tsNano, cmd.MeshId, body.UpdateTrustBundle)
 	case *v1alpha1.ControlCommand_EnrollNode:
 		return sm.applyEnrollNodeLocked(op, tsNano, cmd.MeshId, body.EnrollNode)
 	case *v1alpha1.ControlCommand_ApproveNode:
@@ -324,7 +324,7 @@ func (sm *StateMachine) applyCommandLocked(
 	case *v1alpha1.ControlCommand_UpdateRoutes:
 		return sm.applyUpdateRoutesLocked(op, cmd.MeshId, body.UpdateRoutes)
 	case *v1alpha1.ControlCommand_UpdatePolicy:
-		return sm.applyUpdatePolicyLocked(op, cmd.MeshId, body.UpdatePolicy)
+		return sm.applyUpdatePolicyLocked(op, tsNano, cmd.MeshId, body.UpdatePolicy)
 	case *v1alpha1.ControlCommand_RevokeNode:
 		return sm.applyRevokeNodeLocked(op, tsNano, cmd.MeshId, body.RevokeNode)
 	default:

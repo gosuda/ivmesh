@@ -113,7 +113,7 @@ type meshRuntime struct {
 
 // StateMachine is the deterministic supervsr replication.StateMachine for ivmesh-control.
 type StateMachine struct {
-	mu               sync.Mutex
+	mu               sync.RWMutex
 	cfg              Config
 	compactionOps    uint64
 	blockSize        uint64
@@ -450,8 +450,8 @@ func (sm *StateMachine) recordCommitLocked(input replication.CommitInput) {
 // Bodies stored in sm.recent are immutable after insertion in recordCommitLocked,
 // so returning the slice headers avoids copying multi-KiB Cat-5 payloads on every check.
 func (sm *StateMachine) Commits() []sim.Commit {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
 	out := make([]sim.Commit, sm.recentCount)
 	start := (sm.recentNext - sm.recentCount + len(sm.recent)) % len(sm.recent)
 	for i := range out {
@@ -463,8 +463,8 @@ func (sm *StateMachine) Commits() []sim.Commit {
 // StateDigest returns the deterministic SHA-512 over FormatVersion, NextMeshSlot,
 // and ascending (ShardKey, canonical ShardPayload bytes).
 func (sm *StateMachine) StateDigest() [64]byte {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
 	h := sha512.New()
 	var buf [8]byte
 	binary.BigEndian.PutUint32(buf[0:4], sm.formatVersion)

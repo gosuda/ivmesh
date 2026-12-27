@@ -1,6 +1,7 @@
 package vsrbus
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -48,6 +49,12 @@ type PeerTransport interface {
 	WriteClient(to protocol.ClientID, wire []byte) error
 }
 
+// ClientRequestTransport is an optional PeerTransport extension that carries
+// forwarded ManagedClient requests distinctly from replica-to-replica VSR frames.
+type ClientRequestTransport interface {
+	WriteClientRequest(to protocol.ReplicaIndex, clientID protocol.ClientID, raw []byte) error
+}
+
 // Config configures a Cat-5 authenticated replication.MessageBus.
 type Config struct {
 	LocalIndex        protocol.ReplicaIndex
@@ -75,8 +82,9 @@ type queuedClientFrame struct {
 }
 
 type queuedClientOutbound struct {
-	to  protocol.ReplicaIndex
-	raw []byte
+	to       protocol.ReplicaIndex
+	clientID protocol.ClientID
+	raw      []byte
 }
 
 // Bus implements replication.MessageBus with bounded drop-on-full per-peer
@@ -260,7 +268,15 @@ func (b *Bus) HandleInboundReplicaFrame(from protocol.ReplicaIndex, wire []byte)
 		// Deterministic test fallback member ID (never used in production without Auth).
 		member[15] = byte(from) + 1
 	}
+	return b.HandleAuthenticatedReplicaFrame(from, member, raw)
+}
 
+// HandleAuthenticatedReplicaFrame delivers an already-authenticated replica VSR
+// payload from (from, member) directly into Replica.Submit without double-decrypting.
+func (b *Bus) HandleAuthenticatedReplicaFrame(from protocol.ReplicaIndex, member protocol.MemberID, raw []byte) error {
+	if b.closed.Load() {
+		return ErrBusClosed
+	}
 	frame, err := b.pool.AcquireEncoded(raw)
 	if err != nil {
 		b.droppedReplica.Add(1)
@@ -271,23 +287,29 @@ func (b *Bus) HandleInboundReplicaFrame(from protocol.ReplicaIndex, wire []byte)
 		b.authFailures.Add(1)
 		return err
 	}
+	b.observePrimaryFrame(from, raw)
+	return b.submitFrame(frame)
+}
 
-	// Track monotonic freshness on authenticated CommandCommit / CommandPrepare from primary.
-	if b.cfg.OnPrimaryFrame != nil && len(raw) >= protocol.HeaderSize {
-		hdr, reason := protocol.DecodeHeader(
-			raw[:protocol.HeaderSize],
-			b.cfg.Group,
-			b.cfg.MessageSizeMax,
-			b.cfg.MemberCount,
-			b.cfg.ChecksumAlgorithm,
-		)
-		if reason == protocol.RejectNone && (hdr.Command == protocol.CommandCommit || hdr.Command == protocol.CommandPrepare) {
-			if b.cfg.PrimaryProvider == nil || b.cfg.PrimaryProvider() == from {
-				b.cfg.OnPrimaryFrame(from, hdr.Command)
-			}
+func (b *Bus) observePrimaryFrame(from protocol.ReplicaIndex, raw []byte) {
+	if b.cfg.OnPrimaryFrame == nil || len(raw) < protocol.HeaderSize {
+		return
+	}
+	hdr, reason := protocol.DecodeHeader(
+		raw[:protocol.HeaderSize],
+		b.cfg.Group,
+		b.cfg.MessageSizeMax,
+		b.cfg.MemberCount,
+		b.cfg.ChecksumAlgorithm,
+	)
+	if reason == protocol.RejectNone && (hdr.Command == protocol.CommandCommit || hdr.Command == protocol.CommandPrepare) {
+		if b.cfg.PrimaryProvider == nil || b.cfg.PrimaryProvider() == from {
+			b.cfg.OnPrimaryFrame(from, hdr.Command)
 		}
 	}
+}
 
+func (b *Bus) submitFrame(frame *protocol.Frame) error {
 	b.mu.RLock()
 	submit := b.submit
 	b.mu.RUnlock()
@@ -319,6 +341,15 @@ func (b *Bus) HandleInboundClientFrame(wire []byte) error {
 			return fmt.Errorf("%w: %w", ErrAuthFailed, err)
 		}
 	}
+	return b.HandleAuthenticatedClientFrame(raw)
+}
+
+// HandleAuthenticatedClientFrame delivers an already-authenticated client request
+// frame directly into Replica.Submit bound via BindClient.
+func (b *Bus) HandleAuthenticatedClientFrame(raw []byte) error {
+	if b.closed.Load() {
+		return ErrBusClosed
+	}
 	frame, err := b.pool.AcquireEncoded(raw)
 	if err != nil {
 		b.droppedClient.Add(1)
@@ -329,19 +360,26 @@ func (b *Bus) HandleInboundClientFrame(wire []byte) error {
 		b.authFailures.Add(1)
 		return err
 	}
+	return b.submitFrame(frame)
+}
+
+// DeliverClientReply delivers an authenticated reply frame from a remote primary
+// back to a local ManagedClient registered on this gateway.
+func (b *Bus) DeliverClientReply(from protocol.ReplicaIndex, to protocol.ClientID, raw []byte) {
+	if b.closed.Load() {
+		return
+	}
 	b.mu.RLock()
-	submit := b.submit
+	cb := b.clients[to]
 	b.mu.RUnlock()
-	if submit == nil {
-		frame.Release()
-		return ErrBusClosed
+	if cb != nil {
+		cb(from, bytes.Clone(raw))
 	}
-	if err := submit(frame); err != nil {
-		frame.Release()
-		b.submitFailures.Add(1)
-		return err
-	}
-	return nil
+}
+
+// RecordAuthFailure increments the bus authentication failure counter from an external transport.
+func (b *Bus) RecordAuthFailure() {
+	b.authFailures.Add(1)
 }
 
 func (b *Bus) runPeerWorker(_ protocol.ReplicaIndex, q chan queuedReplicaFrame) {
@@ -438,7 +476,15 @@ func (b *Bus) runClientOutboundWorker() {
 }
 
 func (b *Bus) sendClientOutbound(item queuedClientOutbound) {
+	if item.to == b.cfg.LocalIndex {
+		_ = b.HandleAuthenticatedClientFrame(item.raw)
+		return
+	}
 	if b.cfg.Transport == nil {
+		return
+	}
+	if crt, ok := b.cfg.Transport.(ClientRequestTransport); ok && item.clientID != (protocol.ClientID{}) {
+		_ = crt.WriteClientRequest(item.to, item.clientID, item.raw)
 		return
 	}
 	wire := item.raw
@@ -459,8 +505,15 @@ func (b *Bus) ClientBus() replication.MessageBus {
 	return &asyncClientBus{parent: b}
 }
 
+// ClientBusFor returns a replication.MessageBus tagged with a specific ClientID
+// so remote primary replies route back accurately for both CommandRequest and CommandClientPing.
+func (b *Bus) ClientBusFor(id protocol.ClientID) replication.MessageBus {
+	return &asyncClientBus{parent: b, clientID: id}
+}
+
 type asyncClientBus struct {
-	parent *Bus
+	parent   *Bus
+	clientID protocol.ClientID
 }
 
 func (c *asyncClientBus) SendReplica(to protocol.ReplicaIndex, message *replication.Message) {
@@ -486,7 +539,7 @@ func (c *asyncClientBus) SendReplica(to protocol.ReplicaIndex, message *replicat
 	cp := make([]byte, len(raw))
 	copy(cp, raw)
 	select {
-	case b.clientOutQ <- queuedClientOutbound{to: to, raw: cp}:
+	case b.clientOutQ <- queuedClientOutbound{to: to, clientID: c.clientID, raw: cp}:
 	default:
 		b.droppedClient.Add(1)
 	}
@@ -601,6 +654,9 @@ func NewManagedClientPool(cfg PoolConfig) (*ManagedClientPool, error) {
 		clients: make([]*replication.ManagedClient, 0, cfg.SessionsPerGateway),
 		sem:     make(chan *replication.ManagedClient, cfg.SessionsPerGateway),
 	}
+	type taggedBusProvider interface {
+		ClientBusFor(id protocol.ClientID) replication.MessageBus
+	}
 	for i := uint64(0); i < cfg.SessionsPerGateway; i++ {
 		var id protocol.ClientID
 		if _, err := rand.Read(id[:]); err != nil {
@@ -608,6 +664,10 @@ func NewManagedClientPool(cfg PoolConfig) (*ManagedClientPool, error) {
 			return nil, err
 		}
 		binary.BigEndian.PutUint32(id[12:16], uint32(i+1))
+		clientBus := cfg.Bus
+		if provider, ok := cfg.Bus.(taggedBusProvider); ok {
+			clientBus = provider.ClientBusFor(id)
+		}
 		mc, err := replication.NewManagedClient(replication.ClientConfig{
 			Group:             cfg.Group,
 			ID:                id,
@@ -616,7 +676,7 @@ func NewManagedClientPool(cfg PoolConfig) (*ManagedClientPool, error) {
 			MessageSizeMax:    cfg.MessageSizeMax,
 			ChecksumAlgorithm: cfg.ChecksumAlgorithm,
 			Process:           cfg.Process,
-		}, cfg.Bus, cfg.Clock, rand.Reader)
+		}, clientBus, cfg.Clock, rand.Reader)
 		if err != nil {
 			_ = pool.Close()
 			return nil, err

@@ -130,7 +130,11 @@ func (nc *NodeCert) SigningBytes() []byte {
 // for use inside handshake and rekey transcripts.
 func (nc *NodeCert) CanonicalBytes() []byte {
 	var e enc
-	e.bytes(nc.SigningBytes())
+	if len(nc.rawProtoBody) > 0 {
+		e.bytes(nc.rawProtoBody)
+	} else {
+		e.bytes(nc.SigningBytes())
+	}
 	sigs := make([]QuorumSignature, len(nc.QuorumSigs))
 	copy(sigs, nc.QuorumSigs)
 	sort.Slice(sigs, func(i, j int) bool { return sigs[i].SignerReplicaID < sigs[j].SignerReplicaID })
@@ -177,7 +181,12 @@ func (c *CRL) SigningBytes() []byte {
 
 // SummaryDigest returns a SHA-512 summary of the CRL for handshake exchange.
 func (c *CRL) SummaryDigest() [32]byte {
-	sum := sha512.Sum512(c.SigningBytes())
+	var sum [64]byte
+	if len(c.rawProtoBody) > 0 {
+		sum = sha512.Sum512(c.rawProtoBody)
+	} else {
+		sum = sha512.Sum512(c.SigningBytes())
+	}
 	var out [32]byte
 	copy(out[:], sum[:32])
 	return out

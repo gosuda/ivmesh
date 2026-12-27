@@ -274,15 +274,41 @@ func TestBuildLinuxExitNodePlanDualStackAndIPv4OnlyBlackhole(t *testing.T) {
 		!hasExitRoute(plan.Routes, "::/0", true, "") ||
 		!hasExitRoute(plan.Routes, "10.240.0.0/16", false, "") ||
 		!hasSuppressRule(plan.Rules, 4) ||
-		!hasSuppressRule(plan.Rules, 6) {
-		t.Fatalf("missing expected IPv4-only exit node routes/rules: %+v", plan)
+		hasSuppressRule(plan.Rules, 6) {
+		t.Fatalf("unexpected IPv4-only exit node routes/rules (pref 5230 must be omitted for disabled IPv6): %+v", plan)
+	}
+	assertLinuxExitNodeFamilySymmetry(t)
+
+	warns := CheckLinuxRPFilter(func(_ string) (string, error) { return "1\n", nil })
+	if len(warns) != 2 {
+		t.Fatalf("expected 2 rp_filter advisories, got %d", len(warns))
+	}
+}
+
+func assertLinuxExitNodeFamilySymmetry(t *testing.T) {
+	t.Helper()
+	dual, err := BuildLinuxExitNodePlan(ExitNodeConfig{
+		TUNName: "ivm0", HasIPv4: true, HasIPv6: true, AllowLANAccess: true,
+	})
+	if err != nil {
+		t.Fatalf("dual-stack plan failed: %v", err)
+	}
+	if !hasSuppressRule(dual.Rules, 4) || !hasSuppressRule(dual.Rules, 6) {
+		t.Fatalf("expected suppress_prefixlength 0 for both families on dual-stack exit node: %+v", dual.Rules)
+	}
+
+	v6LAN, err := BuildLinuxExitNodePlan(ExitNodeConfig{
+		TUNName: "ivm0", HasIPv4: false, HasIPv6: true, AllowLANAccess: true,
+	})
+	if err != nil {
+		t.Fatalf("IPv6-only allowLAN plan failed: %v", err)
+	}
+	if hasSuppressRule(v6LAN.Rules, 4) || !hasSuppressRule(v6LAN.Rules, 6) {
+		t.Fatalf("expected pref 5230 omitted for disabled IPv4 and present for enabled IPv6: %+v", v6LAN.Rules)
 	}
 
 	noLAN, err := BuildLinuxExitNodePlan(ExitNodeConfig{
-		TUNName:        "ivm0",
-		HasIPv4:        false,
-		HasIPv6:        true,
-		AllowLANAccess: false,
+		TUNName: "ivm0", HasIPv4: false, HasIPv6: true, AllowLANAccess: false,
 	})
 	if err != nil {
 		t.Fatalf("IPv6-only plan failed: %v", err)
@@ -292,11 +318,6 @@ func TestBuildLinuxExitNodePlanDualStackAndIPv4OnlyBlackhole(t *testing.T) {
 	}
 	if !hasExitRoute(noLAN.Routes, "0.0.0.0/0", true, "") {
 		t.Fatalf("expected 0.0.0.0/0 blackhole on IPv6-only Exit Node")
-	}
-
-	warns := CheckLinuxRPFilter(func(_ string) (string, error) { return "1\n", nil })
-	if len(warns) != 2 {
-		t.Fatalf("expected 2 rp_filter advisories, got %d", len(warns))
 	}
 }
 
