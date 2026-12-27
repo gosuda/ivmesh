@@ -765,33 +765,34 @@ func runNetnsBulkServer(t *testing.T, ctx context.Context, cfg netnsWorkerConfig
 	}
 }
 
-func startNetnsSoakControllers(
-	ctx context.Context,
-	cfg netnsWorkerConfig,
-	eng *engine.Engine,
-	peerNodeID [16]byte,
-	dur time.Duration,
-	revoked *atomic.Bool,
-	stopCh <-chan struct{},
-) (<-chan struct{}, <-chan error) {
+type netnsSoakControlSpec struct {
+	cfg        netnsWorkerConfig
+	eng        *engine.Engine
+	peerNodeID [16]byte
+	dur        time.Duration
+	revoked    *atomic.Bool
+	stopCh     <-chan struct{}
+}
+
+func startNetnsSoakControllers(ctx context.Context, spec netnsSoakControlSpec) (<-chan struct{}, <-chan error) {
 	rekeyDone := make(chan struct{})
-	if cfg.SoakRekeyIntervalMS > 0 {
+	if spec.cfg.SoakRekeyIntervalMS > 0 {
 		go func() {
 			defer close(rekeyDone)
-			ticker := time.NewTicker(time.Duration(cfg.SoakRekeyIntervalMS) * time.Millisecond)
+			ticker := time.NewTicker(time.Duration(spec.cfg.SoakRekeyIntervalMS) * time.Millisecond)
 			defer ticker.Stop()
 			for {
 				select {
 				case <-ctx.Done():
 					return
-				case <-stopCh:
+				case <-spec.stopCh:
 					return
 				case <-ticker.C:
-					if revoked.Load() {
+					if spec.revoked.Load() {
 						return
 					}
 					rkCtx, rkCancel := context.WithTimeout(ctx, 5*time.Second)
-					_ = eng.TriggerSoftRekey(rkCtx, peerNodeID, nil)
+					_ = spec.eng.TriggerSoftRekey(rkCtx, spec.peerNodeID, nil)
 					rkCancel()
 				}
 			}
@@ -801,19 +802,19 @@ func startNetnsSoakControllers(
 	}
 
 	revokeErrCh := make(chan error, 1)
-	if cfg.SoakRevokeAtEnd {
+	if spec.cfg.SoakRevokeAtEnd {
 		go func() {
-			wait := max(dur*3/4, time.Second)
+			wait := max(spec.dur*3/4, time.Second)
 			timer := time.NewTimer(wait)
 			defer timer.Stop()
 			select {
 			case <-ctx.Done():
 				revokeErrCh <- nil
-			case <-stopCh:
+			case <-spec.stopCh:
 				revokeErrCh <- nil
 			case <-timer.C:
-				revoked.Store(true)
-				revokeErrCh <- eng.RevokePeer(peerNodeID)
+				spec.revoked.Store(true)
+				revokeErrCh <- spec.eng.RevokePeer(spec.peerNodeID)
 			}
 		}()
 	} else {
@@ -822,83 +823,62 @@ func startNetnsSoakControllers(
 	return rekeyDone, revokeErrCh
 }
 
-func runNetnsBulkClient(t *testing.T, ctx context.Context, cfg netnsWorkerConfig, eng *engine.Engine, countedTUN *countingKernelTUN, peerNodeID [16]byte) {
+func dialNetnsBulkFlows(t *testing.T, ctx context.Context, peerIP string, flows int) []net.Conn {
 	t.Helper()
-	if err := waitForFile(ctx, filepath.Join(cfg.SharedDir, "server.ready")); err != nil {
-		t.Fatal(err)
-	}
-	dur := time.Duration(cfg.BulkDurationMS) * time.Millisecond
-	if dur <= 0 {
-		dur = 5 * time.Second
-	}
-	flows := cfg.BulkFlows
-	if flows <= 0 {
-		flows = 1
-	}
-
 	dialer := net.Dialer{Timeout: 8 * time.Second}
 	conns := make([]net.Conn, 0, flows)
 	for range flows {
-		c, err := dialer.DialContext(ctx, "tcp4", net.JoinHostPort(cfg.PeerMeshIPv4, "19010"))
+		c, err := dialer.DialContext(ctx, "tcp4", net.JoinHostPort(peerIP, "19010"))
 		if err != nil {
+			for _, prev := range conns {
+				_ = prev.Close()
+			}
 			t.Fatalf("bulk dial tcp4: %v", err)
 		}
 		conns = append(conns, c)
 	}
-	defer func() {
-		for _, c := range conns {
-			_ = c.Close()
-		}
-	}()
+	return conns
+}
 
+func runNetnsBulkWriters(conns []net.Conn, deadline time.Time, revoked *atomic.Bool, sentBytes *atomic.Uint64) error {
 	chunk := bytes.Repeat([]byte{0x6b}, 32*1024)
-	start := time.Now()
-	deadline := start.Add(dur)
-	var sentBytes atomic.Uint64
-	var revoked atomic.Bool
-	ctrlStop := make(chan struct{})
-	rekeyDone, revokeErrCh := startNetnsSoakControllers(ctx, cfg, eng, peerNodeID, dur, &revoked, ctrlStop)
-
 	errCh := make(chan error, len(conns))
 	for _, c := range conns {
 		go func(conn net.Conn) {
-			_ = conn.SetWriteDeadline(deadline)
-			for time.Now().Before(deadline) {
-				n, werr := conn.Write(chunk)
-				if n > 0 {
-					sentBytes.Add(uint64(n))
-				}
-				if werr != nil {
-					if ne, ok := werr.(net.Error); ok && ne.Timeout() {
-						errCh <- nil
-						return
-					}
-					if revoked.Load() {
-						errCh <- nil
-						return
-					}
-					errCh <- werr
-					return
-				}
-			}
-			errCh <- nil
+			errCh <- pumpNetnsBulkConn(conn, chunk, deadline, revoked, sentBytes)
 		}(c)
 	}
+	var firstErr error
 	for range conns {
-		if err := <-errCh; err != nil {
-			close(ctrlStop)
-			<-rekeyDone
-			t.Fatalf("bulk write error: %v", err)
+		if err := <-errCh; err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	close(ctrlStop)
-	<-rekeyDone
-	if rerr := <-revokeErrCh; rerr != nil {
-		t.Fatalf("RevokePeer mid-soak: %v", rerr)
-	}
-	elapsed := time.Since(start)
+	return firstErr
+}
 
-	var totalRetrans, maxReorder uint32
+func pumpNetnsBulkConn(conn net.Conn, chunk []byte, deadline time.Time, revoked *atomic.Bool, sentBytes *atomic.Uint64) error {
+	_ = conn.SetWriteDeadline(deadline)
+	for time.Now().Before(deadline) {
+		n, werr := conn.Write(chunk)
+		if n > 0 {
+			sentBytes.Add(uint64(n))
+		}
+		if werr == nil {
+			continue
+		}
+		if ne, ok := werr.(net.Error); ok && ne.Timeout() {
+			return nil
+		}
+		if revoked.Load() {
+			return nil
+		}
+		return werr
+	}
+	return nil
+}
+
+func collectNetnsTCPStats(conns []net.Conn) (totalRetrans, maxReorder uint32) {
 	for _, c := range conns {
 		rt, ro := readLinuxTCPInfo(c)
 		totalRetrans += rt
@@ -906,29 +886,70 @@ func runNetnsBulkClient(t *testing.T, ctx context.Context, cfg netnsWorkerConfig
 			maxReorder = ro
 		}
 	}
+	return totalRetrans, maxReorder
+}
+
+func verifyNetnsPostRevokeBlocked(t *testing.T, ctx context.Context, eng *engine.Engine, peerNodeID [16]byte, peerIP string, revoked *atomic.Bool) bool {
+	t.Helper()
+	if !revoked.Load() {
+		if err := eng.RevokePeer(peerNodeID); err != nil {
+			t.Fatalf("RevokePeer fallback: %v", err)
+		}
+	}
+	probeDialer := net.Dialer{Timeout: 800 * time.Millisecond}
+	probeConn, probeErr := probeDialer.DialContext(ctx, "tcp4", net.JoinHostPort(peerIP, "19010"))
+	if probeErr != nil {
+		return true
+	}
+	_ = probeConn.Close()
+	return false
+}
+
+func runNetnsBulkClient(t *testing.T, ctx context.Context, cfg netnsWorkerConfig, eng *engine.Engine, countedTUN *countingKernelTUN, peerNodeID [16]byte) {
+	t.Helper()
+	if err := waitForFile(ctx, filepath.Join(cfg.SharedDir, "server.ready")); err != nil {
+		t.Fatal(err)
+	}
+	dur := max(time.Duration(cfg.BulkDurationMS)*time.Millisecond, 5*time.Second)
+	flows := max(cfg.BulkFlows, 1)
+
+	conns := dialNetnsBulkFlows(t, ctx, cfg.PeerMeshIPv4, flows)
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+
+	start := time.Now()
+	var sentBytes atomic.Uint64
+	var revoked atomic.Bool
+	ctrlStop := make(chan struct{})
+	rekeyDone, revokeErrCh := startNetnsSoakControllers(ctx, netnsSoakControlSpec{
+		cfg: cfg, eng: eng, peerNodeID: peerNodeID, dur: dur, revoked: &revoked, stopCh: ctrlStop,
+	})
+
+	writeErr := runNetnsBulkWriters(conns, start.Add(dur), &revoked, &sentBytes)
+	close(ctrlStop)
+	<-rekeyDone
+	if writeErr != nil {
+		t.Fatalf("bulk write error: %v", writeErr)
+	}
+	if rerr := <-revokeErrCh; rerr != nil {
+		t.Fatalf("RevokePeer mid-soak: %v", rerr)
+	}
+	elapsed := time.Since(start)
+	totalRetrans, maxReorder := collectNetnsTCPStats(conns)
 
 	postRevokeBlocked := false
 	if cfg.SoakRevokeAtEnd {
-		if !revoked.Load() {
-			if err := eng.RevokePeer(peerNodeID); err != nil {
-				t.Fatalf("RevokePeer fallback: %v", err)
-			}
-		}
-		probeDialer := net.Dialer{Timeout: 800 * time.Millisecond}
-		probeConn, probeErr := probeDialer.DialContext(ctx, "tcp4", net.JoinHostPort(cfg.PeerMeshIPv4, "19010"))
-		if probeErr != nil {
-			postRevokeBlocked = true
-		} else {
-			_ = probeConn.Close()
-		}
+		postRevokeBlocked = verifyNetnsPostRevokeBlocked(t, ctx, eng, peerNodeID, cfg.PeerMeshIPv4, &revoked)
 	}
 
 	stats := eng.Stats()
-	mbps := (float64(sentBytes.Load()) * 8.0) / (elapsed.Seconds() * 1e6)
 	rep := netnsBulkReport{
 		Bytes:             sentBytes.Load(),
 		DurationMS:        elapsed.Milliseconds(),
-		L3GoodputMbps:     mbps,
+		L3GoodputMbps:     (float64(sentBytes.Load()) * 8.0) / (elapsed.Seconds() * 1e6),
 		WriteBatches:      countedTUN.writeBatches.Load(),
 		WritePackets:      countedTUN.writePackets.Load(),
 		TCPRetrans:        totalRetrans,
@@ -944,6 +965,95 @@ func runNetnsBulkClient(t *testing.T, ctx context.Context, cfg netnsWorkerConfig
 	if err := os.WriteFile(filepath.Join(cfg.SharedDir, "bulk.done"), []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+type netnsBulkScenario struct {
+	name            string
+	disablePadding  bool
+	netemArgsA      []string
+	netemArgsB      []string
+	durationMS      int
+	rekeyIntervalMS int
+	revokeAtEnd     bool
+}
+
+func applyNetnsNetem(t *testing.T, ns, dev string, args []string) {
+	t.Helper()
+	if len(args) == 0 {
+		return
+	}
+	tcBin, err := exec.LookPath("tc")
+	if err != nil {
+		t.Skip("tc unavailable for netem scenario")
+	}
+	cmdArgs := append([]string{"netns", "exec", ns, tcBin, "qdisc", "add", "dev", dev, "root", "netem"}, args...)
+	if out, err := exec.Command("ip", cmdArgs...).CombinedOutput(); err != nil {
+		t.Skipf("tc netem on %s unavailable: %v (%s)", dev, err, strings.TrimSpace(string(out)))
+	}
+}
+
+func configureNetnsBulkWorkers(t *testing.T, sharedDir string, tcCase netnsBulkScenario) (string, string) {
+	t.Helper()
+	cfgAPath, cfgBPath := writeNetnsWorkerConfigs(t, sharedDir)
+	for _, p := range []string{cfgAPath, cfgBPath} {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var c netnsWorkerConfig
+		if err := json.Unmarshal(raw, &c); err != nil {
+			t.Fatal(err)
+		}
+		c.BulkMode = true
+		c.BulkDurationMS = tcCase.durationMS
+		c.BulkFlows = 4
+		c.DisableRecordPadding = tcCase.disablePadding
+		c.SoakRekeyIntervalMS = tcCase.rekeyIntervalMS
+		c.SoakRevokeAtEnd = tcCase.revokeAtEnd
+		if err := writeJSONAtomic(p, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return cfgAPath, cfgBPath
+}
+
+func runNetnsBulkScenario(t *testing.T, tcCase netnsBulkScenario) {
+	t.Helper()
+	nsA, nsB, vethA, vethB := setupNetnsVethTopology(t)
+	applyNetnsNetem(t, nsA, vethA, tcCase.netemArgsA)
+	applyNetnsNetem(t, nsB, vethB, tcCase.netemArgsB)
+
+	sharedDir := t.TempDir()
+	cfgAPath, cfgBPath := configureNetnsBulkWorkers(t, sharedDir, tcCase)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmdB := startNetnsWorkerProc(t, exe, nsB, "server", cfgBPath)
+	cmdA := startNetnsWorkerProc(t, exe, nsA, "client", cfgAPath)
+
+	waitTimeout := time.Duration(tcCase.durationMS)*time.Millisecond + 45*time.Second
+	waitCtx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+	defer cancel()
+	if err := waitForFile(waitCtx, filepath.Join(sharedDir, "bulk.done")); err != nil {
+		t.Fatalf("bulk scenario did not finish: %v", err)
+	}
+	if err := cmdA.Wait(); err != nil {
+		t.Fatalf("client bulk worker failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedDir, "shutdown.go"), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srvWaitCtx, srvWaitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	srvWaitErr := waitForFile(srvWaitCtx, filepath.Join(sharedDir, "server_bulk_report.json"))
+	srvWaitCancel()
+	if srvWaitErr != nil {
+		_ = cmdB.Process.Signal(syscall.SIGTERM)
+	}
+	if err := cmdB.Wait(); err != nil {
+		t.Fatalf("server bulk worker failed: %v", err)
+	}
+	verifyNetnsBulkReports(t, tcCase.name, sharedDir, tcCase.rekeyIntervalMS > 0, tcCase.revokeAtEnd)
 }
 
 func TestLinuxKernelTUNNetnsBulkGoodput(t *testing.T) {
@@ -964,15 +1074,7 @@ func TestLinuxKernelTUNNetnsBulkGoodput(t *testing.T) {
 		}
 	}
 
-	cases := []struct {
-		name            string
-		disablePadding  bool
-		netemArgsA      []string
-		netemArgsB      []string
-		durationMS      int
-		rekeyIntervalMS int
-		revokeAtEnd     bool
-	}{
+	cases := []netnsBulkScenario{
 		{name: "LAN_Shaped", disablePadding: false, durationMS: 5000},
 		{name: "LAN_Unshaped", disablePadding: true, durationMS: 5000},
 		{
@@ -999,101 +1101,28 @@ func TestLinuxKernelTUNNetnsBulkGoodput(t *testing.T) {
 	}
 	for _, tcCase := range cases {
 		t.Run(tcCase.name, func(t *testing.T) {
-			nsA, nsB, vethA, vethB := setupNetnsVethTopology(t)
-			if len(tcCase.netemArgsA) > 0 || len(tcCase.netemArgsB) > 0 {
-				tcBin, err := exec.LookPath("tc")
-				if err != nil {
-					t.Skip("tc unavailable for netem scenario")
-				}
-				if len(tcCase.netemArgsA) > 0 {
-					argsA := append([]string{"netns", "exec", nsA, tcBin, "qdisc", "add", "dev", vethA, "root", "netem"}, tcCase.netemArgsA...)
-					if out, err := exec.Command("ip", argsA...).CombinedOutput(); err != nil {
-						t.Skipf("tc netem A unavailable: %v (%s)", err, strings.TrimSpace(string(out)))
-					}
-				}
-				if len(tcCase.netemArgsB) > 0 {
-					argsB := append([]string{"netns", "exec", nsB, tcBin, "qdisc", "add", "dev", vethB, "root", "netem"}, tcCase.netemArgsB...)
-					if out, err := exec.Command("ip", argsB...).CombinedOutput(); err != nil {
-						t.Skipf("tc netem B unavailable: %v (%s)", err, strings.TrimSpace(string(out)))
-					}
-				}
-			}
-
-			sharedDir := t.TempDir()
-			cfgAPath, cfgBPath := writeNetnsWorkerConfigs(t, sharedDir)
-			for _, p := range []string{cfgAPath, cfgBPath} {
-				raw, err := os.ReadFile(p)
-				if err != nil {
-					t.Fatal(err)
-				}
-				var c netnsWorkerConfig
-				if err := json.Unmarshal(raw, &c); err != nil {
-					t.Fatal(err)
-				}
-				c.BulkMode = true
-				c.BulkDurationMS = tcCase.durationMS
-				c.BulkFlows = 4
-				c.DisableRecordPadding = tcCase.disablePadding
-				c.SoakRekeyIntervalMS = tcCase.rekeyIntervalMS
-				c.SoakRevokeAtEnd = tcCase.revokeAtEnd
-				if err := writeJSONAtomic(p, c); err != nil {
-					t.Fatal(err)
-				}
-			}
-
-			exe, err := os.Executable()
-			if err != nil {
-				t.Fatal(err)
-			}
-			cmdB := startNetnsWorkerProc(t, exe, nsB, "server", cfgBPath)
-			cmdA := startNetnsWorkerProc(t, exe, nsA, "client", cfgAPath)
-
-			waitTimeout := time.Duration(tcCase.durationMS)*time.Millisecond + 45*time.Second
-			waitCtx, cancel := context.WithTimeout(context.Background(), waitTimeout)
-			defer cancel()
-			if err := waitForFile(waitCtx, filepath.Join(sharedDir, "bulk.done")); err != nil {
-				t.Fatalf("bulk scenario did not finish: %v", err)
-			}
-			if err := cmdA.Wait(); err != nil {
-				t.Fatalf("client bulk worker failed: %v", err)
-			}
-			if err := os.WriteFile(filepath.Join(sharedDir, "shutdown.go"), []byte("1"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			srvReportPath := filepath.Join(sharedDir, "server_bulk_report.json")
-			srvWaitCtx, srvWaitCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			srvWaitErr := waitForFile(srvWaitCtx, srvReportPath)
-			srvWaitCancel()
-			if srvWaitErr != nil {
-				_ = cmdB.Process.Signal(syscall.SIGTERM)
-			}
-			if err := cmdB.Wait(); err != nil {
-				t.Fatalf("server bulk worker failed: %v", err)
-			}
-
-			verifyNetnsBulkReports(t, tcCase.name, sharedDir, tcCase.rekeyIntervalMS > 0, tcCase.revokeAtEnd)
+			runNetnsBulkScenario(t, tcCase)
 		})
 	}
 }
 
-func verifyNetnsBulkReports(t *testing.T, caseName, sharedDir string, expectRekey, expectRevoke bool) {
+func readNetnsBulkReport(t *testing.T, path string) netnsBulkReport {
 	t.Helper()
-	rawClient, err := os.ReadFile(filepath.Join(sharedDir, "client_bulk_report.json"))
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("read client_bulk_report.json: %v", err)
+		t.Fatalf("read %s: %v", filepath.Base(path), err)
 	}
 	var rep netnsBulkReport
-	if err := json.Unmarshal(rawClient, &rep); err != nil {
-		t.Fatal(err)
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		t.Fatalf("unmarshal %s: %v", filepath.Base(path), err)
 	}
-	rawServer, err := os.ReadFile(filepath.Join(sharedDir, "server_bulk_report.json"))
-	if err != nil {
-		t.Fatalf("read server_bulk_report.json: %v", err)
-	}
-	var srvRep netnsBulkReport
-	if err := json.Unmarshal(rawServer, &srvRep); err != nil {
-		t.Fatal(err)
-	}
+	return rep
+}
+
+func verifyNetnsBulkReports(t *testing.T, caseName, sharedDir string, expectRekey, expectRevoke bool) {
+	t.Helper()
+	rep := readNetnsBulkReport(t, filepath.Join(sharedDir, "client_bulk_report.json"))
+	srvRep := readNetnsBulkReport(t, filepath.Join(sharedDir, "server_bulk_report.json"))
 	rxPktsPerBatch := 0.0
 	if srvRep.WriteBatches > 0 {
 		rxPktsPerBatch = float64(srvRep.WritePackets) / float64(srvRep.WriteBatches)
@@ -1107,6 +1136,11 @@ func verifyNetnsBulkReports(t *testing.T, caseName, sharedDir string, expectReke
 		rep.TCPRetrans, rep.TCPReordering, rep.HandshakesOK, srvRep.HandshakesOK,
 		rep.RekeysOK, rep.AuthDrops, srvRep.AuthDrops, rep.PostRevokeBlocked)
 
+	assertNetnsBulkInvariants(t, rep, srvRep, expectRekey, expectRevoke)
+}
+
+func assertNetnsBulkInvariants(t *testing.T, rep, srvRep netnsBulkReport, expectRekey, expectRevoke bool) {
+	t.Helper()
 	if rep.Bytes == 0 || srvRep.Bytes == 0 {
 		t.Fatalf("expected non-zero transferred bytes: client=%d server=%d", rep.Bytes, srvRep.Bytes)
 	}
