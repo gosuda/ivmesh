@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"io"
 	"math"
 	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -148,12 +151,7 @@ func TestDaemonMultiMeshLocalAPIAndMetrics(t *testing.T) {
 		t.Fatalf("ops ULA prefix = %s, want %s", gotULA, wantULA)
 	}
 
-	tmpDir, err := os.MkdirTemp("", "ivmd-")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
-	sockPath := filepath.Join(tmpDir, "d.sock")
+	sockPath := testLocalAPISocketPath(t)
 
 	if err := d.Start(sockPath); err != nil {
 		t.Fatalf("Daemon.Start failed: %v", err)
@@ -165,6 +163,23 @@ func TestDaemonMultiMeshLocalAPIAndMetrics(t *testing.T) {
 	}()
 
 	assertDaemonRPCsAndMetrics(t, localapi.NewClient(sockPath, ""), d.MetricsAddr())
+}
+
+func testLocalAPISocketPath(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		var b [8]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			t.Fatalf("rand.Read: %v", err)
+		}
+		return `\\.\pipe\ivmeshd-test-` + hex.EncodeToString(b[:])
+	}
+	tmpDir, err := os.MkdirTemp("", "ivmd-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+	return filepath.Join(tmpDir, "d.sock")
 }
 
 func TestDaemonSecurityHardening(t *testing.T) {
