@@ -11,17 +11,20 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
+	"gosuda.org/ivnp"
 
 	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
 	"gosuda.org/ivmesh/internal/config"
 	"gosuda.org/ivmesh/internal/control/audit"
 	"gosuda.org/ivmesh/internal/control/server"
 	"gosuda.org/ivmesh/internal/control/statemachine"
+	"gosuda.org/ivmesh/internal/dataplane/engine"
 	"z.gfire.dev/supervsr/replication"
 )
 
@@ -40,6 +43,75 @@ type serveOptions struct {
 	adminSecret  []byte
 	adminTLSCert string
 	adminTLSKey  string
+	onIVNPReady  func(b32 string)
+}
+
+func loadOrCreateIVNPIdentity(stateDir string) (*ivnp.Identity, error) {
+	idPath := filepath.Join(stateDir, "dest.identity")
+	raw, err := os.ReadFile(idPath)
+	if err == nil {
+		defer clear(raw)
+		id, impErr := ivnp.ImportIdentity(raw)
+		if impErr != nil {
+			return nil, fmt.Errorf("import %s: %w", idPath, impErr)
+		}
+		return id, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read %s: %w", idPath, err)
+	}
+
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return nil, fmt.Errorf("mkdir %s: %w", stateDir, err)
+	}
+	id, err := ivnp.GenerateIdentity()
+	if err != nil {
+		return nil, fmt.Errorf("generate identity: %w", err)
+	}
+	exported, err := ivnp.ExportIdentity(id)
+	if err != nil {
+		id.ReleaseSensitive()
+		return nil, fmt.Errorf("export identity: %w", err)
+	}
+	defer clear(exported)
+
+	tmp, err := os.CreateTemp(stateDir, "dest.identity.*.tmp")
+	if err != nil {
+		id.ReleaseSensitive()
+		return nil, fmt.Errorf("create temp identity file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		id.ReleaseSensitive()
+		return nil, fmt.Errorf("chmod temp identity file: %w", err)
+	}
+	if _, err := tmp.Write(exported); err != nil {
+		_ = tmp.Close()
+		id.ReleaseSensitive()
+		return nil, fmt.Errorf("write temp identity file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		id.ReleaseSensitive()
+		return nil, fmt.Errorf("sync temp identity file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		id.ReleaseSensitive()
+		return nil, fmt.Errorf("close temp identity file: %w", err)
+	}
+	if err := os.Rename(tmpPath, idPath); err != nil {
+		id.ReleaseSensitive()
+		return nil, fmt.Errorf("rename identity file: %w", err)
+	}
+	cleanupTmp = false
+	return id, nil
 }
 
 func main() {
@@ -171,9 +243,14 @@ func runServeWithOptions(parentCtx context.Context, cfg *v1alpha1.ControlServerC
 	if cfg == nil || cfg.Spec == nil {
 		return fmt.Errorf("ivmesh-control: ControlServerConfig spec is required")
 	}
+	if strings.TrimSpace(cfg.Spec.NodeRpcListenAddr) == "" && !cfg.Spec.EnableIvnpListener {
+		return fmt.Errorf("ivmesh-control: at least one control listener (node_rpc_listen_addr or enable_ivnp_listener) is required")
+	}
 
-	ctx, stop := signal.NotifyContext(parentCtx, syscall.SIGINT, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(parentCtx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	ctx, cancelServe := context.WithCancel(sigCtx)
+	defer cancelServe()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
@@ -250,7 +327,7 @@ func runServeWithOptions(parentCtx context.Context, cfg *v1alpha1.ControlServerC
 		}
 	}()
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	if cfg.Spec.NodeRpcListenAddr != "" {
 		ctrlLn, err := net.Listen("tcp", cfg.Spec.NodeRpcListenAddr)
 		if err != nil {
@@ -313,6 +390,54 @@ func runServeWithOptions(parentCtx context.Context, cfg *v1alpha1.ControlServerC
 			}
 			if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 				errCh <- serveErr
+			}
+		}()
+	}
+
+	if cfg.Spec.EnableIvnpListener {
+		ivnpOpts, err := engine.IVNPOptionsFromControlSpec(cfg.Spec)
+		if err != nil {
+			return fmt.Errorf("ivmesh-control: ivnp options: %w", err)
+		}
+		ivnpOpts.Logger = logger
+		if ivnpOpts.StateDir != "" {
+			ivnpID, err := loadOrCreateIVNPIdentity(ivnpOpts.StateDir)
+			if err != nil {
+				return fmt.Errorf("ivmesh-control: ivnp identity: %w", err)
+			}
+			defer ivnpID.ReleaseSensitive()
+			ivnpOpts.Identity = ivnpID
+		}
+		routerCfg, err := engine.BuildIVNPRouterConfig(ivnpOpts)
+		if err != nil {
+			return fmt.Errorf("ivmesh-control: ivnp router config: %w", err)
+		}
+		ivnpRouter, err := ivnp.NewRouter(ctx, routerCfg)
+		if err != nil {
+			return fmt.Errorf("ivmesh-control: ivnp router: %w", err)
+		}
+		defer func() {
+			_ = ivnpRouter.Close()
+		}()
+		destCfg := engine.BuildIVNPDestinationConfig(ivnpOpts, nil)
+		ivnpDest, err := ivnpRouter.NewDestination(ctx, destCfg)
+		if err != nil {
+			return fmt.Errorf("ivmesh-control: ivnp destination: %w", err)
+		}
+		if opts.onIVNPReady != nil {
+			opts.onIVNPReady(ivnpDest.B32())
+		}
+		ivnpDone := make(chan struct{})
+		defer func() {
+			cancelServe()
+			<-ivnpDone
+			_ = ivnpDest.Close()
+		}()
+		go func() {
+			defer close(ivnpDone)
+			logger.Info("starting ivnp node control listener", "b32", ivnpDest.B32(), "port", server.IVNPControlPort)
+			if err := ctrlSrv.ServeIVNP(ctx, ivnpDest); err != nil {
+				errCh <- err
 			}
 		}()
 	}

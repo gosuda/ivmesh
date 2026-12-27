@@ -18,11 +18,30 @@ const (
 
 	// HandshakeRateLimitInterval caps outbound handshake dials to 1/second per peer.
 	HandshakeRateLimitInterval = time.Second
+
+	// codelSlabSize is the pooled packet slab size confined strictly inside codel.go.
+	codelSlabSize = 2048
 )
 
+var codelSlabPool = sync.Pool{
+	New: func() any {
+		return new([codelSlabSize]byte)
+	},
+}
+
 type queuedPacket struct {
+	slab       *[codelSlabSize]byte
 	data       []byte
 	enqueuedAt time.Time
+}
+
+func (qp *queuedPacket) release() {
+	if qp.slab != nil {
+		clear(qp.slab[:len(qp.data)])
+		codelSlabPool.Put(qp.slab)
+		qp.slab = nil
+	}
+	qp.data = nil
 }
 
 // CoDelQueue is a bounded per-peer FIFO ring buffer implementing RFC 8289
@@ -80,47 +99,130 @@ func (q *CoDelQueue) Enqueue(pkt []byte) bool {
 	return true
 }
 
+// EnqueueCopy copies pkt into an internal pooled slab (or heap slice when
+// len(pkt) > codelSlabSize) and appends it to the bounded queue. If the queue
+// is full, the packet is tail-dropped and OverflowDrops is incremented.
+// Internal pooled slabs never escape CoDelQueue.
+func (q *CoDelQueue) EnqueueCopy(pkt []byte) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.count >= q.capacity {
+		q.overflowDrops.Add(1)
+		return false
+	}
+	var slab *[codelSlabSize]byte
+	var data []byte
+	if len(pkt) <= codelSlabSize {
+		slab = codelSlabPool.Get().(*[codelSlabSize]byte)
+		data = slab[:len(pkt)]
+		copy(data, pkt)
+	} else {
+		data = make([]byte, len(pkt))
+		copy(data, pkt)
+	}
+	tail := (q.head + q.count) % q.capacity
+	q.ring[tail] = queuedPacket{
+		slab:       slab,
+		data:       data,
+		enqueuedAt: q.now(),
+	}
+	q.count++
+	return true
+}
+
 // Dequeue pops the next packet, applying RFC 8289 CoDel sojourn-time dropping
 // under sustained standing-queue congestion.
 func (q *CoDelQueue) Dequeue() ([]byte, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	now := q.now()
-	pkt, okToDrop, ok := q.doDequeueLocked(now)
+	pkt, ok := q.dequeueOneLocked(q.now())
 	if !ok {
 		return nil, false
+	}
+	if pkt.slab != nil {
+		out := make([]byte, len(pkt.data))
+		copy(out, pkt.data)
+		pkt.release()
+		return out, true
+	}
+	return pkt.data, true
+}
+
+// DequeueBatchInto pops up to len(dst) packets into dst, copying each packet
+// into dst[i][:len(data)] when capacity permits and releasing any internal
+// pooled slabs before returning.
+func (q *CoDelQueue) DequeueBatchInto(dst [][]byte) int {
+	if len(dst) == 0 {
+		return 0
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if q.count == 0 {
+		q.firstAboveTime = time.Time{}
+		return 0
+	}
+	now := q.now()
+	n := 0
+	for n < len(dst) {
+		pkt, ok := q.dequeueOneLocked(now)
+		if !ok {
+			break
+		}
+		if len(pkt.data) <= cap(dst[n]) {
+			dst[n] = dst[n][:len(pkt.data)]
+			copy(dst[n], pkt.data)
+		} else if pkt.slab != nil {
+			cp := make([]byte, len(pkt.data))
+			copy(cp, pkt.data)
+			dst[n] = cp
+		} else {
+			dst[n] = pkt.data
+		}
+		pkt.release()
+		n++
+	}
+	return n
+}
+
+func (q *CoDelQueue) dequeueOneLocked(now time.Time) (queuedPacket, bool) {
+	pkt, okToDrop, ok := q.doDequeueLocked(now)
+	if !ok {
+		return queuedPacket{}, false
 	}
 
 	if q.dropping {
 		if !okToDrop {
 			q.dropping = false
-			return pkt.data, true
+			return pkt, true
 		}
 		for !now.Before(q.dropNext) && q.dropping {
 			// Drop current packet and inspect next.
+			pkt.release()
 			q.codelDrops.Add(1)
 			q.dropCount++
 			pkt, okToDrop, ok = q.doDequeueLocked(now)
 			if !ok {
 				q.dropping = false
-				return nil, false
+				return queuedPacket{}, false
 			}
 			if !okToDrop {
 				q.dropping = false
-				return pkt.data, true
+				return pkt, true
 			}
 			q.dropNext = q.controlLaw(q.dropNext)
 		}
-		return pkt.data, true
+		return pkt, true
 	}
 
 	if okToDrop {
 		// Drop first packet and enter dropping state.
+		pkt.release()
 		q.codelDrops.Add(1)
 		pkt, _, ok = q.doDequeueLocked(now)
 		if !ok {
-			return nil, false
+			return queuedPacket{}, false
 		}
 		q.dropping = true
 		if q.dropCount > 2 && now.Sub(q.dropNext) < 16*q.interval {
@@ -130,7 +232,7 @@ func (q *CoDelQueue) Dequeue() ([]byte, bool) {
 		}
 		q.dropNext = q.controlLaw(now)
 	}
-	return pkt.data, true
+	return pkt, true
 }
 
 func (q *CoDelQueue) doDequeueLocked(now time.Time) (queuedPacket, bool, bool) {
@@ -167,12 +269,17 @@ func (q *CoDelQueue) controlLaw(t time.Time) time.Time {
 	return t.Add(delta)
 }
 
-// Drain clears all queued packets (used on peer revocation/eviction).
+// Drain clears all queued packets and releases any internal pooled slabs
+// (used on peer revocation/eviction and engine close).
 func (q *CoDelQueue) Drain() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	n := q.count
-	clear(q.ring)
+	for i := range n {
+		idx := (q.head + i) % q.capacity
+		q.ring[idx].release()
+		q.ring[idx] = queuedPacket{}
+	}
 	q.head = 0
 	q.count = 0
 	q.firstAboveTime = time.Time{}

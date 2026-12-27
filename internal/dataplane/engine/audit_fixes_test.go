@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -799,5 +801,259 @@ func TestEngineNotifyNetworkChangeAndConcurrentPingsCloseWithoutDeadlock(t *test
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Engine.Close deadlocked after NotifyNetworkChange")
+	}
+}
+
+func isRaceEnabled() bool {
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range bi.Settings {
+			if s.Key == "-race" && s.Value == "true" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestCoDelQueueConfinedPoolBatchOversizedAndZeroAlloc(t *testing.T) {
+	q := NewCoDelQueue(16)
+	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	now := base
+	q.now = func() time.Time { return now }
+
+	// 1. EnqueueCopy isolates caller mutation and handles oversized >2048 packets.
+	normalSrc := bytes.Repeat([]byte{0x41}, 512)
+	oversizedSrc := bytes.Repeat([]byte{0x9b}, codelSlabSize+512)
+	if !q.EnqueueCopy(normalSrc) {
+		t.Fatal("EnqueueCopy(normal) failed")
+	}
+	if !q.EnqueueCopy(oversizedSrc) {
+		t.Fatal("EnqueueCopy(oversized) failed")
+	}
+	// Mutate caller buffers immediately after EnqueueCopy.
+	normalSrc[0] ^= 0xff
+	oversizedSrc[0] ^= 0xff
+
+	var storage [8][codelSlabSize]byte
+	var dst [8][]byte
+	for i := range dst {
+		dst[i] = storage[i][:]
+	}
+
+	got := q.DequeueBatchInto(dst[:])
+	if got != 2 {
+		t.Fatalf("DequeueBatchInto = %d, want 2", got)
+	}
+	if !bytes.Equal(dst[0], bytes.Repeat([]byte{0x41}, 512)) {
+		t.Fatal("normal packet corrupted or aliased to caller buffer")
+	}
+	if !bytes.Equal(dst[1], bytes.Repeat([]byte{0x9b}, codelSlabSize+512)) {
+		t.Fatal("oversized packet corrupted or truncated")
+	}
+	if cap(dst[1]) == codelSlabSize {
+		t.Fatal("expected oversized packet slice cap to exceed codelSlabSize")
+	}
+	// Reset oversized slot capacity like outboundWriteLoop does.
+	dst[1] = storage[1][:]
+
+	// 2. Exported Dequeue() on EnqueueCopy item returns a safe non-pooled copy.
+	if !q.EnqueueCopy([]byte("standalone-copy")) {
+		t.Fatal("EnqueueCopy failed")
+	}
+	deq, ok := q.Dequeue()
+	if !ok || string(deq) != "standalone-copy" {
+		t.Fatalf("Dequeue = (%q, %v), want standalone-copy", deq, ok)
+	}
+	// Enqueue and drain more packets to recycle slabs; deq must stay untouched.
+	for i := range 8 {
+		q.EnqueueCopy(bytes.Repeat([]byte{byte(i + 1)}, 128))
+	}
+	if drained := q.Drain(); drained != 8 {
+		t.Fatalf("Drain = %d, want 8", drained)
+	}
+	if q.Len() != 0 {
+		t.Fatalf("Len after Drain = %d, want 0", q.Len())
+	}
+	if string(deq) != "standalone-copy" {
+		t.Fatalf("Dequeue slice mutated after slab reuse: %q", deq)
+	}
+
+	// 3. CoDel sojourn drops and overflow drops release pooled slabs cleanly.
+	qDrop := NewCoDelQueue(4)
+	dropNow := base
+	qDrop.now = func() time.Time { return dropNow }
+	for i := range 6 {
+		qDrop.EnqueueCopy([]byte{byte(i), 0xaa, 0xbb})
+	}
+	if qDrop.OverflowDrops() != 2 || qDrop.Len() != 4 {
+		t.Fatalf("overflow check: drops=%d len=%d", qDrop.OverflowDrops(), qDrop.Len())
+	}
+	dropNow = dropNow.Add(20 * time.Millisecond)
+	_ = qDrop.DequeueBatchInto(dst[:1])
+	dropNow = dropNow.Add(150 * time.Millisecond)
+	_ = qDrop.DequeueBatchInto(dst[:1])
+	if qDrop.CoDelDrops() == 0 {
+		t.Fatal("expected CoDelDrops > 0 on standing queue with EnqueueCopy/DequeueBatchInto")
+	}
+	qDrop.Drain()
+
+	// 4. Zero-allocation check on EnqueueCopy + DequeueBatchInto (strict without -race,
+	// since Go's sync.Pool deliberately drops 25% of Puts under the race detector).
+	qZero := NewCoDelQueue(16)
+	qZero.now = func() time.Time { return base }
+	pkt := bytes.Repeat([]byte{0x55}, 1024)
+	// Warm up pool slabs before measuring.
+	for range 8 {
+		qZero.EnqueueCopy(pkt)
+	}
+	_ = qZero.DequeueBatchInto(dst[:])
+
+	allocs := testing.AllocsPerRun(100, func() {
+		for range 8 {
+			if !qZero.EnqueueCopy(pkt) {
+				t.Fatal("EnqueueCopy failed")
+			}
+		}
+		if n := qZero.DequeueBatchInto(dst[:]); n != 8 {
+			t.Fatalf("DequeueBatchInto = %d, want 8", n)
+		}
+	})
+	if allocs != 0 {
+		if isRaceEnabled() {
+			t.Logf("CoDelQueue EnqueueCopy+DequeueBatchInto allocs/op=%.1f under -race", allocs)
+		} else {
+			t.Fatalf("CoDelQueue EnqueueCopy+DequeueBatchInto allocs/op=%.1f, want 0", allocs)
+		}
+	}
+}
+
+type stallingShardConn struct {
+	mu             sync.Mutex
+	deadline       time.Time
+	tripCh         chan struct{}
+	stallNext      atomic.Bool
+	deadlineTrips  atomic.Int32
+	deadlineResets atomic.Int32
+}
+
+func newStallingShardConn() *stallingShardConn {
+	return &stallingShardConn{
+		tripCh: make(chan struct{}),
+	}
+}
+
+func (c *stallingShardConn) ReadFromAddr([]byte) (int, ivnp.Addr, error) {
+	return 0, ivnp.Addr{}, net.ErrClosed
+}
+
+func (c *stallingShardConn) Close() error { return nil }
+
+func (c *stallingShardConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.deadline = t
+	if t.IsZero() {
+		c.deadlineResets.Add(1)
+		c.tripCh = make(chan struct{})
+		return nil
+	}
+	if !t.After(time.Now()) {
+		c.deadlineTrips.Add(1)
+		select {
+		case <-c.tripCh:
+		default:
+			close(c.tripCh)
+		}
+	}
+	return nil
+}
+
+func (c *stallingShardConn) WriteToAddr(p []byte, _ ivnp.Addr) (int, error) {
+	if c.stallNext.CompareAndSwap(true, false) {
+		c.mu.Lock()
+		ch := c.tripCh
+		c.mu.Unlock()
+		select {
+		case <-ch:
+			return 0, os.ErrDeadlineExceeded
+		case <-time.After(time.Second):
+			return 0, errors.New("watchdog failed to abort stalled write within 1s")
+		}
+	}
+	c.mu.Lock()
+	dl := c.deadline
+	c.mu.Unlock()
+	if !dl.IsZero() && !dl.After(time.Now()) {
+		return 0, errors.New("stale write deadline was not reset before next write")
+	}
+	return len(p), nil
+}
+
+func TestEngineWatchdogStallAbortResetAndIdlePark(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	conn := newStallingShardConn()
+	sh := &outboundShard{
+		idx:    0,
+		conn:   conn,
+		notify: make(chan struct{}, 1),
+		ctrlQ:  make(chan shardDatagram, 4),
+	}
+	e := &Engine{
+		bootTime:     time.Now(),
+		watchdogWake: make(chan struct{}, 1),
+		shards:       []*outboundShard{sh},
+		ctx:          ctx,
+		cancel:       cancel,
+	}
+	e.wg.Add(1)
+	go e.outboundWatchdogLoop()
+	defer func() {
+		cancel()
+		e.wg.Wait()
+	}()
+
+	// 1. Watchdog parks immediately when idle.
+	parkDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(parkDeadline) && !e.watchdogParked.Load() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !e.watchdogParked.Load() {
+		t.Fatal("expected watchdog to park while idle")
+	}
+
+	// 2. Stalled write wakes watchdog and aborts within ~100ms (750ms CI margin, below 1s fallback).
+	conn.stallNext.Store(true)
+	start := time.Now()
+	_, err := e.writeShardDatagram(sh, []byte("stalled-packet"), ivnp.Addr{})
+	elapsed := time.Since(start)
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("stalled write err = %v, want os.ErrDeadlineExceeded", err)
+	}
+	if elapsed > 750*time.Millisecond {
+		t.Fatalf("stalled write took %v to abort, want <= 750ms", elapsed)
+	}
+	if conn.deadlineTrips.Load() != 1 || conn.deadlineResets.Load() != 1 {
+		t.Fatalf("expected 1 trip + 1 reset, got trips=%d resets=%d", conn.deadlineTrips.Load(), conn.deadlineResets.Load())
+	}
+	if sh.writeState.Load() != 0 {
+		t.Fatalf("expected writeState=0 after abort reset, got %d", sh.writeState.Load())
+	}
+
+	// 3. Subsequent fast write succeeds with clean deadline and zero extra SetWriteDeadline calls.
+	n, err := e.writeShardDatagram(sh, []byte("fast-next-packet"), ivnp.Addr{})
+	if err != nil || n != len("fast-next-packet") {
+		t.Fatalf("post-abort write failed: n=%d err=%v", n, err)
+	}
+	if conn.deadlineTrips.Load() != 1 || conn.deadlineResets.Load() != 1 {
+		t.Fatalf("fast write should not touch SetWriteDeadline: trips=%d resets=%d", conn.deadlineTrips.Load(), conn.deadlineResets.Load())
+	}
+
+	// 4. Watchdog returns to parked state after idle scans.
+	reparkDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(reparkDeadline) && !e.watchdogParked.Load() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !e.watchdogParked.Load() {
+		t.Fatal("expected watchdog to re-park when idle after write")
 	}
 }

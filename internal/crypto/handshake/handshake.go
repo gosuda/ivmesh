@@ -32,6 +32,8 @@ const (
 	ProtocolVersion uint16 = 1
 	// MaxFrameSize is the hard maximum length-prefixed frame size on port 1 (256 KiB).
 	MaxFrameSize = 256 * 1024
+	// maxFramePadding caps random zero padding on port-1 PeerStreamFrame payloads.
+	maxFramePadding = 255
 	// StreamTimeout is the default handshake stream deadline (15s).
 	StreamTimeout = 15 * time.Second
 	// ConfirmSize is the length of ConfirmI and ConfirmR tags (32 bytes).
@@ -729,10 +731,31 @@ func fromProtoFrame(wantType uint8, frame *v1alpha1.PeerStreamFrame, out any) er
 	}
 }
 
+func maxPaddingForAvailable(avail int) int {
+	switch {
+	case avail <= 2:
+		return 0
+	case avail <= 130:
+		return min(avail-2, 127)
+	default:
+		return min(maxFramePadding, avail-3)
+	}
+}
+
 func marshalMsg(w io.Writer, msgType uint8, v any) error {
 	pf, err := toProtoFrame(msgType, v)
 	if err != nil {
 		return err
+	}
+	avail := MaxFrameSize - 1 - pf.SizeVT()
+	if maxPad := maxPaddingForAvailable(avail); maxPad > 0 {
+		var rnd [2]byte
+		if _, err := rand.Read(rnd[:]); err == nil {
+			padLen := int(binary.LittleEndian.Uint16(rnd[:])) % (maxPad + 1)
+			if padLen > 0 {
+				pf.Padding = make([]byte, padLen)
+			}
+		}
 	}
 	b, err := pf.MarshalVT()
 	if err != nil {
@@ -745,6 +768,9 @@ func unmarshalPayload(wantType uint8, payload []byte, out any) error {
 	var pf v1alpha1.PeerStreamFrame
 	if err := pf.UnmarshalVT(payload); err != nil {
 		return fmt.Errorf("%w: %v", ErrMalformedWireFrame, err)
+	}
+	if len(pf.Padding) > maxFramePadding {
+		return fmt.Errorf("%w: padding length %d exceeds max %d", ErrMalformedWireFrame, len(pf.Padding), maxFramePadding)
 	}
 	return fromProtoFrame(wantType, &pf, out)
 }

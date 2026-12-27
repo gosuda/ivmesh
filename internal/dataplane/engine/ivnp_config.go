@@ -7,13 +7,19 @@ package engine
 
 import (
 	"crypto/sha512"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"gosuda.org/ivnp"
+	"gosuda.org/ivnp/veil"
+
+	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
 )
 
 const (
@@ -174,6 +180,13 @@ type IVNPOptions struct {
 	VTLSAdvertised       netip.AddrPort
 	VQUICSNIs            []string
 	VTLSSNIs             []string
+	VTLSFallbackAddr     string
+	VQUICFallbackAddr    string
+	AllowMITMBypass      bool
+	DisableAutoPin       bool
+	ShortID              string
+	SNIClasses           veil.SNIClassMask
+	DeniedProviders      veil.SNIProviderMask
 	SharePort            bool
 
 	BootstrapRouterInfos [][]byte
@@ -214,6 +227,13 @@ func (o *IVNPOptions) effectivePartitionKey() [32]byte {
 		return [32]byte{}
 	}
 	return DerivePartitionKey(o.MeshID, o.PartitionSecret)
+}
+
+func defaultBindForAdvertised(adv netip.AddrPort) netip.AddrPort {
+	if adv.IsValid() && adv.Addr().Is6() {
+		return netip.MustParseAddrPort("[::]:0")
+	}
+	return netip.MustParseAddrPort("0.0.0.0:0")
 }
 
 // BuildIVNPRouterConfig constructs a validated Veil-only *ivnp.RouterConfig
@@ -261,15 +281,25 @@ func BuildIVNPRouterConfig(opts IVNPOptions) (ivnp.RouterConfig, error) {
 	}
 
 	if useVTLS {
+		vtlsBind := opts.VTLSBind
+		if opts.Mode != ModeClientOutboundOnly && !vtlsBind.IsValid() {
+			vtlsBind = defaultBindForAdvertised(opts.VTLSAdvertised)
+		}
 		vtlsCfg := ivnp.VeilTransportConfig{
 			TransportConfig: ivnp.TransportConfig{
 				Enabled:     true,
-				Bind:        opts.VTLSBind,
+				Bind:        vtlsBind,
 				Advertised:  opts.VTLSAdvertised,
 				MaxSessions: maxSessions,
 				IdleTimeout: 10 * time.Minute,
 			},
 			SNIs:                 append([]string(nil), opts.VTLSSNIs...),
+			SNIClasses:           opts.SNIClasses,
+			DeniedProviders:      opts.DeniedProviders,
+			AllowMITMBypass:      opts.AllowMITMBypass,
+			DisableAutoPin:       opts.DisableAutoPin,
+			FallbackAddr:         opts.VTLSFallbackAddr,
+			ShortID:              opts.ShortID,
 			DisableRecordPadding: opts.DisableRecordPadding,
 		}
 		if opts.Mode == ModeClientOutboundOnly {
@@ -280,15 +310,25 @@ func BuildIVNPRouterConfig(opts IVNPOptions) (ivnp.RouterConfig, error) {
 		netOpts = append(netOpts, ivnp.WithVTLS(vtlsCfg))
 	}
 	if useVQUIC {
+		vquicBind := opts.VQUICBind
+		if opts.Mode != ModeClientOutboundOnly && !vquicBind.IsValid() {
+			vquicBind = defaultBindForAdvertised(opts.VQUICAdvertised)
+		}
 		vquicCfg := ivnp.VeilTransportConfig{
 			TransportConfig: ivnp.TransportConfig{
 				Enabled:     true,
-				Bind:        opts.VQUICBind,
+				Bind:        vquicBind,
 				Advertised:  opts.VQUICAdvertised,
 				MaxSessions: maxSessions,
 				IdleTimeout: 10 * time.Minute,
 			},
 			SNIs:                 append([]string(nil), opts.VQUICSNIs...),
+			SNIClasses:           opts.SNIClasses,
+			DeniedProviders:      opts.DeniedProviders,
+			AllowMITMBypass:      opts.AllowMITMBypass,
+			DisableAutoPin:       opts.DisableAutoPin,
+			FallbackAddr:         opts.VQUICFallbackAddr,
+			ShortID:              opts.ShortID,
 			DisableRecordPadding: opts.DisableRecordPadding,
 		}
 		if opts.Mode == ModeClientOutboundOnly {
@@ -398,4 +438,206 @@ func BuildIVNPDestinationConfig(opts IVNPOptions, onPathChanged func(ivnp.PeerRo
 	}
 	cfg.PacketQueue = pq
 	return cfg
+}
+
+var veilDeniedProviderMap = map[string]veil.SNIProviderMask{
+	"apple":      veil.SNIProviderApple,
+	"microsoft":  veil.SNIProviderMicrosoft,
+	"google":     veil.SNIProviderGoogle,
+	"cloudflare": veil.SNIProviderCloudflare,
+	"fastly":     veil.SNIProviderFastly,
+	"aws-vendor": veil.SNIProviderAWSVendor,
+	"oss":        veil.SNIProviderOSS,
+}
+
+func parseVeilSNIClasses(names []string) (veil.SNIClassMask, error) {
+	var mask veil.SNIClassMask
+	for _, raw := range names {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return 0, errors.New("engine: empty veil sni_classes entry")
+		}
+		m, err := veil.ParseSNIClassNames(trimmed)
+		if err != nil {
+			return 0, fmt.Errorf("engine: invalid veil sni_classes entry %q: %w", raw, err)
+		}
+		if m == 0 {
+			return 0, fmt.Errorf("engine: empty veil sni_classes mask for %q", raw)
+		}
+		mask |= m
+	}
+	return mask, nil
+}
+
+func parseVeilDeniedProviders(names []string) (veil.SNIProviderMask, error) {
+	var mask veil.SNIProviderMask
+	for _, raw := range names {
+		key := strings.ToLower(strings.TrimSpace(raw))
+		if key == "" {
+			return 0, errors.New("engine: empty veil denied_providers entry")
+		}
+		bit, ok := veilDeniedProviderMap[key]
+		if !ok {
+			return 0, fmt.Errorf("engine: unsupported veil denied provider %q", raw)
+		}
+		mask |= bit
+	}
+	return mask, nil
+}
+
+func applyVeilTransportSpec(opts *IVNPOptions, v *v1alpha1.VeilTransportSpec) error {
+	if v == nil {
+		return nil
+	}
+	if s := strings.TrimSpace(v.VtlsBindAddr); s != "" {
+		ap, err := netip.ParseAddrPort(s)
+		if err != nil {
+			return fmt.Errorf("engine: invalid veil.vtls_bind_addr %q: %w", v.VtlsBindAddr, err)
+		}
+		opts.VTLSBind = ap
+	}
+	if s := strings.TrimSpace(v.VquicBindAddr); s != "" {
+		ap, err := netip.ParseAddrPort(s)
+		if err != nil {
+			return fmt.Errorf("engine: invalid veil.vquic_bind_addr %q: %w", v.VquicBindAddr, err)
+		}
+		opts.VQUICBind = ap
+	}
+	if s := strings.TrimSpace(v.VtlsAdvertisedAddr); s != "" {
+		ap, err := netip.ParseAddrPort(s)
+		if err != nil {
+			return fmt.Errorf("engine: invalid veil.vtls_advertised_addr %q: %w", v.VtlsAdvertisedAddr, err)
+		}
+		opts.VTLSAdvertised = ap
+	}
+	if s := strings.TrimSpace(v.VquicAdvertisedAddr); s != "" {
+		ap, err := netip.ParseAddrPort(s)
+		if err != nil {
+			return fmt.Errorf("engine: invalid veil.vquic_advertised_addr %q: %w", v.VquicAdvertisedAddr, err)
+		}
+		opts.VQUICAdvertised = ap
+	}
+	if len(v.VtlsSnis) > 0 {
+		opts.VTLSSNIs = append([]string(nil), v.VtlsSnis...)
+	}
+	if len(v.VquicSnis) > 0 {
+		opts.VQUICSNIs = append([]string(nil), v.VquicSnis...)
+	}
+	opts.VTLSFallbackAddr = strings.TrimSpace(v.VtlsFallbackAddr)
+	opts.VQUICFallbackAddr = strings.TrimSpace(v.VquicFallbackAddr)
+	opts.DisableVQUIC = opts.DisableVQUIC || v.DisableVquic
+	opts.DisableVTLS = opts.DisableVTLS || v.DisableVtls
+	opts.DisableRecordPadding = opts.DisableRecordPadding || v.DisableRecordPadding
+	opts.DisableAutoPin = v.DisableAutoPin
+	opts.AllowMITMBypass = v.AllowMitmBypass
+	opts.ShortID = strings.TrimSpace(v.ShortId)
+	opts.SharePort = v.SharePort
+
+	if len(v.SniClasses) > 0 {
+		classes, err := parseVeilSNIClasses(v.SniClasses)
+		if err != nil {
+			return err
+		}
+		opts.SNIClasses = classes
+	}
+	if len(v.DeniedProviders) > 0 {
+		denied, err := parseVeilDeniedProviders(v.DeniedProviders)
+		if err != nil {
+			return err
+		}
+		opts.DeniedProviders = denied
+	}
+	return nil
+}
+
+// IVNPOptionsFromMeshProfile translates a MeshProfileSpec (including its Veil
+// transport settings) into canonical IVNPOptions.
+func IVNPOptionsFromMeshProfile(prof *v1alpha1.MeshProfileSpec) (IVNPOptions, error) {
+	if prof == nil {
+		return IVNPOptions{}, errors.New("engine: nil MeshProfileSpec")
+	}
+	netID := prof.IvnpNetId
+	if netID == 0 {
+		netID = DefaultIVNPNetID
+	}
+	opts := IVNPOptions{
+		MeshID:               strings.TrimSpace(prof.MeshId),
+		NetID:                netID,
+		PartitionSecret:      append([]byte(nil), prof.PartitionSecret...),
+		Mode:                 ModeDedicatedDirectFirst,
+		Profile:              ProfileDesktop,
+		DisableVQUIC:         prof.DisableVquic,
+		DisableRecordPadding: prof.DisableRecordPadding,
+	}
+	relayCount := 0
+	for _, bp := range prof.BootstrapRelays {
+		if bp == nil {
+			continue
+		}
+		relayCount++
+		if len(bp.RouterInfoWire) > 0 {
+			opts.BootstrapRouterInfos = append(opts.BootstrapRouterInfos, append([]byte(nil), bp.RouterInfoWire...))
+		}
+	}
+	opts.RelayCount = relayCount
+
+	if err := applyVeilTransportSpec(&opts, prof.Veil); err != nil {
+		return IVNPOptions{}, err
+	}
+	if !opts.vquicEnabled() && !opts.vtlsEnabled() {
+		return IVNPOptions{}, errors.New("engine: at least one Veil transport (VQUIC or VTLS) must be enabled")
+	}
+	return opts, nil
+}
+
+// IVNPOptionsFromControlSpec translates a ControlServerSpec into Veil-only
+// IVNPOptions for the control-plane overlay listener.
+func IVNPOptionsFromControlSpec(spec *v1alpha1.ControlServerSpec) (IVNPOptions, error) {
+	if spec == nil {
+		return IVNPOptions{}, errors.New("engine: nil ControlServerSpec")
+	}
+	if len(spec.IvnpPartitionSecret) == 0 {
+		return IVNPOptions{}, errors.New("engine: control server ivnp_partition_secret is required")
+	}
+	meshID := strings.TrimSpace(spec.IvnpMeshId)
+	if meshID == "" {
+		meshID = fmt.Sprintf("cluster-%d", spec.ClusterId)
+	}
+	netID := spec.IvnpNetId
+	if netID == 0 {
+		netID = DefaultIVNPNetID
+	}
+	opts := IVNPOptions{
+		MeshID:          meshID,
+		NetID:           netID,
+		PartitionSecret: append([]byte(nil), spec.IvnpPartitionSecret...),
+		Mode:            ModeDedicatedDirectFirst,
+		Profile:         ProfileDesktop,
+		IsRelay:         false,
+	}
+	if dir := strings.TrimSpace(spec.DataDir); dir != "" {
+		opts.StateDir = filepath.Join(dir, "ivnp")
+	}
+	for _, bp := range spec.IvnpBootstrapPeers {
+		if bp != nil && len(bp.RouterInfoWire) > 0 {
+			opts.BootstrapRouterInfos = append(opts.BootstrapRouterInfos, append([]byte(nil), bp.RouterInfoWire...))
+		}
+	}
+
+	if err := applyVeilTransportSpec(&opts, spec.Veil); err != nil {
+		return IVNPOptions{}, err
+	}
+
+	useVTLS := opts.vtlsEnabled()
+	useVQUIC := opts.vquicEnabled()
+	if !useVTLS && !useVQUIC {
+		return IVNPOptions{}, errors.New("engine: at least one Veil transport (VQUIC or VTLS) must be enabled")
+	}
+	if useVTLS && !opts.VTLSBind.IsValid() {
+		opts.VTLSBind = defaultBindForAdvertised(opts.VTLSAdvertised)
+	}
+	if useVQUIC && !opts.VQUICBind.IsValid() {
+		opts.VQUICBind = defaultBindForAdvertised(opts.VQUICAdvertised)
+	}
+	return opts, nil
 }

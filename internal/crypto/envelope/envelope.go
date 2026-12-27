@@ -5,6 +5,7 @@ package envelope
 
 import (
 	"crypto/cipher"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -38,7 +39,11 @@ const (
 	// PingKindReply marks a PingProbe reply.
 	PingKindReply uint8 = 0x01
 
-	// SoftRekeyTime triggers hitless soft rekeying (105s).
+	// SoftRekeyMin is the lower bound of per-session CSPRNG jittered soft rekeying (90s).
+	SoftRekeyMin = 90 * time.Second
+	// SoftRekeyMax is the upper bound of per-session CSPRNG jittered soft rekeying (120s).
+	SoftRekeyMax = 120 * time.Second
+	// SoftRekeyTime is the nominal soft rekey duration (105s) and fallback if CSPRNG fails.
 	SoftRekeyTime = 105 * time.Second
 	// SoftRekeyPackets triggers hitless soft rekeying (2^23 packets).
 	SoftRekeyPackets uint64 = 1 << 23
@@ -273,10 +278,11 @@ type DirectionStats struct {
 
 // SessionCipher encrypts and decrypts 28-byte Cat-5 envelopes for one peer session.
 type SessionCipher struct {
-	suite         aead.Suite
-	localRxIndex  uint32
-	remoteRxIndex uint32
-	createdAt     time.Time
+	suite          aead.Suite
+	localRxIndex   uint32
+	remoteRxIndex  uint32
+	createdAt      time.Time
+	softRekeyAfter time.Duration
 
 	txMu       sync.Mutex
 	txAEAD     cipher.AEAD
@@ -345,19 +351,35 @@ func NewSessionCipher(keys SessionKeys) (*SessionCipher, error) {
 		created = time.Now()
 	}
 	return &SessionCipher{
-		suite:         suite,
-		localRxIndex:  keys.LocalRxIndex,
-		remoteRxIndex: keys.RemoteRxIndex,
-		createdAt:     created,
-		txAEAD:        txAEAD,
-		txKey:         txKeyCopy,
-		txIV:          txIVCopy,
-		rxAEAD:        rxAEAD,
-		rxKey:         rxKeyCopy,
-		rxIV:          rxIVCopy,
-		lastRxAt:      created,
+		suite:          suite,
+		localRxIndex:   keys.LocalRxIndex,
+		remoteRxIndex:  keys.RemoteRxIndex,
+		createdAt:      created,
+		softRekeyAfter: sampleSoftRekeyAfter(),
+		txAEAD:         txAEAD,
+		txKey:          txKeyCopy,
+		txIV:           txIVCopy,
+		rxAEAD:         rxAEAD,
+		rxKey:          rxKeyCopy,
+		rxIV:           rxIVCopy,
+		lastRxAt:       created,
 	}, nil
 }
+
+func sampleSoftRekeyAfter() time.Duration {
+	span := uint64(SoftRekeyMax - SoftRekeyMin)
+	if span == 0 {
+		return SoftRekeyMin
+	}
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return SoftRekeyTime
+	}
+	return SoftRekeyMin + time.Duration(binary.LittleEndian.Uint64(buf[:])%(span+1))
+}
+
+// SoftRekeyAfter returns this session's jittered soft rekey duration in [SoftRekeyMin, SoftRekeyMax].
+func (s *SessionCipher) SoftRekeyAfter() time.Duration { return s.softRekeyAfter }
 
 // SuiteID returns the negotiated AEAD wire ID.
 func (s *SessionCipher) SuiteID() uint16 { return s.suite.ID() }
@@ -480,7 +502,11 @@ func (s *SessionCipher) OpenFrameAt(dst, packet []byte, now time.Time) (FrameTyp
 
 // NeedsSoftRekey returns true when any soft rekey threshold is reached.
 func (s *SessionCipher) NeedsSoftRekey(now time.Time) bool {
-	if now.Sub(s.createdAt) >= SoftRekeyTime {
+	threshold := s.softRekeyAfter
+	if threshold <= 0 {
+		threshold = SoftRekeyTime
+	}
+	if now.Sub(s.createdAt) >= threshold {
 		return true
 	}
 	s.txMu.Lock()

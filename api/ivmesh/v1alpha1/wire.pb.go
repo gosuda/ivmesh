@@ -815,6 +815,7 @@ type PeerStreamFrame struct {
 	//	*PeerStreamFrame_CrlSyncReq
 	//	*PeerStreamFrame_CrlSyncResp
 	Payload       isPeerStreamFrame_Payload `protobuf_oneof:"payload"`
+	Padding       []byte                    `protobuf:"bytes,10,opt,name=padding,proto3" json:"padding,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -924,6 +925,13 @@ func (x *PeerStreamFrame) GetCrlSyncResp() *CRLSyncResp {
 		if x, ok := x.Payload.(*PeerStreamFrame_CrlSyncResp); ok {
 			return x.CrlSyncResp
 		}
+	}
+	return nil
+}
+
+func (x *PeerStreamFrame) GetPadding() []byte {
+	if x != nil {
+		return x.Padding
 	}
 	return nil
 }
@@ -1374,7 +1382,7 @@ const file_ivmesh_v1alpha1_wire_proto_rawDesc = "" +
 	"\amesh_id\x18\x01 \x01(\tR\x06meshId\x12&\n" +
 	"\x0fknown_crl_epoch\x18\x02 \x01(\x04R\rknownCrlEpoch\";\n" +
 	"\vCRLSyncResp\x12,\n" +
-	"\x03crl\x18\x01 \x01(\v2\x1a.ivmesh.v1alpha1.SignedCRLR\x03crl\"\xbf\x04\n" +
+	"\x03crl\x18\x01 \x01(\v2\x1a.ivmesh.v1alpha1.SignedCRLR\x03crl\"\xd9\x04\n" +
 	"\x0fPeerStreamFrame\x12G\n" +
 	"\x0ehandshake_init\x18\x01 \x01(\v2\x1e.ivmesh.v1alpha1.HandshakeInitH\x00R\rhandshakeInit\x12G\n" +
 	"\x0ehandshake_resp\x18\x02 \x01(\v2\x1e.ivmesh.v1alpha1.HandshakeRespH\x00R\rhandshakeResp\x12M\n" +
@@ -1386,7 +1394,9 @@ const file_ivmesh_v1alpha1_wire_proto_rawDesc = "" +
 	"\frekey_commit\x18\x06 \x01(\v2\x1c.ivmesh.v1alpha1.RekeyCommitH\x00R\vrekeyCommit\x12?\n" +
 	"\fcrl_sync_req\x18\a \x01(\v2\x1b.ivmesh.v1alpha1.CRLSyncReqH\x00R\n" +
 	"crlSyncReq\x12B\n" +
-	"\rcrl_sync_resp\x18\b \x01(\v2\x1c.ivmesh.v1alpha1.CRLSyncRespH\x00R\vcrlSyncRespB\t\n" +
+	"\rcrl_sync_resp\x18\b \x01(\v2\x1c.ivmesh.v1alpha1.CRLSyncRespH\x00R\vcrlSyncResp\x12\x18\n" +
+	"\apadding\x18\n" +
+	" \x01(\fR\apaddingB\t\n" +
 	"\apayload\"\xdd\x02\n" +
 	"\vPskPairInit\x12\x17\n" +
 	"\amesh_id\x18\x01 \x01(\tR\x06meshId\x12$\n" +

@@ -118,6 +118,9 @@ const (
 
 	// shardCtrlQueueCap bounds queued PingProbe datagrams per outbound shard.
 	shardCtrlQueueCap = 64
+
+	// outboundBatchSize caps packets dequeued per peer per shard turn.
+	outboundBatchSize = 8
 )
 
 type peerEntry struct {
@@ -178,14 +181,25 @@ type shardDatagram struct {
 	errCh chan error
 }
 
+type shardPacketConn interface {
+	ReadFromAddr(p []byte) (int, ivnp.Addr, error)
+	WriteToAddr(p []byte, addr ivnp.Addr) (int, error)
+	SetWriteDeadline(t time.Time) error
+	Close() error
+}
+
 type outboundShard struct {
-	idx    int
-	conn   *ivnp.PacketConn
-	notify chan struct{}
-	ctrlQ  chan shardDatagram
-	mu     sync.Mutex
-	peers  []*peerEntry
-	rr     int
+	idx            int
+	conn           shardPacketConn
+	notify         chan struct{}
+	ctrlQ          chan shardDatagram
+	mu             sync.Mutex
+	peers          []*peerEntry
+	rr             int
+	writeState     atomic.Uint64
+	writeStartMono atomic.Int64
+	writeSeq       uint64
+	deadlineMu     sync.Mutex
 }
 
 type subnetRouteEntry struct {
@@ -260,6 +274,10 @@ type Engine struct {
 	maxPeerCtrlStreams   int
 	ctrlActive           atomic.Int32
 
+	bootTime       time.Time
+	watchdogWake   chan struct{}
+	watchdogParked atomic.Bool
+
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
@@ -320,6 +338,7 @@ func New(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	if len(localCtx.LocalTags) == 0 && len(cfg.Handshake.LocalCert.Tags) > 0 {
 		localCtx.LocalTags = append([]string(nil), cfg.Handshake.LocalCert.Tags...)
 	}
+	localCtx.LocalNodeIDHex = hex.EncodeToString(localCtx.LocalNodeID[:])
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	e := &Engine{
@@ -342,6 +361,8 @@ func New(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		controlIdleTimeout:   ControlStreamIdleTimeout,
 		maxGlobalCtrlStreams: MaxGlobalControlStreams,
 		maxPeerCtrlStreams:   MaxControlStreamsPerPeer,
+		bootTime:             time.Now(),
+		watchdogWake:         make(chan struct{}, 1),
 		ctx:                  runCtx,
 		cancel:               cancel,
 	}
@@ -424,11 +445,12 @@ func New(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	}
 
 	// Start background workers.
-	e.wg.Add(4 + shardCount*2)
+	e.wg.Add(5 + shardCount*2)
 	go e.controlAcceptLoop()
 	go e.inboundPacketLoop()
 	go e.tunReadLoop()
 	go e.idleReaperLoop()
+	go e.outboundWatchdogLoop()
 	for _, sh := range e.shards {
 		go e.outboundDiscardReadLoop(sh)
 		go e.outboundWriteLoop(sh)
@@ -475,6 +497,7 @@ func (e *Engine) SetPolicy(p *acl.CompiledPolicy) {
 // the lock-free route table.
 func (e *Engine) UpdateLocalContext(lc cryptokey.LocalContext) {
 	cp := lc
+	cp.LocalNodeIDHex = hex.EncodeToString(cp.LocalNodeID[:])
 	e.localCtxPtr.Store(&cp)
 	e.peersMu.RLock()
 	e.rebuildRouteTableLocked()
@@ -1183,6 +1206,8 @@ func (e *Engine) Close() error {
 			}
 			p.pendingRekeyBase = nil
 			p.mu.Unlock()
+			p.egress.Drain()
+			p.staging.FlushAll()
 		}
 		e.peersMu.Unlock()
 
@@ -1414,7 +1439,7 @@ func (e *Engine) handleOutboundPacket(pkt []byte, icmpScratch []byte) {
 
 	lc := e.localCtxPtr.Load()
 	srcPrincipal := acl.Principal{
-		NodeID: hex.EncodeToString(lc.LocalNodeID[:]),
+		NodeID: lc.LocalNodeIDHex,
 		IP:     info.SrcIP.Unmap(),
 		Tags:   lc.LocalTags,
 	}
@@ -1446,10 +1471,6 @@ func (e *Engine) handleOutboundPacket(pkt []byte, icmpScratch []byte) {
 		return
 	}
 
-	// Copy packet into an owned buffer for queued transmission.
-	owned := make([]byte, len(pkt))
-	copy(owned, pkt)
-
 	now := e.nowTime()
 	var expiredActive *handshake.SessionState
 	peer.mu.Lock()
@@ -1472,7 +1493,7 @@ func (e *Engine) handleOutboundPacket(pkt []byte, icmpScratch []byte) {
 	}
 
 	if hasActive {
-		if peer.egress.Enqueue(owned) {
+		if peer.egress.EnqueueCopy(pkt) {
 			e.signalShard(peer.shardIdx)
 		}
 		return
@@ -1480,7 +1501,7 @@ func (e *Engine) handleOutboundPacket(pkt []byte, icmpScratch []byte) {
 
 	// No active Cat-5 session yet: stage in 16-packet pre-handshake queue and
 	// trigger rate-limited (1/s) handshake initiation.
-	peer.staging.Push(owned)
+	peer.staging.Push(bytes.Clone(pkt))
 	e.maybeStartHandshake(peer)
 }
 
@@ -1511,6 +1532,91 @@ func (e *Engine) outboundDiscardReadLoop(sh *outboundShard) {
 	}
 }
 
+func (e *Engine) writeShardDatagram(sh *outboundShard, raw []byte, dst ivnp.Addr) (int, error) {
+	sh.writeSeq += 2
+	if sh.writeSeq == 0 {
+		sh.writeSeq = 2
+	}
+	tag := sh.writeSeq
+	sh.writeStartMono.Store(int64(time.Since(e.bootTime)))
+	sh.writeState.Store(tag)
+	if e.watchdogParked.Load() {
+		select {
+		case e.watchdogWake <- struct{}{}:
+		default:
+		}
+	}
+	n, err := sh.conn.WriteToAddr(raw, dst)
+	if !sh.writeState.CompareAndSwap(tag, 0) {
+		sh.deadlineMu.Lock()
+		_ = sh.conn.SetWriteDeadline(time.Time{})
+		sh.writeState.Store(0)
+		sh.deadlineMu.Unlock()
+	}
+	return n, err
+}
+
+func (e *Engine) outboundWatchdogLoop() {
+	defer e.wg.Done()
+	const tickInterval = 25 * time.Millisecond
+
+	for {
+		e.watchdogParked.Store(true)
+		active := false
+		for _, sh := range e.shards {
+			if sh.writeState.Load() != 0 {
+				active = true
+				break
+			}
+		}
+		if !active {
+			select {
+			case <-e.ctx.Done():
+				e.watchdogParked.Store(false)
+				return
+			case <-e.watchdogWake:
+			}
+		}
+		e.watchdogParked.Store(false)
+
+		ticker := time.NewTicker(tickInterval)
+		idleScans := 0
+		for idleScans < 2 {
+			select {
+			case <-e.ctx.Done():
+				ticker.Stop()
+				return
+			case <-ticker.C:
+				nowMono := int64(time.Since(e.bootTime))
+				anyActive := false
+				for _, sh := range e.shards {
+					tag := sh.writeState.Load()
+					if tag == 0 {
+						continue
+					}
+					anyActive = true
+					if tag&1 != 0 {
+						continue
+					}
+					if nowMono-sh.writeStartMono.Load() >= int64(OutboundWriteDeadline) {
+						sh.deadlineMu.Lock()
+						if sh.writeState.CompareAndSwap(tag, tag|1) {
+							_ = sh.conn.SetWriteDeadline(time.Now().Add(-time.Second))
+						}
+						sh.deadlineMu.Unlock()
+					}
+				}
+				if anyActive {
+					idleScans = 0
+				} else {
+					idleScans++
+				}
+			}
+		}
+		ticker.Stop()
+	}
+}
+
 func (e *Engine) drainShardCtrlQueue(sh *outboundShard) {
 	for {
 		select {
@@ -1530,8 +1636,7 @@ func (e *Engine) drainShardCtrlQueue(sh *outboundShard) {
 					continue
 				}
 			}
-			_ = sh.conn.SetWriteDeadline(time.Now().Add(OutboundWriteDeadline))
-			_, err := sh.conn.WriteToAddr(dg.raw, dg.dst)
+			_, err := e.writeShardDatagram(sh, dg.raw, dg.dst)
 			if dg.errCh != nil {
 				dg.errCh <- err
 			}
@@ -1544,6 +1649,11 @@ func (e *Engine) drainShardCtrlQueue(sh *outboundShard) {
 func (e *Engine) outboundWriteLoop(sh *outboundShard) {
 	defer e.wg.Done()
 	var sealBuf []byte
+	var batchStorage [outboundBatchSize][codelSlabSize]byte
+	var batchSlices [outboundBatchSize][]byte
+	for i := range batchSlices {
+		batchSlices[i] = batchStorage[i][:]
+	}
 
 	for {
 		select {
@@ -1568,14 +1678,14 @@ func (e *Engine) outboundWriteLoop(sh *outboundShard) {
 				break
 			}
 			var chosen *peerEntry
-			var pkt []byte
+			var batchN int
 			for range nPeers {
 				idx := sh.rr % nPeers
 				sh.rr = (idx + 1) % nPeers
 				candidate := sh.peers[idx]
-				if data, ok := candidate.egress.Dequeue(); ok {
+				if n := candidate.egress.DequeueBatchInto(batchSlices[:]); n > 0 {
 					chosen = candidate
-					pkt = data
+					batchN = n
 					break
 				}
 			}
@@ -1586,53 +1696,81 @@ func (e *Engine) outboundWriteLoop(sh *outboundShard) {
 				break
 			}
 
-			chosen.mu.Lock()
-			active := chosen.active
-			revoked := chosen.revoked
-			chosen.mu.Unlock()
-			if revoked || active == nil || active.Cipher == nil {
-				continue
-			}
+			e.sendPeerBatch(sh, chosen, batchSlices[:batchN], &sealBuf)
 
-			// Verify cached IVNP route BEFORE writing on this shard's PacketConn so
-			// unreachable/unprepared peers never block healthy peers inside WriteToAddr.
-			info, routeOK := e.dest.PeerRouteInfo(IVNPNetworkHandle, chosen.destHash)
-			if !routeOK {
-				chosen.staging.Push(pkt)
-				e.maybePreparePeerRoute(chosen)
-				continue
-			}
-			if snap := chosen.path.Load(); snap == nil ||
-				snap.Route.RouteGeneration != info.RouteGeneration ||
-				snap.Route.RecommendedPayload != info.RecommendedPayload ||
-				snap.Route.UnreliableDatagrams != info.UnreliableDatagrams {
-				e.onPeerPathChanged(info)
-			}
-
-			now := e.nowTime()
-			if active.Cipher.NeedsSoftRekey(now) {
-				e.maybeStartRekey(chosen)
-			}
-
-			var err error
-			sealBuf, _, err = active.Cipher.SealFrameAt(sealBuf[:0], envelope.FrameData, pkt, now)
-			if err != nil {
-				if errors.Is(err, envelope.ErrSessionExpired) {
-					e.retireExpiredActiveSession(chosen, active)
-					chosen.staging.Push(pkt)
-					e.maybeStartHandshake(chosen)
+			// Reset any slot whose capacity diverged (oversized >2048 packet)
+			// so no heap slice is pinned across future iterations.
+			for i := range batchN {
+				if cap(batchSlices[i]) != codelSlabSize {
+					batchSlices[i] = batchStorage[i][:]
 				}
-				continue
 			}
+		}
+	}
+}
 
-			// Uncontended 50ms write deadline on this shard's dedicated :0 PacketConn.
-			_ = sh.conn.SetWriteDeadline(time.Now().Add(OutboundWriteDeadline))
-			if _, err := sh.conn.WriteToAddr(sealBuf, ivnp.Addr{Hash: chosen.destHash, Port: IVNPDataPort}); err == nil {
-				chosen.txPackets.Add(1)
-				chosen.txBytes.Add(uint64(len(pkt)))
-			} else {
-				e.logger.Debug("outbound datagram write failed", "peer", chosen.nodeIDStr, "err", err)
+func (e *Engine) sendPeerBatch(sh *outboundShard, chosen *peerEntry, batch [][]byte, sealBuf *[]byte) {
+	chosen.mu.Lock()
+	active := chosen.active
+	revoked := chosen.revoked
+	chosen.mu.Unlock()
+	if revoked || active == nil || active.Cipher == nil {
+		return
+	}
+
+	// Verify cached IVNP route BEFORE writing on this shard's PacketConn so
+	// unreachable/unprepared peers never block healthy peers inside WriteToAddr.
+	info, routeOK := e.dest.PeerRouteInfo(IVNPNetworkHandle, chosen.destHash)
+	if !routeOK {
+		for _, pkt := range batch {
+			chosen.staging.Push(bytes.Clone(pkt))
+		}
+		e.maybePreparePeerRoute(chosen)
+		return
+	}
+	if snap := chosen.path.Load(); snap == nil ||
+		snap.Route.RouteGeneration != info.RouteGeneration ||
+		snap.Route.RecommendedPayload != info.RecommendedPayload ||
+		snap.Route.UnreliableDatagrams != info.UnreliableDatagrams {
+		e.onPeerPathChanged(info)
+	}
+
+	now := e.nowTime()
+	if active.Cipher.NeedsSoftRekey(now) {
+		e.maybeStartRekey(chosen)
+	}
+
+	dst := ivnp.Addr{Hash: chosen.destHash, Port: IVNPDataPort}
+	for i, pkt := range batch {
+		var err error
+		*sealBuf, _, err = active.Cipher.SealFrameAt((*sealBuf)[:0], envelope.FrameData, pkt, now)
+		if err != nil {
+			if errors.Is(err, envelope.ErrSessionExpired) {
+				e.retireExpiredActiveSession(chosen, active)
+				for j := i; j < len(batch); j++ {
+					chosen.staging.Push(bytes.Clone(batch[j]))
+				}
+				e.maybeStartHandshake(chosen)
+				return
 			}
+			if errors.Is(err, envelope.ErrSessionClosed) {
+				return
+			}
+			continue
+		}
+
+		if _, err := e.writeShardDatagram(sh, *sealBuf, dst); err == nil {
+			chosen.txPackets.Add(1)
+			chosen.txBytes.Add(uint64(len(pkt)))
+		} else {
+			e.logger.Debug("outbound datagram write failed", "peer", chosen.nodeIDStr, "err", err)
+			if _, ok := e.dest.PeerRouteInfo(IVNPNetworkHandle, chosen.destHash); !ok {
+				for j := i + 1; j < len(batch); j++ {
+					chosen.staging.Push(bytes.Clone(batch[j]))
+				}
+				e.maybePreparePeerRoute(chosen)
+			}
+			return
 		}
 	}
 }
@@ -1821,6 +1959,7 @@ func (e *Engine) inboundPacketLoop() {
 	rxBuf := make([]byte, 4096)
 	ptBuf := make([]byte, 4096)
 	outBuf := make([]byte, device.Headroom+4096+device.Tailroom)
+	var writeBatch [1][]byte
 
 	for {
 		n, from, err := e.inboundPC.ReadFromAddr(rxBuf)
@@ -1837,11 +1976,16 @@ func (e *Engine) inboundPacketLoop() {
 			e.authDrops.Add(1)
 			continue
 		}
-		e.processInboundRaw(from.Hash, rxBuf[:n], ptBuf, outBuf)
+		e.processInboundRawBatch(from.Hash, rxBuf[:n], ptBuf, outBuf, &writeBatch)
 	}
 }
 
 func (e *Engine) processInboundRaw(fromHash ivnp.Hash, raw, ptBuf, outBuf []byte) {
+	var writeBatch [1][]byte
+	e.processInboundRawBatch(fromHash, raw, ptBuf, outBuf, &writeBatch)
+}
+
+func (e *Engine) processInboundRawBatch(fromHash ivnp.Hash, raw, ptBuf, outBuf []byte, writeBatch *[1][]byte) {
 	rxIdx, ok := envelope.PeekReceiverIndex(raw)
 	if !ok {
 		e.authDrops.Add(1)
@@ -1912,7 +2056,7 @@ func (e *Engine) processInboundRaw(fromHash ivnp.Hash, raw, ptBuf, outBuf []byte
 	case envelope.FrameData:
 		peer.rxPackets.Add(1)
 		peer.rxBytes.Add(uint64(len(pt)))
-		e.handleInboundData(peer, pt, outBuf)
+		e.handleInboundData(peer, pt, outBuf, writeBatch)
 	}
 }
 
@@ -1980,7 +2124,7 @@ func (e *Engine) handleInboundPingProbe(peer *peerEntry, pt []byte) {
 	}
 }
 
-func (e *Engine) handleInboundData(peer *peerEntry, pt []byte, outBuf []byte) {
+func (e *Engine) handleInboundData(peer *peerEntry, pt []byte, outBuf []byte, writeBatch *[1][]byte) {
 	info, err := l3.Parse(pt)
 	if err != nil {
 		return
@@ -2025,7 +2169,13 @@ func (e *Engine) handleInboundData(peer *peerEntry, pt []byte, outBuf []byte) {
 		frame = make([]byte, device.Headroom+len(pktSlice))
 		copy(frame[device.Headroom:], pktSlice)
 	}
-	_, _ = e.dev.WriteBatch([][]byte{frame}, device.Headroom)
+	if writeBatch == nil {
+		var local [1][]byte
+		writeBatch = &local
+	}
+	writeBatch[0] = frame
+	_, _ = e.dev.WriteBatch(writeBatch[:], device.Headroom)
+	writeBatch[0] = nil
 }
 
 // --- Port-1 Cat-5 handshake, glare resolution, soft rekey, and CRL sync ---

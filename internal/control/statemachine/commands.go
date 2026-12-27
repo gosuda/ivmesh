@@ -746,6 +746,7 @@ func (sm *StateMachine) applyApproveNodeLocked(
 		return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_NodesBucket{NodesBucket: &v1alpha1.NodesBucketShard{}}}
 	})
 	nb := s.payload.GetNodesBucket()
+	var updated *v1alpha1.NodeRecord
 	for _, n := range nb.Nodes {
 		if bytes.Equal(n.NodeId, cmd.NodeId) {
 			n.Approved = true
@@ -756,10 +757,13 @@ func (sm *StateMachine) applyApproveNodeLocked(
 				n.ApprovedRoutes = canonicalizeRoutes(cmd.ApprovedRoutes)
 			}
 			n.LastModifiedRevision = rev
+			updated = n
 			break
 		}
 	}
-	s.records = buildRecordsTree(DomainNodes, s.payload)
+	if updated != nil {
+		upsertNodeRecordLocked(s, updated)
+	}
 	return &v1alpha1.ControlCommandResult{
 		Status:       v1alpha1.CommandStatus_COMMAND_STATUS_OK,
 		MeshRevision: rev,
@@ -794,14 +798,18 @@ func (sm *StateMachine) applyUpdateEndpointsLocked(
 	s := sm.mutableShardLocked(shardKey, op, func() *v1alpha1.ShardPayload {
 		return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_NodesBucket{NodesBucket: &v1alpha1.NodesBucketShard{}}}
 	})
+	var updated *v1alpha1.NodeRecord
 	for _, n := range s.payload.GetNodesBucket().Nodes {
 		if bytes.Equal(n.NodeId, cmd.NodeId) {
 			n.Endpoints = cmd.Endpoints.CloneVT()
 			n.LastModifiedRevision = rev
+			updated = n
 			break
 		}
 	}
-	s.records = buildRecordsTree(DomainNodes, s.payload)
+	if updated != nil {
+		upsertNodeRecordLocked(s, updated)
+	}
 	return &v1alpha1.ControlCommandResult{
 		Status:       v1alpha1.CommandStatus_COMMAND_STATUS_OK,
 		MeshRevision: rev,
@@ -835,14 +843,18 @@ func (sm *StateMachine) applyUpdateRoutesLocked(
 	s := sm.mutableShardLocked(shardKey, op, func() *v1alpha1.ShardPayload {
 		return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_NodesBucket{NodesBucket: &v1alpha1.NodesBucketShard{}}}
 	})
+	var updated *v1alpha1.NodeRecord
 	for _, n := range s.payload.GetNodesBucket().Nodes {
 		if bytes.Equal(n.NodeId, cmd.NodeId) {
 			n.ApprovedRoutes = canonicalizeRoutes(cmd.ApprovedRoutes)
 			n.LastModifiedRevision = rev
+			updated = n
 			break
 		}
 	}
-	s.records = buildRecordsTree(DomainNodes, s.payload)
+	if updated != nil {
+		upsertNodeRecordLocked(s, updated)
+	}
 	return &v1alpha1.ControlCommandResult{
 		Status:       v1alpha1.CommandStatus_COMMAND_STATUS_OK,
 		MeshRevision: rev,
@@ -913,6 +925,7 @@ func (sm *StateMachine) applyRevokeNodeLocked(
 	s := sm.mutableShardLocked(shardKey, op, func() *v1alpha1.ShardPayload {
 		return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_NodesBucket{NodesBucket: &v1alpha1.NodesBucketShard{}}}
 	})
+	var revokedNode *v1alpha1.NodeRecord
 	for _, n := range s.payload.GetNodesBucket().Nodes {
 		if bytes.Equal(n.NodeId, cmd.NodeId) {
 			n.Revoked = true
@@ -934,10 +947,13 @@ func (sm *StateMachine) applyRevokeNodeLocked(
 			if notAfterUnix == 0 {
 				notAfterUnix = int64(tsNano/1e9) + DefaultLeaseTTLSeconds
 			}
+			revokedNode = n
 			break
 		}
 	}
-	s.records = buildRecordsTree(DomainNodes, s.payload)
+	if revokedNode != nil {
+		upsertNodeRecordLocked(s, revokedNode)
+	}
 
 	// Lazily allocate Domain 3 CRL bucket and record revoked serial.
 	var serialBytes [8]byte
@@ -962,7 +978,7 @@ func (sm *StateMachine) applyRevokeNodeLocked(
 		}
 		return bytes.Compare(cb.Entries[i].NodeId, cb.Entries[j].NodeId) < 0
 	})
-	crlShard.records = buildRecordsTree(DomainCRLs, crlShard.payload)
+	upsertCRLRecordLocked(crlShard, entry)
 
 	mMeta := sm.mutableMeshMetaLocked(slot, op)
 	mMeta.CurrentCrlEpoch++
@@ -1063,7 +1079,7 @@ func (sm *StateMachine) applyUpsertUserLocked(
 		ub.Users = append(ub.Users, rec)
 		sort.Slice(ub.Users, func(i, j int) bool { return ub.Users[i].UserId < ub.Users[j].UserId })
 	}
-	s.records = buildRecordsTree(DomainUsersGroupsAndPreAuth, s.payload)
+	upsertUserRecordLocked(s, rec)
 	rev := sm.nextBatchRevisionLocked(slot, op)
 	mMeta := sm.mutableMeshMetaLocked(slot, op)
 	sm.syncDomainTableLocked(mMeta, DomainUsersGroupsAndPreAuth, rt.dirs[DomainUsersGroupsAndPreAuth])
@@ -1100,14 +1116,18 @@ func (sm *StateMachine) applyRenewLeaseLocked(
 	s := sm.mutableShardLocked(shardKey, op, func() *v1alpha1.ShardPayload {
 		return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_NodesBucket{NodesBucket: &v1alpha1.NodesBucketShard{}}}
 	})
+	var updated *v1alpha1.NodeRecord
 	for _, n := range s.payload.GetNodesBucket().Nodes {
 		if bytes.Equal(n.NodeId, cmd.NodeId) {
 			n.ExpiresAtNano = cmd.NewExpiresAtNano
 			n.LastModifiedRevision = rev
+			updated = n
 			break
 		}
 	}
-	s.records = buildRecordsTree(DomainNodes, s.payload)
+	if updated != nil {
+		upsertNodeRecordLocked(s, updated)
+	}
 	sm.expiries.pushItem(expiryItem{
 		expiresAtNano: cmd.NewExpiresAtNano,
 		meshSlot:      slot,
@@ -1301,6 +1321,7 @@ func (sm *StateMachine) applySignatureInstallBatchLocked(
 					ns := sm.mutableShardLocked(sk, op, func() *v1alpha1.ShardPayload {
 						return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_NodesBucket{NodesBucket: &v1alpha1.NodesBucketShard{}}}
 					})
+					var updated *v1alpha1.NodeRecord
 					for _, n := range ns.payload.GetNodesBucket().Nodes {
 						if bytes.Equal(n.NodeId, spec.TargetId) {
 							n.Cert = &v1alpha1.SignedNodeCert{
@@ -1308,10 +1329,13 @@ func (sm *StateMachine) applySignatureInstallBatchLocked(
 								QuorumSignatures: spec.Signatures,
 							}
 							n.LastModifiedRevision = rev
+							updated = n
 							break
 						}
 					}
-					ns.records = buildRecordsTree(DomainNodes, ns.payload)
+					if updated != nil {
+						upsertNodeRecordLocked(ns, updated)
+					}
 					touched = append(touched, sk)
 					events = append(events, DeltaEvent{Kind: DeltaCertSealed, EntityID: bytes.Clone(spec.TargetId), BucketShardKey: sk})
 				}
@@ -1372,7 +1396,7 @@ func (sm *StateMachine) insertNodeWithSplitLocked(slot uint32, op protocol.Op, n
 		if projected <= HardSplitBytes {
 			nb.Nodes = append(nb.Nodes, node)
 			sort.Slice(nb.Nodes, func(i, j int) bool { return bytes.Compare(nb.Nodes[i].NodeId, nb.Nodes[j].NodeId) < 0 })
-			s.records = buildRecordsTree(DomainNodes, s.payload)
+			upsertNodeRecordLocked(s, node)
 			return key, v1alpha1.CommandStatus_COMMAND_STATUS_OK
 		}
 		depth, _ := dir.Depth(bucket)
@@ -1610,10 +1634,14 @@ func (sm *StateMachine) evictExpiryItemLocked(op protocol.Op, item expiryItem) (
 		nodes := ms.payload.GetNodesBucket().Nodes
 		keep := make([]*v1alpha1.NodeRecord, 0, len(nodes)-1)
 		var evictedNode *v1alpha1.NodeRecord
+		var remainingSameID *v1alpha1.NodeRecord
 		for _, n := range nodes {
 			if bytes.Equal(n.NodeId, keyBytes) && !n.Revoked && n.ExpiresAtNano == item.expiresAtNano {
 				evictedNode = n
 				continue
+			}
+			if bytes.Equal(n.NodeId, keyBytes) {
+				remainingSameID = n
 			}
 			keep = append(keep, n)
 		}
@@ -1627,7 +1655,11 @@ func (sm *StateMachine) evictExpiryItemLocked(op protocol.Op, item expiryItem) (
 			delete(rt.usedIPv6, evictedNode.MeshIpv6)
 		}
 		ms.payload.GetNodesBucket().Nodes = keep
-		ms.records = buildRecordsTree(DomainNodes, ms.payload)
+		if remainingSameID != nil {
+			upsertNodeRecordLocked(ms, remainingSameID)
+		} else {
+			deleteRecordLocked(ms, idKey(evictedNode.NodeId))
+		}
 		return true, &DeltaEvent{
 			Kind:           DeltaNodeRemoved,
 			EntityID:       bytes.Clone(evictedNode.NodeId),
@@ -1659,10 +1691,14 @@ func (sm *StateMachine) evictExpiryItemLocked(op protocol.Op, item expiryItem) (
 		}
 		keep := make([]*v1alpha1.RevokedCertEntry, 0, len(entries)-1)
 		removed := false
+		var remainingDup *v1alpha1.RevokedCertEntry
 		for _, e := range entries {
 			if !removed && e.CertSerial == serial && bytes.Equal(e.NodeId, nodeID) && e.CertNotAfterUnix*1e9 == item.expiresAtNano {
 				removed = true
 				continue
+			}
+			if e.CertSerial == serial && bytes.Equal(e.NodeId, nodeID) {
+				remainingDup = e
 			}
 			keep = append(keep, e)
 		}
@@ -1676,7 +1712,11 @@ func (sm *StateMachine) evictExpiryItemLocked(op protocol.Op, item expiryItem) (
 				return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_CrlBucket{CrlBucket: &v1alpha1.CRLBucketShard{}}}
 			})
 			ms.payload.GetCrlBucket().Entries = keep
-			ms.records = buildRecordsTree(DomainCRLs, ms.payload)
+			if remainingDup != nil {
+				upsertCRLRecordLocked(ms, remainingDup)
+			} else {
+				deleteRecordLocked(ms, crlRecordKey(serial, nodeID))
+			}
 		}
 		return true, nil
 
@@ -1718,7 +1758,7 @@ func (sm *StateMachine) evictExpiryItemLocked(op protocol.Op, item expiryItem) (
 				return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_UsersPreAuthBucket{UsersPreAuthBucket: &v1alpha1.UsersPreAuthBucketShard{}}}
 			})
 			ms.payload.GetUsersPreAuthBucket().PreAuthKeys = keep
-			ms.records = buildRecordsTree(DomainUsersGroupsAndPreAuth, ms.payload)
+			deleteRecordLocked(ms, "k:"+idKey(keyBytes))
 		}
 		return true, nil
 
@@ -1760,7 +1800,7 @@ func (sm *StateMachine) evictExpiryItemLocked(op protocol.Op, item expiryItem) (
 				return &v1alpha1.ShardPayload{Payload: &v1alpha1.ShardPayload_IdempotencyBucket{IdempotencyBucket: &v1alpha1.IdempotencyBucketShard{}}}
 			})
 			ms.payload.GetIdempotencyBucket().Records = keep
-			ms.records = buildRecordsTree(DomainIdempotencyIndex, ms.payload)
+			deleteRecordLocked(ms, idKey(keyBytes))
 		}
 		return true, nil
 
@@ -1851,7 +1891,7 @@ func (sm *StateMachine) storeIdempotencyLocked(slot uint32, op protocol.Op, reqI
 			return bytes.Compare(ib.Records[i].ClientRequestId, ib.Records[j].ClientRequestId) < 0
 		})
 	}
-	s.records = buildRecordsTree(DomainIdempotencyIndex, s.payload)
+	upsertIdempotencyRecordLocked(s, rec)
 	mMeta := sm.mutableMeshMetaLocked(slot, op)
 	sm.syncDomainTableLocked(mMeta, DomainIdempotencyIndex, rt.dirs[DomainIdempotencyIndex])
 	sm.expiries.pushItem(expiryItem{
@@ -1903,7 +1943,7 @@ func (sm *StateMachine) upsertPreAuthKeyLocked(slot uint32, op protocol.Op, rec 
 			return bytes.Compare(ub.PreAuthKeys[i].KeyHash, ub.PreAuthKeys[j].KeyHash) < 0
 		})
 	}
-	s.records = buildRecordsTree(DomainUsersGroupsAndPreAuth, s.payload)
+	upsertPreAuthKeyRecordLocked(s, rec)
 	mMeta := sm.mutableMeshMetaLocked(slot, op)
 	sm.syncDomainTableLocked(mMeta, DomainUsersGroupsAndPreAuth, rt.dirs[DomainUsersGroupsAndPreAuth])
 	return key
@@ -1957,6 +1997,53 @@ func (sm *StateMachine) collectMeshNodesLocked(slot uint32) []*v1alpha1.NodeReco
 	return out
 }
 
+func (sm *StateMachine) collectMeshNodeIdentitiesLocked(slot uint32) []NodeClassIdentity {
+	keys := sm.meshDomainKeysLocked(slot, DomainNodes)
+	total := 0
+	for _, k := range keys {
+		if s, ok := sm.shards.Get(k); ok && s.payload.GetNodesBucket() != nil {
+			total += len(s.payload.GetNodesBucket().Nodes)
+		}
+	}
+	out := make([]NodeClassIdentity, 0, total)
+	for _, k := range keys {
+		s, ok := sm.shards.Get(k)
+		if !ok || s.payload.GetNodesBucket() == nil {
+			continue
+		}
+		for _, n := range s.payload.GetNodesBucket().Nodes {
+			if n.Approved && !n.Revoked {
+				out = append(out, NodeClassIdentity{
+					NodeID: string(n.NodeId),
+					Tags:   n.Tags,
+				})
+			}
+		}
+	}
+	return out
+}
+
+func compileACLFromPolicyIdentities(rev uint64, spec *v1alpha1.MeshPolicySpec, identities []NodeClassIdentity) *SelectorClassTable {
+	defaultAllow := false
+	var rules []ACLRuleSpec
+	if spec != nil {
+		defaultAllow = spec.DefaultAction == "allow"
+		rules = make([]ACLRuleSpec, 0, len(spec.Rules))
+		for _, r := range spec.Rules {
+			if r == nil {
+				continue
+			}
+			rules = append(rules, ACLRuleSpec{
+				ID:           r.Id,
+				SrcSelectors: r.Src,
+				DstSelectors: r.Dst,
+				Allow:        r.Action == "allow",
+			})
+		}
+	}
+	return CompileSelectorClassTable(rev, defaultAllow, rules, identities)
+}
+
 func (sm *StateMachine) publishMeshUpdateLocked(
 	slot uint32,
 	clusterOp uint64,
@@ -1976,17 +2063,23 @@ func (sm *StateMachine) publishMeshUpdateLocked(
 	if dirty == nil {
 		dirty = make(map[ShardKey]*BucketSnapshot)
 	}
+	seenBuckets := make(map[ShardKey]struct{}, len(events))
 	for _, ev := range events {
-		if ev.BucketShardKey != (ShardKey{}) {
-			if s, ok := sm.shards.Get(ev.BucketShardKey); ok {
-				wire, _ := encodeShardPayload(s.payload)
-				dirty[ev.BucketShardKey] = &BucketSnapshot{
-					Key:              ev.BucketShardKey,
-					Domain:           s.domain,
-					Revision:         meta.MeshRevision,
-					Records:          s.records.Clone(),
-					EncodedWireChunk: wire,
-				}
+		if ev.BucketShardKey == (ShardKey{}) {
+			continue
+		}
+		if _, dup := seenBuckets[ev.BucketShardKey]; dup {
+			continue
+		}
+		seenBuckets[ev.BucketShardKey] = struct{}{}
+		if s, ok := sm.shards.Get(ev.BucketShardKey); ok {
+			wire, _ := encodeShardPayload(s.payload)
+			dirty[ev.BucketShardKey] = &BucketSnapshot{
+				Key:              ev.BucketShardKey,
+				Domain:           s.domain,
+				Revision:         meta.MeshRevision,
+				Records:          s.records.Clone(),
+				EncodedWireChunk: wire,
 			}
 		}
 	}
@@ -2000,15 +2093,41 @@ func (sm *StateMachine) publishMeshUpdateLocked(
 	classes := prevSnap.PolicyClasses
 	needsACLRecompile := classes == nil || prevSnap.PolicyRevision != meta.CurrentPolicyEpoch
 	if !needsACLRecompile {
+		fastPathEligible := policySpec == nil &&
+			classes != nil &&
+			prevSnap.PolicyRevision == meta.CurrentPolicyEpoch &&
+			!classes.DefaultAllow &&
+			len(classes.singletonNodes) == 0
 		for _, ev := range events {
-			if ev.Kind == DeltaNodeAdded || ev.Kind == DeltaNodeUpdated || ev.Kind == DeltaNodeRemoved || ev.Kind == DeltaPolicyUpdated {
+			switch ev.Kind {
+			case DeltaEndpointsUpdated, DeltaCertSealed, DeltaCRLUpdated:
+				continue
+			case DeltaPolicyUpdated, DeltaNodeRemoved, DeltaMeshUpdated:
 				needsACLRecompile = true
+			case DeltaNodeAdded, DeltaNodeUpdated:
+				if !fastPathEligible {
+					needsACLRecompile = true
+					break
+				}
+				bucket, _ := rt.dirs[DomainNodes].LookupKey(ev.EntityID)
+				n := sm.findNodeInShardLocked(MakeShardKey(DomainNodes, slot, bucket), ev.EntityID)
+				if n == nil || !n.Approved || n.Revoked {
+					needsACLRecompile = true
+					break
+				}
+				if classes.ClassForNode(NodeClassIdentity{NodeID: string(n.NodeId), Tags: n.Tags}) == 0 {
+					needsACLRecompile = true
+				}
+			default:
+				needsACLRecompile = true
+			}
+			if needsACLRecompile {
 				break
 			}
 		}
 	}
 	if needsACLRecompile {
-		classes = compileACLFromPolicy(meta.CurrentPolicyEpoch, policySpec, sm.collectMeshNodesLocked(slot))
+		classes = compileACLFromPolicyIdentities(meta.CurrentPolicyEpoch, policySpec, sm.collectMeshNodeIdentitiesLocked(slot))
 	}
 	nextSnap := prevSnap.PublishClone(meta.MeshRevision, clusterOp, dirty, deleted, meta.CurrentPolicyEpoch, classes)
 	rt.snap.Store(nextSnap)
@@ -2203,13 +2322,81 @@ func (sm *StateMachine) publishMeshSnapshotOnlyLocked(slot uint32, clusterOp uin
 			policySpec = pb.Policy
 		}
 	}
-	classes := compileACLFromPolicy(meta.CurrentPolicyEpoch, policySpec, sm.collectMeshNodesLocked(slot))
+	classes := compileACLFromPolicyIdentities(meta.CurrentPolicyEpoch, policySpec, sm.collectMeshNodeIdentitiesLocked(slot))
 	nextSnap := prevSnap.PublishClone(meta.MeshRevision, clusterOp, dirty, nil, meta.CurrentPolicyEpoch, classes)
 	rt.snap.Store(nextSnap)
 }
 
 func (sm *StateMachine) updateMinExpiryLocked() {
 	sm.minExpiryNano.Store(sm.expiries.peekNano())
+}
+
+func upsertRecordLocked(s *shard, key string, val []byte) {
+	if s.records == nil {
+		s.records = NewCowBTree[string, []byte](compareStrings)
+	} else {
+		s.records = s.records.Clone()
+	}
+	s.records.Set(key, val)
+}
+
+func deleteRecordLocked(s *shard, key string) {
+	if s.records == nil {
+		return
+	}
+	s.records = s.records.Clone()
+	s.records.Delete(key)
+}
+
+func crlRecordKey(certSerial uint64, nodeID []byte) string {
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], certSerial)
+	return idKey(buf[:]) + idKey(nodeID)
+}
+
+func upsertNodeRecordLocked(s *shard, n *v1alpha1.NodeRecord) {
+	if n == nil {
+		return
+	}
+	if raw, err := n.MarshalVT(); err == nil {
+		upsertRecordLocked(s, idKey(n.NodeId), raw)
+	}
+}
+
+func upsertCRLRecordLocked(s *shard, e *v1alpha1.RevokedCertEntry) {
+	if e == nil {
+		return
+	}
+	if raw, err := e.MarshalVT(); err == nil {
+		upsertRecordLocked(s, crlRecordKey(e.CertSerial, e.NodeId), raw)
+	}
+}
+
+func upsertUserRecordLocked(s *shard, u *v1alpha1.UserRecord) {
+	if u == nil {
+		return
+	}
+	if raw, err := u.MarshalVT(); err == nil {
+		upsertRecordLocked(s, "u:"+u.UserId, raw)
+	}
+}
+
+func upsertPreAuthKeyRecordLocked(s *shard, pk *v1alpha1.PreAuthKeyRecord) {
+	if pk == nil {
+		return
+	}
+	if raw, err := pk.MarshalVT(); err == nil {
+		upsertRecordLocked(s, "k:"+idKey(pk.KeyHash), raw)
+	}
+}
+
+func upsertIdempotencyRecordLocked(s *shard, r *v1alpha1.IdempotencyRecord) {
+	if r == nil {
+		return
+	}
+	if raw, err := r.MarshalVT(); err == nil {
+		upsertRecordLocked(s, idKey(r.ClientRequestId), raw)
+	}
 }
 
 func buildRecordsTree(dom Domain, p *v1alpha1.ShardPayload) *CowBTree[string, []byte] {

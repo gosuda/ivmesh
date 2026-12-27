@@ -933,3 +933,538 @@ func TestUpdateEndpointsVerifiesSelfSignatureAndMonotonicSeq(t *testing.T) {
 		t.Fatalf("expected OK for seq=2, got %+v", r.Results[0])
 	}
 }
+
+// assertRecordsMatchFullRebuild asserts every shard's incremental s.records
+// CoW B-tree matches buildRecordsTree(s.domain, s.payload) byte-for-byte.
+func assertRecordsMatchFullRebuild(t *testing.T, sm *StateMachine, stage string) {
+	t.Helper()
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	sm.shards.Ascend(func(k ShardKey, s *shard) bool {
+		want := buildRecordsTree(s.domain, s.payload)
+		got := s.records
+		if got == nil {
+			t.Errorf("%s: shard %v has nil s.records", stage, k)
+			return false
+		}
+		if got.Len() != want.Len() {
+			t.Errorf("%s: shard %v (domain=%d) records len=%d, want %d", stage, k, s.domain, got.Len(), want.Len())
+			return false
+		}
+		want.Ascend(func(rk string, wantVal []byte) bool {
+			gotVal, ok := got.Get(rk)
+			if !ok {
+				t.Errorf("%s: shard %v (domain=%d) missing key %x", stage, k, s.domain, []byte(rk))
+				return false
+			}
+			if !bytes.Equal(gotVal, wantVal) {
+				t.Errorf("%s: shard %v (domain=%d) value mismatch for key %x: got %d bytes, want %d bytes", stage, k, s.domain, []byte(rk), len(gotVal), len(wantVal))
+				return false
+			}
+			return true
+		})
+		return true
+	})
+}
+
+// TestIncrementalRecordsTreeMatchesFullRebuild verifies that incremental CoW
+// updates to s.records across all mutators match buildRecordsTree byte-for-byte.
+func TestIncrementalRecordsTreeMatchesFullRebuild(t *testing.T) {
+	sm, err := New(Config{
+		Cluster:  replication.DefaultClusterConfig(),
+		SyncMode: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer sm.Close()
+
+	s := sign.Default()
+	n1Pub, n1Priv, err := s.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey n1: %v", err)
+	}
+	n2Pub, _, err := s.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey n2: %v", err)
+	}
+	n3Pub, _, err := s.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey n3: %v", err)
+	}
+
+	tb, repPrivs, repIDs := makeTestTrustBundle(t, "inc-mesh")
+	replyBuf := make([]byte, sm.Capacities().ReplyBytes)
+	var op uint64
+	exec := func(ts uint64, cmds ...*v1alpha1.ControlCommand) *v1alpha1.ControlCommandBatchReply {
+		t.Helper()
+		op++
+		n, err := sm.Commit(replication.CommitInput{
+			Operation: OpControlBatch,
+			Body:      mustBatch(t, false, cmds...),
+			Timestamp: ts,
+			Op:        protocol.Op(op),
+		}, 0, replyBuf)
+		if err != nil {
+			t.Fatalf("Commit op %d: %v", op, err)
+		}
+		return mustDecodeReply(t, replyBuf[:n])
+	}
+	pulse := func(ts uint64) {
+		t.Helper()
+		op++
+		if _, err := sm.Commit(replication.CommitInput{
+			Operation: protocol.OperationPulse,
+			Timestamp: ts,
+			Op:        protocol.Op(op),
+		}, 0, nil); err != nil {
+			t.Fatalf("Pulse op %d: %v", op, err)
+		}
+	}
+
+	node1 := makeTestNodeID(101)
+	node2 := makeTestNodeID(102)
+	node3 := makeTestNodeID(103)
+	pak1 := sha512Bytes([]byte("pak-single-use"))
+	pak2 := sha512Bytes([]byte("pak-expiring"))
+
+	// 1. CreateMesh + UpsertUser + CreatePreAuthKeys.
+	rep := exec(1_000_000_000,
+		&v1alpha1.ControlCommand{
+			ClientRequestId: makeTestNodeID(1),
+			MeshId:          "inc-mesh",
+			Body: &v1alpha1.ControlCommand_CreateMesh{
+				CreateMesh: &v1alpha1.CreateMeshCmd{
+					Profile:     &v1alpha1.MeshProfileSpec{Ipv4Cidr: "10.240.0.0/16"},
+					TrustBundle: tb,
+				},
+			},
+		},
+		&v1alpha1.ControlCommand{
+			MeshId: "inc-mesh",
+			Body: &v1alpha1.ControlCommand_UpsertUser{
+				UpsertUser: &v1alpha1.UpsertUserCmd{
+					UserId:  "alice",
+					Subject: "sub:alice",
+					Groups:  []string{"ops", "eng"},
+				},
+			},
+		},
+		&v1alpha1.ControlCommand{
+			ClientRequestId: makeTestNodeID(2),
+			MeshId:          "inc-mesh",
+			Body: &v1alpha1.ControlCommand_CreatePreAuthKey{
+				CreatePreAuthKey: &v1alpha1.CreatePreAuthKeyCmd{
+					KeyHash:       pak1,
+					CreatedBy:     "alice",
+					Tags:          []string{"web"},
+					Reusable:      false,
+					ExpiresAtNano: 1000_000_000_000,
+				},
+			},
+		},
+		&v1alpha1.ControlCommand{
+			ClientRequestId: makeTestNodeID(3),
+			MeshId:          "inc-mesh",
+			Body: &v1alpha1.ControlCommand_CreatePreAuthKey{
+				CreatePreAuthKey: &v1alpha1.CreatePreAuthKeyCmd{
+					KeyHash:       pak2,
+					CreatedBy:     "alice",
+					Reusable:      true,
+					ExpiresAtNano: 50_000_000_000,
+				},
+			},
+		},
+	)
+	for i, r := range rep.Results {
+		if r.Status != v1alpha1.CommandStatus_COMMAND_STATUS_OK {
+			t.Fatalf("step 1 cmd %d failed: %+v", i, r)
+		}
+	}
+	assertRecordsMatchFullRebuild(t, sm, "create+user+paks")
+
+	// 2. Update existing user + enroll 3 nodes (node1 via single-use PAK, node2 manual approval, node3 short TTL).
+	rep = exec(2_000_000_000,
+		&v1alpha1.ControlCommand{
+			MeshId: "inc-mesh",
+			Body: &v1alpha1.ControlCommand_UpsertUser{
+				UpsertUser: &v1alpha1.UpsertUserCmd{
+					UserId:   "alice",
+					Subject:  "sub:alice-v2",
+					Groups:   []string{"admin"},
+					Disabled: false,
+				},
+			},
+		},
+		&v1alpha1.ControlCommand{
+			ClientRequestId: makeTestNodeID(4),
+			MeshId:          "inc-mesh",
+			Body: &v1alpha1.ControlCommand_EnrollNode{
+				EnrollNode: &v1alpha1.EnrollNodeCmd{
+					NodeId:              node1,
+					Hostname:            "node-1",
+					IdentitySignSuiteId: uint32(s.ID()),
+					IdentityPubKey:      n1Pub,
+					PreAuthKeyHash:      pak1,
+					LeaseTtlSeconds:     3600,
+				},
+			},
+		},
+		&v1alpha1.ControlCommand{
+			ClientRequestId: makeTestNodeID(5),
+			MeshId:          "inc-mesh",
+			Body: &v1alpha1.ControlCommand_EnrollNode{
+				EnrollNode: &v1alpha1.EnrollNodeCmd{
+					NodeId:                node2,
+					Hostname:              "node-2",
+					IdentitySignSuiteId:   uint32(s.ID()),
+					IdentityPubKey:        n2Pub,
+					RequireManualApproval: true,
+					LeaseTtlSeconds:       3600,
+				},
+			},
+		},
+		&v1alpha1.ControlCommand{
+			ClientRequestId: makeTestNodeID(6),
+			MeshId:          "inc-mesh",
+			Body: &v1alpha1.ControlCommand_EnrollNode{
+				EnrollNode: &v1alpha1.EnrollNodeCmd{
+					NodeId:              node3,
+					Hostname:            "node-3",
+					IdentitySignSuiteId: uint32(s.ID()),
+					IdentityPubKey:      n3Pub,
+					LeaseTtlSeconds:     10,
+				},
+			},
+		},
+	)
+	for i, r := range rep.Results {
+		if r.Status != v1alpha1.CommandStatus_COMMAND_STATUS_OK {
+			t.Fatalf("step 2 cmd %d failed: %+v", i, r)
+		}
+	}
+	assertRecordsMatchFullRebuild(t, sm, "upsertUser+enroll3")
+
+	// 3. Approve node2, update endpoints on node1, update routes on node1, renew lease on node2.
+	epBody, err := (&v1alpha1.NodeEndpointsBody{
+		MeshId:        "inc-mesh",
+		NodeId:        node1,
+		Seq:           1,
+		ExpiresAtUnix: 5000,
+		IvnpDestB32:   "node1.b32.ivnp",
+	}).MarshalVT()
+	if err != nil {
+		t.Fatal(err)
+	}
+	epSig, err := s.Sign(rand.Reader, n1Priv, NodeEndpointsSignBytes(epBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rep = exec(3_000_000_000,
+		&v1alpha1.ControlCommand{
+			MeshId: "inc-mesh",
+			Body: &v1alpha1.ControlCommand_ApproveNode{
+				ApproveNode: &v1alpha1.ApproveNodeCmd{
+					NodeId:       node2,
+					ApprovedTags: []string{"db", "prod"},
+				},
+			},
+		},
+		&v1alpha1.ControlCommand{
+			MeshId: "inc-mesh",
+			Body: &v1alpha1.ControlCommand_UpdateEndpoints{
+				UpdateEndpoints: &v1alpha1.UpdateEndpointsCmd{
+					NodeId: node1,
+					Endpoints: &v1alpha1.SignedNodeEndpoints{
+						BodyBytes:   epBody,
+						SignSuiteId: uint32(s.ID()),
+						Signature:   epSig,
+					},
+				},
+			},
+		},
+		&v1alpha1.ControlCommand{
+			MeshId: "inc-mesh",
+			Body: &v1alpha1.ControlCommand_UpdateRoutes{
+				UpdateRoutes: &v1alpha1.UpdateRoutesCmd{
+					NodeId: node1,
+					ApprovedRoutes: []*v1alpha1.ApprovedRoute{
+						{Cidr: "10.10.0.0/16", Kind: v1alpha1.RouteKind_ROUTE_KIND_SUBNET},
+					},
+				},
+			},
+		},
+		&v1alpha1.ControlCommand{
+			MeshId: "inc-mesh",
+			Body: &v1alpha1.ControlCommand_RenewLease{
+				RenewLease: &v1alpha1.RenewLeaseCmd{
+					NodeId:           node2,
+					NewExpiresAtNano: 7200_000_000_000,
+				},
+			},
+		},
+	)
+	for i, r := range rep.Results {
+		if r.Status != v1alpha1.CommandStatus_COMMAND_STATUS_OK {
+			t.Fatalf("step 3 cmd %d failed: %+v", i, r)
+		}
+	}
+	assertRecordsMatchFullRebuild(t, sm, "approve+endpoints+routes+renew")
+
+	// 4. CertSpecCommit + SignatureInstallBatch (cert seal on node1).
+	certBody := &v1alpha1.NodeCertBody{
+		MeshId:              "inc-mesh",
+		NodeId:              node1,
+		IdentitySignSuiteId: uint32(s.ID()),
+		IdentityPubKey:      n1Pub,
+		NotBeforeUnix:       1,
+		NotAfterUnix:        80,
+		Serial:              77,
+	}
+	certBodyBytes, err := certBody.MarshalVT()
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDigest := sha512Bytes(certBodyBytes)
+	sig0, err := s.Sign(rand.Reader, repPrivs[0], certDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig1, err := s.Sign(rand.Reader, repPrivs[1], certDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep = exec(4_000_000_000,
+		&v1alpha1.ControlCommand{
+			ClientRequestId: makeTestNodeID(7),
+			MeshId:          "inc-mesh",
+			Body: &v1alpha1.ControlCommand_CertSpecCommit{
+				CertSpecCommit: &v1alpha1.CertSpecCommitCmd{
+					CertBody:     certBody,
+					DigestSha512: certDigest,
+				},
+			},
+		},
+		&v1alpha1.ControlCommand{
+			MeshId: "inc-mesh",
+			Body: &v1alpha1.ControlCommand_SignatureInstallBatch{
+				SignatureInstallBatch: &v1alpha1.SignatureInstallBatchCmd{
+					Items: []*v1alpha1.SignatureInstallItem{
+						{
+							Kind:                v1alpha1.SignatureTargetKind_SIGNATURE_TARGET_KIND_NODE_CERT,
+							TargetId:            node1,
+							TargetEpochOrSerial: 77,
+							DigestSha512:        certDigest,
+							Signature: &v1alpha1.QuorumSignature{
+								SignerReplicaId: repIDs[0],
+								SignSuiteId:     uint32(s.ID()),
+								Signature:       sig0,
+							},
+						},
+						{
+							Kind:                v1alpha1.SignatureTargetKind_SIGNATURE_TARGET_KIND_NODE_CERT,
+							TargetId:            node1,
+							TargetEpochOrSerial: 77,
+							DigestSha512:        certDigest,
+							Signature: &v1alpha1.QuorumSignature{
+								SignerReplicaId: repIDs[1],
+								SignSuiteId:     uint32(s.ID()),
+								Signature:       sig1,
+							},
+						},
+					},
+				},
+			},
+		},
+	)
+	for i, r := range rep.Results {
+		if r.Status != v1alpha1.CommandStatus_COMMAND_STATUS_OK {
+			t.Fatalf("step 4 cmd %d failed: %+v", i, r)
+		}
+	}
+	assertRecordsMatchFullRebuild(t, sm, "certSeal")
+
+	// 5. Revoke node1 (keeps revoked NodeRecord in DomainNodes, inserts CRL entry in DomainCRLs)
+	//    and enroll+revoke another node so DomainCRLs stays non-empty after first CRL eviction.
+	node4 := makeTestNodeID(104)
+	rep = exec(5_000_000_000,
+		&v1alpha1.ControlCommand{
+			ClientRequestId: makeTestNodeID(8),
+			MeshId:          "inc-mesh",
+			Body: &v1alpha1.ControlCommand_EnrollNode{
+				EnrollNode: &v1alpha1.EnrollNodeCmd{
+					NodeId:          node4,
+					Hostname:        "node-4",
+					LeaseTtlSeconds: 3600,
+				},
+			},
+		},
+		&v1alpha1.ControlCommand{
+			MeshId: "inc-mesh",
+			Body: &v1alpha1.ControlCommand_RevokeNode{
+				RevokeNode: &v1alpha1.RevokeNodeCmd{NodeId: node1, Reason: "rotated"},
+			},
+		},
+		&v1alpha1.ControlCommand{
+			MeshId: "inc-mesh",
+			Body: &v1alpha1.ControlCommand_RevokeNode{
+				RevokeNode: &v1alpha1.RevokeNodeCmd{NodeId: node4, Reason: "retired"},
+			},
+		},
+	)
+	for i, r := range rep.Results {
+		if r.Status != v1alpha1.CommandStatus_COMMAND_STATUS_OK {
+			t.Fatalf("step 5 cmd %d failed: %+v", i, r)
+		}
+	}
+	assertRecordsMatchFullRebuild(t, sm, "revoke")
+
+	// 6. TTL evictions:
+	//    - at 20s: node3 expires (expiryNode deletes from DomainNodes while node1/node2/node4 remain)
+	pulse(20_000_000_000)
+	assertRecordsMatchFullRebuild(t, sm, "evictNode")
+
+	//    - at 60s: pak2 expires (expiryPreAuth deletes from DomainUsersGroupsAndPreAuth while user+pak1 remain)
+	pulse(60_000_000_000)
+	assertRecordsMatchFullRebuild(t, sm, "evictPreAuth")
+
+	//    - at 100s: node1 CRL (NotAfterUnix=80) expires (expiryCRL deletes from DomainCRLs while node4 CRL remains)
+	pulse(100_000_000_000)
+	assertRecordsMatchFullRebuild(t, sm, "evictCRL")
+
+	//    - at 302s: idempotency records from op 1 (expires at 301s) expire while op 4/5 records (expires at 304/305s) remain!
+	pulse(302_000_000_000)
+	assertRecordsMatchFullRebuild(t, sm, "evictIdempotencyPartial")
+
+	//    - at 400s: all remaining idempotency records expire (bucket deleted cleanly).
+	pulse(400_000_000_000)
+	assertRecordsMatchFullRebuild(t, sm, "evictIdempotencyAll")
+}
+
+// TestACLNodeSignatureNoInPlaceMutationAndFastPath verifies that nodeSignature
+// never mutates caller Tags/Groups slices in place and that the default-policy
+// ACL fast path preserves exact visibility semantics across enrollments.
+func TestACLNodeSignatureNoInPlaceMutationAndFastPath(t *testing.T) {
+	tags2 := []string{"zebra", "alpha"}
+	tags3 := []string{"charlie", "alpha", "bravo"}
+	groups2 := []string{"z-team", "a-team"}
+	groups3 := []string{"g3", "g1", "g2"}
+
+	nodes := []NodeClassIdentity{
+		{NodeID: "n-2", Tags: tags2, Groups: groups2},
+		{NodeID: "n-1", Tags: tags3, Groups: groups3},
+		{NodeID: "n-3", Tags: []string{"only"}, Groups: []string{"solo"}},
+		{NodeID: "n-4"},
+	}
+	tbl := CompileSelectorClassTable(1, false, nil, nodes)
+
+	// Verify caller slices were NOT mutated in place.
+	if tags2[0] != "zebra" || tags2[1] != "alpha" {
+		t.Fatalf("tags2 mutated in place: %v", tags2)
+	}
+	if tags3[0] != "charlie" || tags3[1] != "alpha" || tags3[2] != "bravo" {
+		t.Fatalf("tags3 mutated in place: %v", tags3)
+	}
+	if groups2[0] != "z-team" || groups2[1] != "a-team" {
+		t.Fatalf("groups2 mutated in place: %v", groups2)
+	}
+	if groups3[0] != "g3" || groups3[1] != "g1" || groups3[2] != "g2" {
+		t.Fatalf("groups3 mutated in place: %v", groups3)
+	}
+
+	// Verify equivalent unsorted/sorted tag sets map to the exact same class.
+	c1 := tbl.ClassForNode(NodeClassIdentity{NodeID: "x", Tags: []string{"alpha", "zebra"}, Groups: []string{"a-team", "z-team"}})
+	c2 := tbl.ClassForNode(NodeClassIdentity{NodeID: "y", Tags: []string{"zebra", "alpha"}, Groups: []string{"z-team", "a-team"}})
+	if c1 == 0 || c1 != c2 {
+		t.Fatalf("expected identical class for reordered tags/groups, got c1=%d c2=%d", c1, c2)
+	}
+
+	// Verify fast path in StateMachine reuses PolicyClasses pointer when enrolling
+	// another node with identical tags under default empty policy, and recompiles
+	// when a new tag combination arrives.
+	sm, err := New(Config{Cluster: replication.DefaultClusterConfig(), SyncMode: true})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer sm.Close()
+	tb, _, _ := makeTestTrustBundle(t, "acl-fp-mesh")
+	replyBuf := make([]byte, sm.Capacities().ReplyBytes)
+	var op uint64
+	commit := func(cmds ...*v1alpha1.ControlCommand) {
+		t.Helper()
+		op++
+		if _, err := sm.Commit(replication.CommitInput{
+			Operation: OpControlBatch,
+			Body:      mustBatch(t, false, cmds...),
+			Timestamp: op * 1_000_000_000,
+			Op:        protocol.Op(op),
+		}, 0, replyBuf); err != nil {
+			t.Fatalf("Commit op %d: %v", op, err)
+		}
+	}
+
+	commit(&v1alpha1.ControlCommand{
+		ClientRequestId: makeTestNodeID(1),
+		MeshId:          "acl-fp-mesh",
+		Body: &v1alpha1.ControlCommand_CreateMesh{
+			CreateMesh: &v1alpha1.CreateMeshCmd{
+				Profile:     &v1alpha1.MeshProfileSpec{Ipv4Cidr: "10.240.0.0/16"},
+				TrustBundle: tb,
+			},
+		},
+	})
+	commit(&v1alpha1.ControlCommand{
+		ClientRequestId: makeTestNodeID(2),
+		MeshId:          "acl-fp-mesh",
+		Body: &v1alpha1.ControlCommand_EnrollNode{
+			EnrollNode: &v1alpha1.EnrollNodeCmd{
+				NodeId:          makeTestNodeID(10),
+				Hostname:        "n1",
+				RequestedTags:   []string{"web"},
+				LeaseTtlSeconds: 3600,
+			},
+		},
+	})
+	clsAfterFirst := sm.MeshSnapshot("acl-fp-mesh").PolicyClasses
+
+	// Second node with same tags hits fast path -> same PolicyClasses pointer!
+	commit(&v1alpha1.ControlCommand{
+		ClientRequestId: makeTestNodeID(3),
+		MeshId:          "acl-fp-mesh",
+		Body: &v1alpha1.ControlCommand_EnrollNode{
+			EnrollNode: &v1alpha1.EnrollNodeCmd{
+				NodeId:          makeTestNodeID(11),
+				Hostname:        "n2",
+				RequestedTags:   []string{"web"},
+				LeaseTtlSeconds: 3600,
+			},
+		},
+	})
+	clsAfterSecond := sm.MeshSnapshot("acl-fp-mesh").PolicyClasses
+	if clsAfterSecond != clsAfterFirst {
+		t.Fatal("expected ACL fast path to reuse existing SelectorClassTable for identical tags under default policy")
+	}
+
+	// Third node with new tags forces full recompile!
+	commit(&v1alpha1.ControlCommand{
+		ClientRequestId: makeTestNodeID(4),
+		MeshId:          "acl-fp-mesh",
+		Body: &v1alpha1.ControlCommand_EnrollNode{
+			EnrollNode: &v1alpha1.EnrollNodeCmd{
+				NodeId:          makeTestNodeID(12),
+				Hostname:        "n3",
+				RequestedTags:   []string{"db"},
+				LeaseTtlSeconds: 3600,
+			},
+		},
+	})
+	clsAfterThird := sm.MeshSnapshot("acl-fp-mesh").PolicyClasses
+	if clsAfterThird == clsAfterSecond {
+		t.Fatal("expected new tag combination to trigger SelectorClassTable recompile")
+	}
+	if clsAfterThird.ClassForNode(NodeClassIdentity{NodeID: string(makeTestNodeID(12)), Tags: []string{"db"}}) == 0 {
+		t.Fatal("expected recompiled table to contain new tag class")
+	}
+}

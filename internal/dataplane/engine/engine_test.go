@@ -9,11 +9,14 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"gosuda.org/ivnp"
+	"gosuda.org/ivnp/veil"
 
+	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
 	"gosuda.org/ivmesh/internal/crypto/aead"
 	"gosuda.org/ivmesh/internal/crypto/cert"
 	"gosuda.org/ivmesh/internal/crypto/envelope"
@@ -417,6 +420,233 @@ func TestIVNPConfigPresetsAndCoDelQueues(t *testing.T) {
 	now = now.Add(time.Second)
 	if !rl.Allow() {
 		t.Fatal("Allow after 1s should succeed")
+	}
+}
+
+func TestIVNPOptionsFromMeshProfileAndControlSpec(t *testing.T) {
+	// 1. MeshProfileSpec translation with full Veil knobs, SNI classes, all 7
+	// denied providers, fallback addrs, and BuildIVNPRouterConfig propagation.
+	prof := &v1alpha1.MeshProfileSpec{
+		MeshId:          "prod-mesh",
+		IvnpNetId:       112,
+		PartitionSecret: []byte("mesh-secret"),
+		BootstrapRelays: []*v1alpha1.BootstrapPeer{
+			{Name: "relay-1", RouterInfoWire: []byte{0x01, 0x02}},
+			{Name: "relay-2", RouterInfoWire: []byte{0x03, 0x04}},
+		},
+		Veil: &v1alpha1.VeilTransportSpec{
+			VtlsBindAddr:        "0.0.0.0:443",
+			VquicBindAddr:       "0.0.0.0:8443",
+			VtlsAdvertisedAddr:  "203.0.113.10:443",
+			VquicAdvertisedAddr: "203.0.113.10:8443",
+			VtlsSnis:            []string{"cdn.example.net"},
+			VquicSnis:           []string{"quic.example.net"},
+			VtlsFallbackAddr:    "example.com:443",
+			VquicFallbackAddr:   "example.org:443",
+			DisableAutoPin:      true,
+			AllowMitmBypass:     true,
+			ShortId:             "a1b2c3d4",
+			SniClasses:          []string{"update-apple", "web-assets"},
+			DeniedProviders:     []string{"apple", "microsoft", "google", "cloudflare", "fastly", "aws-vendor", "oss"},
+			SharePort:           true,
+		},
+	}
+
+	opts, err := IVNPOptionsFromMeshProfile(prof)
+	if err != nil {
+		t.Fatalf("IVNPOptionsFromMeshProfile: %v", err)
+	}
+	wantClasses := veil.SNIClassUpdateApple | veil.SNIClassWebAssets
+	wantDenied := veil.SNIProviderApple | veil.SNIProviderMicrosoft | veil.SNIProviderGoogle |
+		veil.SNIProviderCloudflare | veil.SNIProviderFastly | veil.SNIProviderAWSVendor | veil.SNIProviderOSS
+	if opts.MeshID != "prod-mesh" || opts.NetID != 112 || opts.RelayCount != 2 || len(opts.BootstrapRouterInfos) != 2 {
+		t.Fatalf("unexpected base mesh opts: %+v", opts)
+	}
+	if opts.SNIClasses != wantClasses || opts.DeniedProviders != wantDenied {
+		t.Fatalf("SNI masks mismatch: classes=%v want %v; denied=%v want %v", opts.SNIClasses, wantClasses, opts.DeniedProviders, wantDenied)
+	}
+	if opts.VTLSFallbackAddr != "example.com:443" || opts.VQUICFallbackAddr != "example.org:443" || opts.ShortID != "a1b2c3d4" || !opts.DisableAutoPin || !opts.AllowMITMBypass || !opts.SharePort {
+		t.Fatalf("Veil knobs mismatch: %+v", opts)
+	}
+
+	rcfg, err := BuildIVNPRouterConfig(opts)
+	if err != nil {
+		t.Fatalf("BuildIVNPRouterConfig: %v", err)
+	}
+	nc := rcfg.Networks[0]
+	if nc.VTLS.FallbackAddr != "example.com:443" || nc.VQUIC.FallbackAddr != "example.org:443" {
+		t.Fatalf("fallback addrs not wired: vtls=%q vquic=%q", nc.VTLS.FallbackAddr, nc.VQUIC.FallbackAddr)
+	}
+	if !nc.VTLS.AllowMITMBypass || !nc.VQUIC.AllowMITMBypass || !nc.VTLS.DisableAutoPin || !nc.VQUIC.DisableAutoPin {
+		t.Fatalf("AllowMITMBypass/DisableAutoPin not wired: vtls=%+v vquic=%+v", nc.VTLS, nc.VQUIC)
+	}
+	if nc.VTLS.ShortID != "a1b2c3d4" || nc.VQUIC.ShortID != "a1b2c3d4" {
+		t.Fatalf("ShortID not wired: vtls=%q vquic=%q", nc.VTLS.ShortID, nc.VQUIC.ShortID)
+	}
+	if nc.VTLS.SNIClasses != wantClasses || nc.VQUIC.SNIClasses != wantClasses || nc.VTLS.DeniedProviders != wantDenied || nc.VQUIC.DeniedProviders != wantDenied {
+		t.Fatalf("SNIClasses/DeniedProviders not wired onto both transports")
+	}
+
+	// 2. Logical-OR disable flags between top-level MeshProfileSpec and nested Veil spec.
+	orTop, err := IVNPOptionsFromMeshProfile(&v1alpha1.MeshProfileSpec{
+		MeshId:               "or-top",
+		DisableVquic:         true,
+		DisableRecordPadding: true,
+		Veil:                 &v1alpha1.VeilTransportSpec{},
+	})
+	if err != nil || !orTop.DisableVQUIC || !orTop.DisableRecordPadding {
+		t.Fatalf("logical-OR top-level flags failed: opts=%+v err=%v", orTop, err)
+	}
+	orNested, err := IVNPOptionsFromMeshProfile(&v1alpha1.MeshProfileSpec{
+		MeshId: "or-nested",
+		Veil: &v1alpha1.VeilTransportSpec{
+			DisableVquic:         true,
+			DisableRecordPadding: true,
+		},
+	})
+	if err != nil || !orNested.DisableVQUIC || !orNested.DisableRecordPadding {
+		t.Fatalf("logical-OR nested Veil flags failed: opts=%+v err=%v", orNested, err)
+	}
+
+	// Reject invalid MeshProfile inputs.
+	if _, err := IVNPOptionsFromMeshProfile(nil); err == nil {
+		t.Fatal("expected error for nil MeshProfileSpec")
+	}
+	if _, err := IVNPOptionsFromMeshProfile(&v1alpha1.MeshProfileSpec{
+		MeshId:       "both-off",
+		DisableVquic: true,
+		Veil:         &v1alpha1.VeilTransportSpec{DisableVtls: true},
+	}); err == nil {
+		t.Fatal("expected error when both VQUIC and VTLS are disabled")
+	}
+	if _, err := IVNPOptionsFromMeshProfile(&v1alpha1.MeshProfileSpec{
+		MeshId: "bad-class",
+		Veil:   &v1alpha1.VeilTransportSpec{SniClasses: []string{" "}},
+	}); err == nil {
+		t.Fatal("expected error for whitespace sni_classes element")
+	}
+	if _, err := IVNPOptionsFromMeshProfile(&v1alpha1.MeshProfileSpec{
+		MeshId: "bad-provider",
+		Veil:   &v1alpha1.VeilTransportSpec{DeniedProviders: []string{"unknown-cdn"}},
+	}); err == nil {
+		t.Fatal("expected error for unknown denied_providers element")
+	}
+
+	// 3. ControlServerSpec translation: mesh ID default, StateDir default,
+	// and independent per-transport bind address defaulting.
+	ctrlBase := &v1alpha1.ControlServerSpec{
+		ClusterId:           42,
+		DataDir:             filepath.Join("var", "lib", "ivmesh-ctrl"),
+		IvnpPartitionSecret: []byte("ctrl-secret"),
+		IvnpBootstrapPeers: []*v1alpha1.BootstrapPeer{
+			{Name: "seed-1", RouterInfoWire: []byte{0xaa, 0xbb}},
+		},
+		Veil: &v1alpha1.VeilTransportSpec{
+			VtlsBindAddr:     "127.0.0.1:4443",
+			VtlsFallbackAddr: "127.0.0.1:8443",
+			SniClasses:       []string{"default"},
+			DeniedProviders:  []string{"cloudflare"},
+		},
+	}
+	ctrlOpts, err := IVNPOptionsFromControlSpec(ctrlBase)
+	if err != nil {
+		t.Fatalf("IVNPOptionsFromControlSpec(partial bind): %v", err)
+	}
+	if ctrlOpts.MeshID != "cluster-42" {
+		t.Fatalf("default control MeshID = %q, want cluster-42", ctrlOpts.MeshID)
+	}
+	wantStateDir := filepath.Join("var", "lib", "ivmesh-ctrl", "ivnp")
+	if ctrlOpts.StateDir != wantStateDir {
+		t.Fatalf("control StateDir = %q, want %q", ctrlOpts.StateDir, wantStateDir)
+	}
+	if ctrlOpts.VTLSBind != netip.MustParseAddrPort("127.0.0.1:4443") {
+		t.Fatalf("explicit VTLSBind overwritten: got %v", ctrlOpts.VTLSBind)
+	}
+	if ctrlOpts.VQUICBind != netip.MustParseAddrPort("0.0.0.0:0") {
+		t.Fatalf("unset VQUICBind = %v, want 0.0.0.0:0", ctrlOpts.VQUICBind)
+	}
+	if ctrlOpts.Mode != ModeDedicatedDirectFirst || ctrlOpts.IsRelay || len(ctrlOpts.BootstrapRouterInfos) != 1 {
+		t.Fatalf("unexpected control mode/bootstrap: %+v", ctrlOpts)
+	}
+	if _, err := BuildIVNPRouterConfig(ctrlOpts); err != nil {
+		t.Fatalf("BuildIVNPRouterConfig(ctrlOpts): %v", err)
+	}
+
+	// Partial bind in the other direction (VQUIC explicit, VTLS unset -> defaults to 0.0.0.0:0).
+	ctrlQuicOnlyBind, err := IVNPOptionsFromControlSpec(&v1alpha1.ControlServerSpec{
+		ClusterId:           7,
+		IvnpMeshId:          "custom-ctrl-mesh",
+		IvnpPartitionSecret: []byte("ctrl-secret"),
+		Veil: &v1alpha1.VeilTransportSpec{
+			VquicBindAddr: "127.0.0.1:5555",
+		},
+	})
+	if err != nil {
+		t.Fatalf("IVNPOptionsFromControlSpec(quic explicit): %v", err)
+	}
+	if ctrlQuicOnlyBind.MeshID != "custom-ctrl-mesh" || ctrlQuicOnlyBind.StateDir != "" {
+		t.Fatalf("unexpected mesh/stateDir: mesh=%q stateDir=%q", ctrlQuicOnlyBind.MeshID, ctrlQuicOnlyBind.StateDir)
+	}
+	if ctrlQuicOnlyBind.VTLSBind != netip.MustParseAddrPort("0.0.0.0:0") || ctrlQuicOnlyBind.VQUICBind != netip.MustParseAddrPort("127.0.0.1:5555") {
+		t.Fatalf("unexpected binds: vtls=%v vquic=%v", ctrlQuicOnlyBind.VTLSBind, ctrlQuicOnlyBind.VQUICBind)
+	}
+
+	// Disabled VQUIC leaves VQUICBind unset while defaulting VTLSBind to 0.0.0.0:0.
+	ctrlVTLSOnly, err := IVNPOptionsFromControlSpec(&v1alpha1.ControlServerSpec{
+		ClusterId:           8,
+		IvnpPartitionSecret: []byte("ctrl-secret"),
+		Veil:                &v1alpha1.VeilTransportSpec{DisableVquic: true},
+	})
+	if err != nil {
+		t.Fatalf("IVNPOptionsFromControlSpec(vtls-only): %v", err)
+	}
+	if ctrlVTLSOnly.VTLSBind != netip.MustParseAddrPort("0.0.0.0:0") || ctrlVTLSOnly.VQUICBind.IsValid() {
+		t.Fatalf("vtls-only binds unexpected: vtls=%v vquic=%v", ctrlVTLSOnly.VTLSBind, ctrlVTLSOnly.VQUICBind)
+	}
+
+	// IPv6 Advertised address with unset Bind defaults Bind to [::]:0 in both
+	// IVNPOptionsFromControlSpec and BuildIVNPRouterConfig (non-outbound-only),
+	// while IPv4/unset Advertised defaults Bind to 0.0.0.0:0.
+	ctrlIPv6Adv, err := IVNPOptionsFromControlSpec(&v1alpha1.ControlServerSpec{
+		ClusterId:           9,
+		IvnpPartitionSecret: []byte("ctrl-secret"),
+		Veil: &v1alpha1.VeilTransportSpec{
+			VtlsAdvertisedAddr:  "[2001:db8::10]:443",
+			VquicAdvertisedAddr: "203.0.113.20:8443",
+		},
+	})
+	if err != nil {
+		t.Fatalf("IVNPOptionsFromControlSpec(ipv6 advertised): %v", err)
+	}
+	if ctrlIPv6Adv.VTLSBind != netip.MustParseAddrPort("[::]:0") {
+		t.Fatalf("IPv6 VTLSAdvertised default VTLSBind = %v, want [::]:0", ctrlIPv6Adv.VTLSBind)
+	}
+	if ctrlIPv6Adv.VQUICBind != netip.MustParseAddrPort("0.0.0.0:0") {
+		t.Fatalf("IPv4 VQUICAdvertised default VQUICBind = %v, want 0.0.0.0:0", ctrlIPv6Adv.VQUICBind)
+	}
+
+	rcfgIPv6, err := BuildIVNPRouterConfig(IVNPOptions{
+		MeshID:          "ipv6-default-bind",
+		NetID:           114,
+		PartitionSecret: []byte("secret"),
+		Mode:            ModeDedicatedDirectFirst,
+		VTLSAdvertised:  netip.MustParseAddrPort("[2001:db8::1]:443"),
+		VQUICAdvertised: netip.MustParseAddrPort("[::1]:8443"),
+	})
+	if err != nil {
+		t.Fatalf("BuildIVNPRouterConfig(ipv6 advertised): %v", err)
+	}
+	ncIPv6 := rcfgIPv6.Networks[0]
+	if ncIPv6.VTLS.Bind != netip.MustParseAddrPort("[::]:0") || ncIPv6.VQUIC.Bind != netip.MustParseAddrPort("[::]:0") {
+		t.Fatalf("BuildIVNPRouterConfig IPv6 default binds mismatch: vtls=%v vquic=%v", ncIPv6.VTLS.Bind, ncIPv6.VQUIC.Bind)
+	}
+
+	// Reject missing partition secret or nil ControlServerSpec.
+	if _, err := IVNPOptionsFromControlSpec(nil); err == nil {
+		t.Fatal("expected error for nil ControlServerSpec")
+	}
+	if _, err := IVNPOptionsFromControlSpec(&v1alpha1.ControlServerSpec{ClusterId: 1}); err == nil {
+		t.Fatal("expected error for empty ivnp_partition_secret")
 	}
 }
 

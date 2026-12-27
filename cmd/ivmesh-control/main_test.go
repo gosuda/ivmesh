@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -63,15 +65,37 @@ func TestBuildAdminWebUIConfigFailClosedAndLoopback(t *testing.T) {
 }
 
 func TestRunServeRejectsUnknownAuditModeAndCleansUpOnListenerError(t *testing.T) {
+	// Missing both node RPC and IVNP listeners fails closed.
+	noListeners := &v1alpha1.ControlServerConfig{
+		Spec: &v1alpha1.ControlServerSpec{
+			ClusterId: 1,
+		},
+	}
+	if err := runServeWithOptions(context.Background(), noListeners, serveOptions{}); err == nil {
+		t.Fatal("expected error when neither node_rpc_listen_addr nor enable_ivnp_listener is set")
+	}
+
 	// Unknown audit.mode fails closed.
 	badAudit := &v1alpha1.ControlServerConfig{
 		Spec: &v1alpha1.ControlServerSpec{
-			ClusterId: 1,
-			Audit:     &v1alpha1.AuditSinkConfig{Mode: "bogus"},
+			ClusterId:         1,
+			NodeRpcListenAddr: "127.0.0.1:0",
+			Audit:             &v1alpha1.AuditSinkConfig{Mode: "bogus"},
 		},
 	}
 	if err := runServeWithOptions(context.Background(), badAudit, serveOptions{}); err == nil {
 		t.Fatal("expected error on unknown audit.mode")
+	}
+
+	// EnableIvnpListener without partition secret fails closed.
+	missingSecret := &v1alpha1.ControlServerConfig{
+		Spec: &v1alpha1.ControlServerSpec{
+			ClusterId:          1,
+			EnableIvnpListener: true,
+		},
+	}
+	if err := runServeWithOptions(context.Background(), missingSecret, serveOptions{}); err == nil {
+		t.Fatal("expected error when enable_ivnp_listener is true without ivnp_partition_secret")
 	}
 
 	// If admin listener fails (non-loopback) after node RPC listener started, defer shuts down node listener.
@@ -86,5 +110,99 @@ func TestRunServeRejectsUnknownAuditModeAndCleansUpOnListenerError(t *testing.T)
 	}
 	if err := runServeWithOptions(ctx, cfg, serveOptions{}); err == nil {
 		t.Fatal("expected error for non-loopback admin listener")
+	}
+}
+
+func TestRunServePureVeilAndDualMode(t *testing.T) {
+	cases := []struct {
+		name           string
+		nodeListenAddr string
+		netID          uint32
+	}{
+		{
+			name:           "pure-veil",
+			nodeListenAddr: "",
+			netID:          127,
+		},
+		{
+			name:           "dual-tcp-and-veil",
+			nodeListenAddr: "127.0.0.1:0",
+			netID:          128,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			runOnce := func() string {
+				t.Helper()
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				cfg := &v1alpha1.ControlServerConfig{
+					Spec: &v1alpha1.ControlServerSpec{
+						ClusterId:           1,
+						DataDir:             dataDir,
+						NodeRpcListenAddr:   tc.nodeListenAddr,
+						EnableIvnpListener:  true,
+						IvnpNetId:           tc.netID,
+						IvnpMeshId:          "ctrl-" + tc.name,
+						IvnpPartitionSecret: []byte("test-control-partition-secret-32b"),
+						Veil: &v1alpha1.VeilTransportSpec{
+							VtlsBindAddr: "127.0.0.1:0",
+							DisableVquic: true,
+							VtlsSnis:     []string{"fonts.gstatic.com"},
+						},
+					},
+				}
+
+				readyCh := make(chan string, 1)
+				errCh := make(chan error, 1)
+				go func() {
+					errCh <- runServeWithOptions(ctx, cfg, serveOptions{
+						onIVNPReady: func(b32 string) {
+							readyCh <- b32
+						},
+					})
+				}()
+
+				var b32 string
+				select {
+				case err := <-errCh:
+					t.Fatalf("runServeWithOptions exited prematurely: %v", err)
+				case b32 = <-readyCh:
+					if b32 == "" {
+						t.Fatal("expected non-empty IVNP b32 address")
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("timed out waiting for IVNP destination readiness")
+				}
+
+				cancel()
+				select {
+				case err := <-errCh:
+					if err != nil {
+						t.Fatalf("runServeWithOptions shutdown error: %v", err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("runServeWithOptions did not shut down within 10s")
+				}
+				return b32
+			}
+
+			firstB32 := runOnce()
+			idPath := filepath.Join(dataDir, "ivnp", "dest.identity")
+			info, err := os.Stat(idPath)
+			if err != nil {
+				t.Fatalf("expected persisted identity file at %s: %v", idPath, err)
+			}
+			if info.Size() == 0 {
+				t.Fatalf("expected non-empty identity file at %s", idPath)
+			}
+			secondB32 := runOnce()
+			if secondB32 != firstB32 {
+				t.Fatalf("IVNP b32 changed across restart: first=%q second=%q", firstB32, secondB32)
+			}
+		})
 	}
 }

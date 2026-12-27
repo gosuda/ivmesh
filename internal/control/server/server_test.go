@@ -7,13 +7,18 @@ import (
 	"crypto/sha512"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	"gosuda.org/ivnp"
 
 	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
 	"gosuda.org/ivmesh/internal/control/statemachine"
@@ -1130,5 +1135,368 @@ func TestControlServerBoundedReplayNoncesAndSessions(t *testing.T) {
 	ctrl.mu.RUnlock()
 	if nSess != 1 {
 		t.Fatalf("expected expired sessions swept leaving 1 active session, got %d", nSess)
+	}
+}
+
+func reserveLoopbackTCP(t *testing.T) netip.AddrPort {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen tcp4: %v", err)
+	}
+	addr := ln.Addr().(*net.TCPAddr).AddrPort()
+	_ = ln.Close()
+	return addr
+}
+
+func newLoopbackVeilNode(
+	t *testing.T,
+	ctx context.Context,
+	netID uint32,
+	partKey [32]byte,
+	bind netip.AddrPort,
+	seeds ...[]byte,
+) (*ivnp.Router, *ivnp.Destination, func()) {
+	t.Helper()
+	id, err := ivnp.GenerateIdentity()
+	if err != nil {
+		t.Fatalf("ivnp.GenerateIdentity: %v", err)
+	}
+	netOpts := []ivnp.NetworkOption{
+		ivnp.WithParticipation(ivnp.ParticipationContributor),
+		ivnp.WithDisableReseed(),
+		ivnp.WithIPRestriction(0),
+		ivnp.WithDisableNTCP2(),
+		ivnp.WithDisableSSU2(),
+		ivnp.WithNetDBConfig(ivnp.NetDBConfig{
+			DisableBucketSubnetQuota: true,
+			MinRouters:               1,
+			RouterInfoFloodfillK:     1,
+			LeaseSetFloodfillK:       1,
+		}),
+		ivnp.WithVTLS(ivnp.VeilTransportConfig{
+			TransportConfig: ivnp.TransportConfig{
+				Enabled:     true,
+				Bind:        bind,
+				Advertised:  bind,
+				MaxSessions: 32,
+				IdleTimeout: 5 * time.Minute,
+			},
+			SNIs: []string{"fonts.gstatic.com"},
+		}),
+		ivnp.WithAllowZeroHop(),
+		ivnp.WithPartitionKey(partKey),
+	}
+	if len(seeds) > 0 {
+		netOpts = append(netOpts, ivnp.WithPeerSeeds(seeds...))
+	}
+	netCfg := ivnp.NewDirectNetwork("mesh", netID, netOpts...)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	rCfg := ivnp.NewRouterConfig(netCfg).With(
+		ivnp.WithLimits(ivnp.RouterLimits{
+			MaxDestinations:        16,
+			MaxPendingPacketWrites: 128,
+			PacketQueueBytes:       16 << 20,
+		}),
+		ivnp.WithLogger(logger),
+	)
+	router, err := ivnp.NewRouter(ctx, rCfg)
+	if err != nil {
+		id.ReleaseSensitive()
+		t.Fatalf("ivnp.NewRouter: %v", err)
+	}
+	dCfg := ivnp.DirectDestinationConfig(
+		ivnp.WithNetworks("mesh"),
+		ivnp.WithReadyMode(ivnp.ReadyAsync),
+		ivnp.WithIdentity(id),
+	)
+	dCfg.PacketQueue = ivnp.PacketQueueConfig{MaxPackets: 256, MaxBytes: 2 << 20}
+	dest, err := router.NewDestination(ctx, dCfg)
+	if err != nil {
+		_ = router.Close()
+		id.ReleaseSensitive()
+		t.Fatalf("router.NewDestination: %v", err)
+	}
+	cleanup := func() {
+		_ = dest.Close()
+		_ = router.Close()
+		id.ReleaseSensitive()
+	}
+	return router, dest, cleanup
+}
+
+func TestNewIVNPHTTPClientValidation(t *testing.T) {
+	if _, err := NewIVNPHTTPClient(nil, "example.b32.ivnp"); err == nil {
+		t.Fatal("expected error for nil destination")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	partKey := [32]byte{1, 2, 3, 4}
+	_, dest, cleanup := newLoopbackVeilNode(t, ctx, 125, partKey, reserveLoopbackTCP(t))
+	defer cleanup()
+
+	invalidTargets := []string{
+		"",
+		"   ",
+		"has space.b32.ivnp",
+		"has\ttab.b32.ivnp",
+		"has\nnewline.b32.ivnp",
+		"has\x00nul.b32.ivnp",
+		":443",
+		"target.b32.ivnp:",
+		"target.b32.ivnp:abc",
+		"target.b32.ivnp:0",
+		"target.b32.ivnp:70000",
+		"a:b:c",
+	}
+	for _, bad := range invalidTargets {
+		if _, err := NewIVNPHTTPClient(dest, bad); err == nil {
+			t.Errorf("expected error for invalid target %q", bad)
+		}
+	}
+
+	for _, good := range []string{"example.b32.ivnp", "  example.b32.ivnp  ", "example.b32.ivnp:443", "example.b32.ivnp:8443"} {
+		cli, err := NewIVNPHTTPClient(dest, good)
+		if err != nil {
+			t.Errorf("NewIVNPHTTPClient(%q) unexpected error: %v", good, err)
+			continue
+		}
+		if cli.Timeout != 0 {
+			t.Errorf("NewIVNPHTTPClient(%q) Timeout=%v, want 0", good, cli.Timeout)
+		}
+	}
+}
+
+func TestControlServerServeIVNPGracefulShutdownAndSyncStream(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	sm, submitFn := newTestSM(t)
+	defer sm.Close()
+
+	ca := newTestReplicaCA(t, "veil-ops")
+	s := sign.Default()
+	repPub, repPriv, err := s.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("replica GenerateKey: %v", err)
+	}
+	nodePub, nodePriv, err := s.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("node GenerateKey: %v", err)
+	}
+	nodeID := bytes.Repeat([]byte{0x77}, 16)
+
+	seedBatch, err := (&v1alpha1.ControlCommandBatch{
+		Commands: []*v1alpha1.ControlCommand{
+			{
+				ClientRequestId: bytes.Repeat([]byte{1}, 16),
+				MeshId:          "veil-ops",
+				Body: &v1alpha1.ControlCommand_CreateMesh{
+					CreateMesh: &v1alpha1.CreateMeshCmd{
+						Profile:     &v1alpha1.MeshProfileSpec{Ipv4Cidr: "10.240.0.0/16"},
+						TrustBundle: ca.bundle,
+					},
+				},
+			},
+			{
+				ClientRequestId: bytes.Repeat([]byte{2}, 16),
+				MeshId:          "veil-ops",
+				Body: &v1alpha1.ControlCommand_EnrollNode{
+					EnrollNode: &v1alpha1.EnrollNodeCmd{
+						NodeId:              nodeID,
+						Hostname:            "veil-node-1",
+						IdentitySignSuiteId: uint32(s.ID()),
+						IdentityPubKey:      nodePub,
+						LeaseTtlSeconds:     3600,
+					},
+				},
+			},
+		},
+	}).MarshalVT()
+	if err != nil {
+		t.Fatalf("MarshalVT seed: %v", err)
+	}
+	if _, err := submitFn(ctx, statemachine.OpControlBatch, seedBatch); err != nil {
+		t.Fatalf("seed commit: %v", err)
+	}
+
+	ctrl, err := NewControlServer(Config{
+		StateMachine:       sm,
+		Submit:             submitFn,
+		ReplicaSignSuiteID: s.ID(),
+		ReplicaSignPrivKey: repPriv,
+	})
+	if err != nil {
+		t.Fatalf("NewControlServer: %v", err)
+	}
+	defer ctrl.CloseSessions()
+
+	if err := ctrl.ServeIVNP(ctx, nil); err == nil {
+		t.Fatal("expected ServeIVNP to reject nil destination")
+	}
+
+	partKey := [32]byte{9, 8, 7, 6, 5, 4, 3, 2, 1}
+	srvRouter, srvDest, stopSrv := newLoopbackVeilNode(t, ctx, 126, partKey, reserveLoopbackTCP(t))
+	defer stopSrv()
+
+	srvRI, err := srvRouter.ExportLocalRouterInfo("mesh")
+	if err != nil {
+		t.Fatalf("srvRouter.ExportLocalRouterInfo: %v", err)
+	}
+	cliRouter, cliDest, stopCli := newLoopbackVeilNode(t, ctx, 126, partKey, reserveLoopbackTCP(t), srvRI)
+	defer stopCli()
+
+	cliRI, err := cliRouter.ExportLocalRouterInfo("mesh")
+	if err != nil {
+		t.Fatalf("cliRouter.ExportLocalRouterInfo: %v", err)
+	}
+	if _, err := srvRouter.ImportRouterInfo(ctx, "mesh", cliRI); err != nil {
+		t.Fatalf("srvRouter.ImportRouterInfo: %v", err)
+	}
+	if _, err := cliRouter.ImportRouterInfo(ctx, "mesh", srvRI); err != nil {
+		t.Fatalf("cliRouter.ImportRouterInfo: %v", err)
+	}
+
+	serveCtx, serveCancel := context.WithCancel(ctx)
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- ctrl.ServeIVNP(serveCtx, srvDest)
+	}()
+
+	readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer readyCancel()
+	if err := srvDest.WaitReady(readyCtx); err != nil {
+		t.Fatalf("srvDest.WaitReady: %v", err)
+	}
+	if err := cliDest.WaitReady(readyCtx); err != nil {
+		t.Fatalf("cliDest.WaitReady: %v", err)
+	}
+
+	httpCli, err := NewIVNPHTTPClient(cliDest, srvDest.B32())
+	if err != nil {
+		t.Fatalf("NewIVNPHTTPClient: %v", err)
+	}
+
+	const baseURL = "http://ivmesh-control.internal"
+	codecOpt := connect.WithCodec(v1alpha1.VTProtoCodec{})
+	k := kem.Default()
+	eKP, err := k.GenerateKeySplit(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKeySplit: %v", err)
+	}
+	nonce := make([]byte, 32)
+	_, _ = rand.Read(nonce)
+	nodeCert := ca.signNodeCert(t, &v1alpha1.NodeCertBody{
+		MeshId:              "veil-ops",
+		NodeId:              nodeID,
+		IdentitySignSuiteId: uint32(s.ID()),
+		IdentityPubKey:      nodePub,
+		NotBeforeUnix:       time.Now().Add(-time.Minute).Unix(),
+		NotAfterUnix:        time.Now().Add(time.Hour).Unix(),
+		Serial:              1,
+	}, 0, 1)
+	cSig, err := s.Sign(rand.Reader, nodePriv, controlHandshakeClientSignBytes("veil-ops", nonce, eKP.PubClassical, eKP.PubPQ))
+	if err != nil {
+		t.Fatalf("client Sign: %v", err)
+	}
+
+	hsClient := connect.NewClient[v1alpha1.ControlHandshakeRequest, v1alpha1.ControlHandshakeResponse](
+		httpCli,
+		baseURL+v1alpha1.ProcedureControlAuthHandshake,
+		codecOpt,
+	)
+	hsResp, err := hsClient.CallUnary(ctx, connect.NewRequest(&v1alpha1.ControlHandshakeRequest{
+		ProtocolVersion:   v1alpha1.ProtocolVersion,
+		AuthMode:          v1alpha1.ControlAuthMode_CONTROL_AUTH_MODE_NODE,
+		MeshId:            "veil-ops",
+		KemSuiteId:        uint32(k.ID()),
+		OfferedAeads:      []uint32{uint32(v1alpha1.AEADSuiteAES256GCM)},
+		EphemPubClassical: eKP.PubClassical,
+		EphemPubPq:        eKP.PubPQ,
+		ClientNonce:       nonce,
+		NodeCert:          nodeCert,
+		ClientSignature:   cSig,
+	}))
+	if err != nil {
+		t.Fatalf("Veil Handshake failed: %v", err)
+	}
+	ssC, ssPQ, err := k.DecapsulateSplit(eKP.PrivClassical, eKP.PrivPQ, hsResp.Msg.CiphertextClassical, hsResp.Msg.CiphertextPq)
+	if err != nil {
+		t.Fatalf("DecapsulateSplit: %v", err)
+	}
+	var sid [controlcrypto.SessionIDSize]byte
+	copy(sid[:], hsResp.Msg.SessionId)
+	ms := deriveControlMasterSecret("veil-ops", sid, k.ID(), uint16(hsResp.Msg.SelectedAead), nonce, ssC, ssPQ)
+	if !s.Verify(repPub, controlHandshakeReplicaSignBytes("veil-ops", sid, nonce, hsResp.Msg.CiphertextClassical, hsResp.Msg.CiphertextPq), hsResp.Msg.ReplicaSignature) {
+		t.Fatal("replica signature verify failed over Veil")
+	}
+	sess, err := controlcrypto.NewSession(sid, uint16(hsResp.Msg.SelectedAead), ms, controlcrypto.AuthModeNode, false)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+
+	// Open SyncStream over Veil h2c and verify initial full resync MeshDelta.
+	streamClient := connect.NewClient[v1alpha1.EncryptedEnvelope, v1alpha1.EncryptedEnvelope](
+		httpCli,
+		baseURL+v1alpha1.ProcedureControlSyncStream,
+		codecOpt,
+	)
+	subReqBytes, err := (&v1alpha1.SyncStreamRequest{MeshId: "veil-ops", NodeId: nodeID}).MarshalVT()
+	if err != nil {
+		t.Fatalf("MarshalVT SyncStreamRequest: %v", err)
+	}
+	efSub, err := sess.SealC2S(v1alpha1.ProcedureControlSyncStream, subReqBytes)
+	if err != nil {
+		t.Fatalf("SealC2S: %v", err)
+	}
+	sc, err := sess.OpenStreamCipher(v1alpha1.ProcedureControlSyncStream, efSub.Seq)
+	if err != nil {
+		t.Fatalf("OpenStreamCipher: %v", err)
+	}
+	defer sc.Close()
+
+	streamCtx, streamCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer streamCancel()
+	stream, err := streamClient.CallServerStream(streamCtx, connect.NewRequest(&v1alpha1.EncryptedEnvelope{
+		SessionId:  efSub.SessionID[:],
+		Seq:        efSub.Seq,
+		Ciphertext: efSub.Ciphertext,
+	}))
+	if err != nil {
+		t.Fatalf("Veil CallServerStream: %v", err)
+	}
+	defer stream.Close()
+
+	if !stream.Receive() {
+		t.Fatalf("expected initial MeshDelta over Veil SyncStream, err=%v", stream.Err())
+	}
+	ptDelta, err := sc.Open(controlcrypto.EncryptedFrame{
+		SessionID:  sid,
+		Seq:        stream.Msg().Seq,
+		Ciphertext: stream.Msg().Ciphertext,
+	})
+	if err != nil {
+		t.Fatalf("sc.Open: %v", err)
+	}
+	var delta v1alpha1.MeshDelta
+	if err := delta.UnmarshalVT(ptDelta); err != nil || !delta.FullResync || len(delta.NodesAdded) != 1 {
+		t.Fatalf("unexpected Veil initial delta: err=%v full=%v nodes=%d", err, delta.FullResync, len(delta.NodesAdded))
+	}
+
+	// Cancel server context while SyncStream is still open and verify prompt graceful shutdown.
+	shutStart := time.Now()
+	serveCancel()
+	select {
+	case serr := <-serveErrCh:
+		if serr != nil {
+			t.Fatalf("ServeIVNP returned error on graceful shutdown: %v", serr)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("ServeIVNP did not shut down promptly on context cancellation")
+	}
+	if elapsed := time.Since(shutStart); elapsed > 3*time.Second {
+		t.Fatalf("ServeIVNP graceful shutdown took too long: %v", elapsed)
 	}
 }

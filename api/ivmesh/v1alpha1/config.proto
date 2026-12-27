@@ -95,6 +95,28 @@ message MeshProfileSpec {
   repeated BootstrapPeer bootstrap_relays = 18;
   DnsConfig dns = 19;
   SignedReplicaTrustBundle trust_bundle = 20;
+  VeilTransportSpec veil = 21;
+}
+
+// VeilTransportSpec configures Veil VTLS and VQUIC transport endpoints, SNI camouflage, and fallback behavior.
+message VeilTransportSpec {
+  string vtls_bind_addr = 1;
+  string vquic_bind_addr = 2;
+  string vtls_advertised_addr = 3;
+  string vquic_advertised_addr = 4;
+  repeated string vtls_snis = 5;
+  repeated string vquic_snis = 6;
+  string vtls_fallback_addr = 7;
+  string vquic_fallback_addr = 8;
+  bool disable_vquic = 9;
+  bool disable_vtls = 10;
+  bool disable_record_padding = 11;
+  bool disable_auto_pin = 12;
+  bool allow_mitm_bypass = 13;
+  string short_id = 14;
+  repeated string sni_classes = 15;
+  repeated string denied_providers = 16;
+  bool share_port = 17;
 }
 
 // BootstrapPeer describes a pinned IVNP relay or control replica seed.
@@ -148,6 +170,10 @@ message ControlServerSpec {
   uint32 kem_suite_id = 16;
   uint32 sign_suite_id = 17;
   repeated uint32 preferred_aeads = 18;
+  string ivnp_mesh_id = 19;
+  bytes ivnp_partition_secret = 20;
+  repeated BootstrapPeer ivnp_bootstrap_peers = 21;
+  VeilTransportSpec veil = 22;
 }
 
 // ReplicaPeerConfig identifies a peer replica in the VSR cluster.

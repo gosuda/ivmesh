@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
 	"gosuda.org/ivmesh/internal/crypto/aead"
 	"gosuda.org/ivmesh/internal/crypto/cert"
 	"gosuda.org/ivmesh/internal/crypto/envelope"
@@ -466,5 +467,186 @@ func TestRekeyCRLRevocationPreservationProvisionalAndWireSize(t *testing.T) {
 	gotResp, err := ReadCRLSyncResp(&crlBuf)
 	if err != nil || gotResp.CRL == nil || gotResp.CRL.CRLEpoch != 8 {
 		t.Fatalf("ReadCRLSyncResp: %+v err=%v", gotResp, err)
+	}
+}
+
+func TestPeerStreamFramePaddingAndBounds(t *testing.T) {
+	if envelope.SoftRekeyMax+StreamTimeout+envelope.RekeyOverlapTime >= envelope.HardRekeyTime {
+		t.Fatalf("rekey safety bound violated: %v + %v + %v >= %v",
+			envelope.SoftRekeyMax, StreamTimeout, envelope.RekeyOverlapTime, envelope.HardRekeyTime)
+	}
+
+	// 1. 64 identical RekeyInit frames produce >= 16 distinct wire lengths,
+	//    stay <= MaxFrameSize, zero-fill padding, and round-trip losslessly.
+	var snd, rcv [cert.NodeIDSize]byte
+	snd[0] = 0x10
+	rcv[0] = 0x20
+	var pskMeta [25]byte
+	pskMeta[0] = 1
+	var digest [32]byte
+	digest[0] = 0x55
+	var mac [64]byte
+	mac[0] = 0xaa
+
+	rk := RekeyInit{
+		SenderNodeID:          snd,
+		ReceiverNodeID:        rcv,
+		PrevLocalRxSessionID:  11,
+		PrevRemoteRxSessionID: 22,
+		RekeyEpoch:            3,
+		NewSessionIDI:         33,
+		EphemPubC:             bytes.Repeat([]byte{0x07}, 133),
+		EphemPubPQ:            bytes.Repeat([]byte{0x08}, 1568),
+		PSKMeta:               pskMeta,
+		CRLEpoch:              9,
+		CRLDigest:             digest,
+		MAC:                   mac,
+	}
+
+	lengths := make(map[int]struct{}, 64)
+	for i := 0; i < 64; i++ {
+		var wire bytes.Buffer
+		if err := marshalMsg(&wire, MsgRekeyInit, &rk); err != nil {
+			t.Fatalf("marshalMsg RekeyInit[%d]: %v", i, err)
+		}
+		rawWire := wire.Bytes()
+		if len(rawWire) < 5 || len(rawWire)-4 > MaxFrameSize {
+			t.Fatalf("RekeyInit[%d] frame size out of bounds: total=%d", i, len(rawWire))
+		}
+		lengths[len(rawWire)] = struct{}{}
+
+		// Verify raw protobuf Padding is zero-filled and bounded.
+		gotType, payload, err := ReadFrame(bytes.NewReader(rawWire))
+		if err != nil || gotType != MsgRekeyInit {
+			t.Fatalf("ReadFrame[%d]: type=0x%02x err=%v", i, gotType, err)
+		}
+		var pf v1alpha1.PeerStreamFrame
+		if err := pf.UnmarshalVT(payload); err != nil {
+			t.Fatalf("UnmarshalVT[%d]: %v", i, err)
+		}
+		if len(pf.Padding) > maxFramePadding {
+			t.Fatalf("RekeyInit[%d] padding len=%d > %d", i, len(pf.Padding), maxFramePadding)
+		}
+		for idx, b := range pf.Padding {
+			if b != 0 {
+				t.Fatalf("RekeyInit[%d] non-zero padding byte at %d: 0x%02x", i, idx, b)
+			}
+		}
+
+		// Verify lossless decode via unmarshalMsg.
+		var decoded RekeyInit
+		if err := unmarshalMsg(bytes.NewReader(rawWire), MsgRekeyInit, &decoded); err != nil {
+			t.Fatalf("unmarshalMsg[%d]: %v", i, err)
+		}
+		if decoded.SenderNodeID != rk.SenderNodeID || decoded.ReceiverNodeID != rk.ReceiverNodeID ||
+			decoded.RekeyEpoch != rk.RekeyEpoch || decoded.NewSessionIDI != rk.NewSessionIDI ||
+			decoded.MAC != rk.MAC || !bytes.Equal(decoded.EphemPubPQ, rk.EphemPubPQ) {
+			t.Fatalf("RekeyInit[%d] round-trip mismatch", i)
+		}
+	}
+	if len(lengths) < 16 {
+		t.Fatalf("expected >= 16 distinct RekeyInit wire lengths across 64 samples, got %d", len(lengths))
+	}
+
+	// 2. Exact near-MaxFrameSize boundary tests for avail in {0, 2, 3, 129, 130, 131, 258}.
+	boundaryCases := []struct {
+		avail      int
+		wantMaxPad int
+	}{
+		{0, 0},
+		{2, 0},
+		{3, 1},
+		{129, 127},
+		{130, 127},
+		{131, 128},
+		{258, 255},
+	}
+	for _, bc := range boundaryCases {
+		if got := maxPaddingForAvailable(bc.avail); got != bc.wantMaxPad {
+			t.Fatalf("maxPaddingForAvailable(%d)=%d, want %d", bc.avail, got, bc.wantMaxPad)
+		}
+
+		// Build a HandshakeCommit whose unpadded PeerStreamFrame.SizeVT() leaves exact bc.avail bytes.
+		probe := HandshakeCommit{ConfirmI: digest}
+		basePF, err := toProtoFrame(MsgHandshakeCommit, &probe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Target unpadded proto size = MaxFrameSize - 1 - bc.avail.
+		// Adjust Signature length iteratively so SizeVT() hits the exact target.
+		targetSize := MaxFrameSize - 1 - bc.avail
+		sigLen := targetSize - basePF.SizeVT() - 4
+		if sigLen < 0 {
+			sigLen = 0
+		}
+		var exactMsg HandshakeCommit
+		matched := false
+		for delta := -16; delta <= 16; delta++ {
+			candLen := sigLen + delta
+			if candLen < 0 {
+				continue
+			}
+			cand := HandshakeCommit{
+				Signature: make([]byte, candLen),
+				ConfirmI:  digest,
+			}
+			pf, err := toProtoFrame(MsgHandshakeCommit, &cand)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pf.SizeVT() == targetSize {
+				exactMsg = cand
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Fatalf("failed to construct exact boundary frame for avail=%d (target=%d)", bc.avail, targetSize)
+		}
+
+		for trial := 0; trial < 32; trial++ {
+			var buf bytes.Buffer
+			if err := marshalMsg(&buf, MsgHandshakeCommit, &exactMsg); err != nil {
+				t.Fatalf("avail=%d trial=%d marshalMsg failed: %v", bc.avail, trial, err)
+			}
+			frameLen := buf.Len() - 4
+			if frameLen > MaxFrameSize {
+				t.Fatalf("avail=%d trial=%d frameLen=%d exceeded MaxFrameSize=%d", bc.avail, trial, frameLen, MaxFrameSize)
+			}
+			var decoded HandshakeCommit
+			if err := unmarshalMsg(&buf, MsgHandshakeCommit, &decoded); err != nil {
+				t.Fatalf("avail=%d trial=%d unmarshalMsg failed: %v", bc.avail, trial, err)
+			}
+			if len(decoded.Signature) != len(exactMsg.Signature) || decoded.ConfirmI != exactMsg.ConfirmI {
+				t.Fatalf("avail=%d trial=%d round-trip mismatch", bc.avail, trial)
+			}
+		}
+	}
+
+	// 3. Oversized padding (> 255 bytes) must be rejected with ErrMalformedWireFrame.
+	for _, badPadLen := range []int{256, 1024} {
+		pf := &v1alpha1.PeerStreamFrame{
+			Payload: &v1alpha1.PeerStreamFrame_RekeyCommit{
+				RekeyCommit: &v1alpha1.RekeyCommit{
+					ConfirmI: append([]byte(nil), digest[:]...),
+				},
+			},
+			Padding: make([]byte, badPadLen),
+		}
+		rawPayload, err := pf.MarshalVT()
+		if err != nil {
+			t.Fatalf("MarshalVT(pad=%d): %v", badPadLen, err)
+		}
+		var rc RekeyCommit
+		if err := unmarshalPayload(MsgRekeyCommit, rawPayload, &rc); !errors.Is(err, ErrMalformedWireFrame) {
+			t.Fatalf("expected ErrMalformedWireFrame for padding=%d via unmarshalPayload, got %v", badPadLen, err)
+		}
+		var wire bytes.Buffer
+		if err := WriteFrame(&wire, MsgRekeyCommit, rawPayload); err != nil {
+			t.Fatalf("WriteFrame(pad=%d): %v", badPadLen, err)
+		}
+		if err := unmarshalMsg(&wire, MsgRekeyCommit, &rc); !errors.Is(err, ErrMalformedWireFrame) {
+			t.Fatalf("expected ErrMalformedWireFrame for padding=%d via unmarshalMsg, got %v", badPadLen, err)
+		}
 	}
 }

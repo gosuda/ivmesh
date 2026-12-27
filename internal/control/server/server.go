@@ -6,14 +6,18 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha512"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"connectrpc.com/connect"
 	"golang.org/x/net/http2"
@@ -195,21 +199,90 @@ func (s *ControlServer) Handler() http.Handler {
 // ServeIVNP serves the Node Control h2c ConnectRPC listener over an IVNP
 // destination on port 443 (distinct from peer handshake/data port 1).
 func (s *ControlServer) ServeIVNP(ctx context.Context, dest *ivnp.Destination) error {
+	if dest == nil {
+		return errors.New("server: ivnp destination is required")
+	}
 	ln, err := dest.ListenContext(ctx, "mesh", fmt.Sprintf(":%d", IVNPControlPort))
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return fmt.Errorf("server: ivnp listen port %d: %w", IVNPControlPort, err)
 	}
-	srv := &http.Server{Handler: s.Handler()}
+	srv := &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       0,
+		WriteTimeout:      0,
+		IdleTimeout:       120 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+	serveDone := make(chan struct{})
+	shutDone := make(chan struct{})
 	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-		_ = srv.Close()
+		defer close(shutDone)
+		select {
+		case <-ctx.Done():
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := srv.Shutdown(shutCtx); err != nil {
+				_ = srv.Close()
+			}
+			_ = ln.Close()
+		case <-serveDone:
+		}
 	}()
 	err = srv.Serve(ln)
+	close(serveDone)
+	<-shutDone
 	if errors.Is(err, http.ErrServerClosed) || ctx.Err() != nil {
 		return nil
 	}
 	return err
+}
+
+// NewIVNPHTTPClient constructs an HTTP/2 (h2c) client that dials targetB32
+// over dest on the "mesh" network. Callers should pass an http:// base URL
+// (for example "http://ivmesh-control.internal") because DialTLSContext dials
+// the validated IVNP destination directly over Veil.
+func NewIVNPHTTPClient(dest *ivnp.Destination, targetB32 string) (*http.Client, error) {
+	if dest == nil {
+		return nil, errors.New("server: ivnp destination is required")
+	}
+	target := strings.TrimSpace(targetB32)
+	if target == "" {
+		return nil, errors.New("server: ivnp target address is required")
+	}
+	for _, r := range target {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return nil, errors.New("server: ivnp target address contains invalid whitespace or control character")
+		}
+	}
+
+	var dialAddr string
+	if strings.Contains(target, ":") {
+		host, portStr, err := net.SplitHostPort(target)
+		if err != nil || host == "" || portStr == "" {
+			return nil, fmt.Errorf("server: invalid ivnp target address %q", targetB32)
+		}
+		portNum, err := strconv.Atoi(portStr)
+		if err != nil || portNum < 1 || portNum > 65535 {
+			return nil, fmt.Errorf("server: invalid ivnp target port %q", portStr)
+		}
+		dialAddr = net.JoinHostPort(host, portStr)
+	} else {
+		dialAddr = net.JoinHostPort(target, strconv.Itoa(int(IVNPControlPort)))
+	}
+
+	return &http.Client{
+		Timeout: 0,
+		Transport: &http2.Transport{
+			AllowHTTP: true,
+			DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
+				return dest.DialContext(ctx, "mesh", dialAddr)
+			},
+		},
+	}, nil
 }
 
 // --- ControlAuthService.Handshake ---

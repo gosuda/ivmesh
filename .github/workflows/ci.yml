@@ -79,7 +79,7 @@ jobs:
         run: go test -count=1 -v ./tests -run '^(TestHotPathAllocations|TestMobileMemoryCeilingAndGoroutineStability)$'
 
       - name: Run network, adversarial, and multi-process E2E tests
-        run: go test -race -count=1 -v ./tests -run 'TestNetVerify|TestSim|TestAdversarial|TestE2EMultiProcess|TestDesignQA|TestNo|TestMobileMemoryCeiling'
+        run: go test -race -count=1 -v ./tests -run 'TestNetVerify|TestSim|TestAdversarial|TestE2EMultiProcess|TestDesignQA|TestNo|TestMobileMemoryCeiling|TestDPI'
 
       - name: Run Linux kernel netns and TUN integration tests
         run: |

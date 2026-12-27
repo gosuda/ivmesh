@@ -597,6 +597,7 @@ type MeshProfileSpec struct {
 	BootstrapRelays         []*BootstrapPeer          `protobuf:"bytes,18,rep,name=bootstrap_relays,json=bootstrapRelays,proto3" json:"bootstrap_relays,omitempty"`
 	Dns                     *DnsConfig                `protobuf:"bytes,19,opt,name=dns,proto3" json:"dns,omitempty"`
 	TrustBundle             *SignedReplicaTrustBundle `protobuf:"bytes,20,opt,name=trust_bundle,json=trustBundle,proto3" json:"trust_bundle,omitempty"`
+	Veil                    *VeilTransportSpec        `protobuf:"bytes,21,opt,name=veil,proto3" json:"veil,omitempty"`
 	unknownFields           protoimpl.UnknownFields
 	sizeCache               protoimpl.SizeCache
 }
@@ -771,6 +772,186 @@ func (x *MeshProfileSpec) GetTrustBundle() *SignedReplicaTrustBundle {
 	return nil
 }
 
+func (x *MeshProfileSpec) GetVeil() *VeilTransportSpec {
+	if x != nil {
+		return x.Veil
+	}
+	return nil
+}
+
+// VeilTransportSpec configures Veil VTLS and VQUIC transport endpoints, SNI camouflage, and fallback behavior.
+type VeilTransportSpec struct {
+	state                protoimpl.MessageState `protogen:"open.v1"`
+	VtlsBindAddr         string                 `protobuf:"bytes,1,opt,name=vtls_bind_addr,json=vtlsBindAddr,proto3" json:"vtls_bind_addr,omitempty"`
+	VquicBindAddr        string                 `protobuf:"bytes,2,opt,name=vquic_bind_addr,json=vquicBindAddr,proto3" json:"vquic_bind_addr,omitempty"`
+	VtlsAdvertisedAddr   string                 `protobuf:"bytes,3,opt,name=vtls_advertised_addr,json=vtlsAdvertisedAddr,proto3" json:"vtls_advertised_addr,omitempty"`
+	VquicAdvertisedAddr  string                 `protobuf:"bytes,4,opt,name=vquic_advertised_addr,json=vquicAdvertisedAddr,proto3" json:"vquic_advertised_addr,omitempty"`
+	VtlsSnis             []string               `protobuf:"bytes,5,rep,name=vtls_snis,json=vtlsSnis,proto3" json:"vtls_snis,omitempty"`
+	VquicSnis            []string               `protobuf:"bytes,6,rep,name=vquic_snis,json=vquicSnis,proto3" json:"vquic_snis,omitempty"`
+	VtlsFallbackAddr     string                 `protobuf:"bytes,7,opt,name=vtls_fallback_addr,json=vtlsFallbackAddr,proto3" json:"vtls_fallback_addr,omitempty"`
+	VquicFallbackAddr    string                 `protobuf:"bytes,8,opt,name=vquic_fallback_addr,json=vquicFallbackAddr,proto3" json:"vquic_fallback_addr,omitempty"`
+	DisableVquic         bool                   `protobuf:"varint,9,opt,name=disable_vquic,json=disableVquic,proto3" json:"disable_vquic,omitempty"`
+	DisableVtls          bool                   `protobuf:"varint,10,opt,name=disable_vtls,json=disableVtls,proto3" json:"disable_vtls,omitempty"`
+	DisableRecordPadding bool                   `protobuf:"varint,11,opt,name=disable_record_padding,json=disableRecordPadding,proto3" json:"disable_record_padding,omitempty"`
+	DisableAutoPin       bool                   `protobuf:"varint,12,opt,name=disable_auto_pin,json=disableAutoPin,proto3" json:"disable_auto_pin,omitempty"`
+	AllowMitmBypass      bool                   `protobuf:"varint,13,opt,name=allow_mitm_bypass,json=allowMitmBypass,proto3" json:"allow_mitm_bypass,omitempty"`
+	ShortId              string                 `protobuf:"bytes,14,opt,name=short_id,json=shortId,proto3" json:"short_id,omitempty"`
+	SniClasses           []string               `protobuf:"bytes,15,rep,name=sni_classes,json=sniClasses,proto3" json:"sni_classes,omitempty"`
+	DeniedProviders      []string               `protobuf:"bytes,16,rep,name=denied_providers,json=deniedProviders,proto3" json:"denied_providers,omitempty"`
+	SharePort            bool                   `protobuf:"varint,17,opt,name=share_port,json=sharePort,proto3" json:"share_port,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
+}
+
+func (x *VeilTransportSpec) Reset() {
+	*x = VeilTransportSpec{}
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VeilTransportSpec) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VeilTransportSpec) ProtoMessage() {}
+
+func (x *VeilTransportSpec) ProtoReflect() protoreflect.Message {
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VeilTransportSpec.ProtoReflect.Descriptor instead.
+func (*VeilTransportSpec) Descriptor() ([]byte, []int) {
+	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *VeilTransportSpec) GetVtlsBindAddr() string {
+	if x != nil {
+		return x.VtlsBindAddr
+	}
+	return ""
+}
+
+func (x *VeilTransportSpec) GetVquicBindAddr() string {
+	if x != nil {
+		return x.VquicBindAddr
+	}
+	return ""
+}
+
+func (x *VeilTransportSpec) GetVtlsAdvertisedAddr() string {
+	if x != nil {
+		return x.VtlsAdvertisedAddr
+	}
+	return ""
+}
+
+func (x *VeilTransportSpec) GetVquicAdvertisedAddr() string {
+	if x != nil {
+		return x.VquicAdvertisedAddr
+	}
+	return ""
+}
+
+func (x *VeilTransportSpec) GetVtlsSnis() []string {
+	if x != nil {
+		return x.VtlsSnis
+	}
+	return nil
+}
+
+func (x *VeilTransportSpec) GetVquicSnis() []string {
+	if x != nil {
+		return x.VquicSnis
+	}
+	return nil
+}
+
+func (x *VeilTransportSpec) GetVtlsFallbackAddr() string {
+	if x != nil {
+		return x.VtlsFallbackAddr
+	}
+	return ""
+}
+
+func (x *VeilTransportSpec) GetVquicFallbackAddr() string {
+	if x != nil {
+		return x.VquicFallbackAddr
+	}
+	return ""
+}
+
+func (x *VeilTransportSpec) GetDisableVquic() bool {
+	if x != nil {
+		return x.DisableVquic
+	}
+	return false
+}
+
+func (x *VeilTransportSpec) GetDisableVtls() bool {
+	if x != nil {
+		return x.DisableVtls
+	}
+	return false
+}
+
+func (x *VeilTransportSpec) GetDisableRecordPadding() bool {
+	if x != nil {
+		return x.DisableRecordPadding
+	}
+	return false
+}
+
+func (x *VeilTransportSpec) GetDisableAutoPin() bool {
+	if x != nil {
+		return x.DisableAutoPin
+	}
+	return false
+}
+
+func (x *VeilTransportSpec) GetAllowMitmBypass() bool {
+	if x != nil {
+		return x.AllowMitmBypass
+	}
+	return false
+}
+
+func (x *VeilTransportSpec) GetShortId() string {
+	if x != nil {
+		return x.ShortId
+	}
+	return ""
+}
+
+func (x *VeilTransportSpec) GetSniClasses() []string {
+	if x != nil {
+		return x.SniClasses
+	}
+	return nil
+}
+
+func (x *VeilTransportSpec) GetDeniedProviders() []string {
+	if x != nil {
+		return x.DeniedProviders
+	}
+	return nil
+}
+
+func (x *VeilTransportSpec) GetSharePort() bool {
+	if x != nil {
+		return x.SharePort
+	}
+	return false
+}
+
 // BootstrapPeer describes a pinned IVNP relay or control replica seed.
 type BootstrapPeer struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
@@ -785,7 +966,7 @@ type BootstrapPeer struct {
 
 func (x *BootstrapPeer) Reset() {
 	*x = BootstrapPeer{}
-	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[6]
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -797,7 +978,7 @@ func (x *BootstrapPeer) String() string {
 func (*BootstrapPeer) ProtoMessage() {}
 
 func (x *BootstrapPeer) ProtoReflect() protoreflect.Message {
-	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[6]
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -810,7 +991,7 @@ func (x *BootstrapPeer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BootstrapPeer.ProtoReflect.Descriptor instead.
 func (*BootstrapPeer) Descriptor() ([]byte, []int) {
-	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{6}
+	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *BootstrapPeer) GetName() string {
@@ -861,7 +1042,7 @@ type DnsConfig struct {
 
 func (x *DnsConfig) Reset() {
 	*x = DnsConfig{}
-	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[7]
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -873,7 +1054,7 @@ func (x *DnsConfig) String() string {
 func (*DnsConfig) ProtoMessage() {}
 
 func (x *DnsConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[7]
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -886,7 +1067,7 @@ func (x *DnsConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DnsConfig.ProtoReflect.Descriptor instead.
 func (*DnsConfig) Descriptor() ([]byte, []int) {
-	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{7}
+	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *DnsConfig) GetDomainSuffix() string {
@@ -928,7 +1109,7 @@ type SplitDnsForwarder struct {
 
 func (x *SplitDnsForwarder) Reset() {
 	*x = SplitDnsForwarder{}
-	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[8]
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -940,7 +1121,7 @@ func (x *SplitDnsForwarder) String() string {
 func (*SplitDnsForwarder) ProtoMessage() {}
 
 func (x *SplitDnsForwarder) ProtoReflect() protoreflect.Message {
-	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[8]
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -953,7 +1134,7 @@ func (x *SplitDnsForwarder) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SplitDnsForwarder.ProtoReflect.Descriptor instead.
 func (*SplitDnsForwarder) Descriptor() ([]byte, []int) {
-	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{8}
+	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *SplitDnsForwarder) GetDomain() string {
@@ -983,7 +1164,7 @@ type ControlServerConfig struct {
 
 func (x *ControlServerConfig) Reset() {
 	*x = ControlServerConfig{}
-	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[9]
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -995,7 +1176,7 @@ func (x *ControlServerConfig) String() string {
 func (*ControlServerConfig) ProtoMessage() {}
 
 func (x *ControlServerConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[9]
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1008,7 +1189,7 @@ func (x *ControlServerConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControlServerConfig.ProtoReflect.Descriptor instead.
 func (*ControlServerConfig) Descriptor() ([]byte, []int) {
-	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{9}
+	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ControlServerConfig) GetApiVersion() string {
@@ -1041,32 +1222,36 @@ func (x *ControlServerConfig) GetSpec() *ControlServerSpec {
 
 // ControlServerSpec defines VSR topology, listeners, crypto suites, OIDC, and audit sinks.
 type ControlServerSpec struct {
-	state              protoimpl.MessageState `protogen:"open.v1"`
-	ClusterId          uint64                 `protobuf:"varint,1,opt,name=cluster_id,json=clusterId,proto3" json:"cluster_id,omitempty"`
-	ReplicaIndex       uint32                 `protobuf:"varint,2,opt,name=replica_index,json=replicaIndex,proto3" json:"replica_index,omitempty"`
-	ReplicaId          []byte                 `protobuf:"bytes,3,opt,name=replica_id,json=replicaId,proto3" json:"replica_id,omitempty"`
-	IsStandby          bool                   `protobuf:"varint,4,opt,name=is_standby,json=isStandby,proto3" json:"is_standby,omitempty"`
-	DataDir            string                 `protobuf:"bytes,5,opt,name=data_dir,json=dataDir,proto3" json:"data_dir,omitempty"`
-	VsrFilePath        string                 `protobuf:"bytes,6,opt,name=vsr_file_path,json=vsrFilePath,proto3" json:"vsr_file_path,omitempty"`
-	NodeRpcListenAddr  string                 `protobuf:"bytes,7,opt,name=node_rpc_listen_addr,json=nodeRpcListenAddr,proto3" json:"node_rpc_listen_addr,omitempty"`
-	AdminUiListenAddr  string                 `protobuf:"bytes,8,opt,name=admin_ui_listen_addr,json=adminUiListenAddr,proto3" json:"admin_ui_listen_addr,omitempty"`
-	VsrBusListenAddr   string                 `protobuf:"bytes,9,opt,name=vsr_bus_listen_addr,json=vsrBusListenAddr,proto3" json:"vsr_bus_listen_addr,omitempty"`
-	EnableIvnpListener bool                   `protobuf:"varint,10,opt,name=enable_ivnp_listener,json=enableIvnpListener,proto3" json:"enable_ivnp_listener,omitempty"`
-	IvnpNetId          uint32                 `protobuf:"varint,11,opt,name=ivnp_net_id,json=ivnpNetId,proto3" json:"ivnp_net_id,omitempty"`
-	Replicas           []*ReplicaPeerConfig   `protobuf:"bytes,12,rep,name=replicas,proto3" json:"replicas,omitempty"`
-	Vsr                *VsrTuningConfig       `protobuf:"bytes,13,opt,name=vsr,proto3" json:"vsr,omitempty"`
-	Audit              *AuditSinkConfig       `protobuf:"bytes,14,opt,name=audit,proto3" json:"audit,omitempty"`
-	Oidc               *OidcConfig            `protobuf:"bytes,15,opt,name=oidc,proto3" json:"oidc,omitempty"`
-	KemSuiteId         uint32                 `protobuf:"varint,16,opt,name=kem_suite_id,json=kemSuiteId,proto3" json:"kem_suite_id,omitempty"`
-	SignSuiteId        uint32                 `protobuf:"varint,17,opt,name=sign_suite_id,json=signSuiteId,proto3" json:"sign_suite_id,omitempty"`
-	PreferredAeads     []uint32               `protobuf:"varint,18,rep,packed,name=preferred_aeads,json=preferredAeads,proto3" json:"preferred_aeads,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	ClusterId           uint64                 `protobuf:"varint,1,opt,name=cluster_id,json=clusterId,proto3" json:"cluster_id,omitempty"`
+	ReplicaIndex        uint32                 `protobuf:"varint,2,opt,name=replica_index,json=replicaIndex,proto3" json:"replica_index,omitempty"`
+	ReplicaId           []byte                 `protobuf:"bytes,3,opt,name=replica_id,json=replicaId,proto3" json:"replica_id,omitempty"`
+	IsStandby           bool                   `protobuf:"varint,4,opt,name=is_standby,json=isStandby,proto3" json:"is_standby,omitempty"`
+	DataDir             string                 `protobuf:"bytes,5,opt,name=data_dir,json=dataDir,proto3" json:"data_dir,omitempty"`
+	VsrFilePath         string                 `protobuf:"bytes,6,opt,name=vsr_file_path,json=vsrFilePath,proto3" json:"vsr_file_path,omitempty"`
+	NodeRpcListenAddr   string                 `protobuf:"bytes,7,opt,name=node_rpc_listen_addr,json=nodeRpcListenAddr,proto3" json:"node_rpc_listen_addr,omitempty"`
+	AdminUiListenAddr   string                 `protobuf:"bytes,8,opt,name=admin_ui_listen_addr,json=adminUiListenAddr,proto3" json:"admin_ui_listen_addr,omitempty"`
+	VsrBusListenAddr    string                 `protobuf:"bytes,9,opt,name=vsr_bus_listen_addr,json=vsrBusListenAddr,proto3" json:"vsr_bus_listen_addr,omitempty"`
+	EnableIvnpListener  bool                   `protobuf:"varint,10,opt,name=enable_ivnp_listener,json=enableIvnpListener,proto3" json:"enable_ivnp_listener,omitempty"`
+	IvnpNetId           uint32                 `protobuf:"varint,11,opt,name=ivnp_net_id,json=ivnpNetId,proto3" json:"ivnp_net_id,omitempty"`
+	Replicas            []*ReplicaPeerConfig   `protobuf:"bytes,12,rep,name=replicas,proto3" json:"replicas,omitempty"`
+	Vsr                 *VsrTuningConfig       `protobuf:"bytes,13,opt,name=vsr,proto3" json:"vsr,omitempty"`
+	Audit               *AuditSinkConfig       `protobuf:"bytes,14,opt,name=audit,proto3" json:"audit,omitempty"`
+	Oidc                *OidcConfig            `protobuf:"bytes,15,opt,name=oidc,proto3" json:"oidc,omitempty"`
+	KemSuiteId          uint32                 `protobuf:"varint,16,opt,name=kem_suite_id,json=kemSuiteId,proto3" json:"kem_suite_id,omitempty"`
+	SignSuiteId         uint32                 `protobuf:"varint,17,opt,name=sign_suite_id,json=signSuiteId,proto3" json:"sign_suite_id,omitempty"`
+	PreferredAeads      []uint32               `protobuf:"varint,18,rep,packed,name=preferred_aeads,json=preferredAeads,proto3" json:"preferred_aeads,omitempty"`
+	IvnpMeshId          string                 `protobuf:"bytes,19,opt,name=ivnp_mesh_id,json=ivnpMeshId,proto3" json:"ivnp_mesh_id,omitempty"`
+	IvnpPartitionSecret []byte                 `protobuf:"bytes,20,opt,name=ivnp_partition_secret,json=ivnpPartitionSecret,proto3" json:"ivnp_partition_secret,omitempty"`
+	IvnpBootstrapPeers  []*BootstrapPeer       `protobuf:"bytes,21,rep,name=ivnp_bootstrap_peers,json=ivnpBootstrapPeers,proto3" json:"ivnp_bootstrap_peers,omitempty"`
+	Veil                *VeilTransportSpec     `protobuf:"bytes,22,opt,name=veil,proto3" json:"veil,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *ControlServerSpec) Reset() {
 	*x = ControlServerSpec{}
-	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[10]
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1078,7 +1263,7 @@ func (x *ControlServerSpec) String() string {
 func (*ControlServerSpec) ProtoMessage() {}
 
 func (x *ControlServerSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[10]
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1091,7 +1276,7 @@ func (x *ControlServerSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControlServerSpec.ProtoReflect.Descriptor instead.
 func (*ControlServerSpec) Descriptor() ([]byte, []int) {
-	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{10}
+	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *ControlServerSpec) GetClusterId() uint64 {
@@ -1220,6 +1405,34 @@ func (x *ControlServerSpec) GetPreferredAeads() []uint32 {
 	return nil
 }
 
+func (x *ControlServerSpec) GetIvnpMeshId() string {
+	if x != nil {
+		return x.IvnpMeshId
+	}
+	return ""
+}
+
+func (x *ControlServerSpec) GetIvnpPartitionSecret() []byte {
+	if x != nil {
+		return x.IvnpPartitionSecret
+	}
+	return nil
+}
+
+func (x *ControlServerSpec) GetIvnpBootstrapPeers() []*BootstrapPeer {
+	if x != nil {
+		return x.IvnpBootstrapPeers
+	}
+	return nil
+}
+
+func (x *ControlServerSpec) GetVeil() *VeilTransportSpec {
+	if x != nil {
+		return x.Veil
+	}
+	return nil
+}
+
 // ReplicaPeerConfig identifies a peer replica in the VSR cluster.
 type ReplicaPeerConfig struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1236,7 +1449,7 @@ type ReplicaPeerConfig struct {
 
 func (x *ReplicaPeerConfig) Reset() {
 	*x = ReplicaPeerConfig{}
-	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[11]
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1248,7 +1461,7 @@ func (x *ReplicaPeerConfig) String() string {
 func (*ReplicaPeerConfig) ProtoMessage() {}
 
 func (x *ReplicaPeerConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[11]
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1261,7 +1474,7 @@ func (x *ReplicaPeerConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicaPeerConfig.ProtoReflect.Descriptor instead.
 func (*ReplicaPeerConfig) Descriptor() ([]byte, []int) {
-	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{11}
+	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ReplicaPeerConfig) GetReplicaIndex() uint32 {
@@ -1336,7 +1549,7 @@ type VsrTuningConfig struct {
 
 func (x *VsrTuningConfig) Reset() {
 	*x = VsrTuningConfig{}
-	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[12]
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1348,7 +1561,7 @@ func (x *VsrTuningConfig) String() string {
 func (*VsrTuningConfig) ProtoMessage() {}
 
 func (x *VsrTuningConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[12]
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1361,7 +1574,7 @@ func (x *VsrTuningConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VsrTuningConfig.ProtoReflect.Descriptor instead.
 func (*VsrTuningConfig) Descriptor() ([]byte, []int) {
-	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{12}
+	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *VsrTuningConfig) GetActiveCount() uint32 {
@@ -1474,7 +1687,7 @@ type AuditSinkConfig struct {
 
 func (x *AuditSinkConfig) Reset() {
 	*x = AuditSinkConfig{}
-	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[13]
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1486,7 +1699,7 @@ func (x *AuditSinkConfig) String() string {
 func (*AuditSinkConfig) ProtoMessage() {}
 
 func (x *AuditSinkConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[13]
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1499,7 +1712,7 @@ func (x *AuditSinkConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AuditSinkConfig.ProtoReflect.Descriptor instead.
 func (*AuditSinkConfig) Descriptor() ([]byte, []int) {
-	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{13}
+	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *AuditSinkConfig) GetMode() string {
@@ -1536,7 +1749,7 @@ type OidcConfig struct {
 
 func (x *OidcConfig) Reset() {
 	*x = OidcConfig{}
-	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[14]
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1548,7 +1761,7 @@ func (x *OidcConfig) String() string {
 func (*OidcConfig) ProtoMessage() {}
 
 func (x *OidcConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[14]
+	mi := &file_ivmesh_v1alpha1_config_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1561,7 +1774,7 @@ func (x *OidcConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OidcConfig.ProtoReflect.Descriptor instead.
 func (*OidcConfig) Descriptor() ([]byte, []int) {
-	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{14}
+	return file_ivmesh_v1alpha1_config_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *OidcConfig) GetIssuerUrl() string {
@@ -1654,7 +1867,7 @@ const file_ivmesh_v1alpha1_config_proto_rawDesc = "" +
 	"apiVersion\x12\x12\n" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x127\n" +
 	"\bmetadata\x18\x03 \x01(\v2\x1b.ivmesh.v1alpha1.ObjectMetaR\bmetadata\x124\n" +
-	"\x04spec\x18\x04 \x01(\v2 .ivmesh.v1alpha1.MeshProfileSpecR\x04spec\"\xf3\x06\n" +
+	"\x04spec\x18\x04 \x01(\v2 .ivmesh.v1alpha1.MeshProfileSpecR\x04spec\"\xab\a\n" +
 	"\x0fMeshProfileSpec\x12\x17\n" +
 	"\amesh_id\x18\x01 \x01(\tR\x06meshId\x12\x1e\n" +
 	"\vivnp_net_id\x18\x02 \x01(\rR\tivnpNetId\x12)\n" +
@@ -1677,7 +1890,30 @@ const file_ivmesh_v1alpha1_config_proto_rawDesc = "" +
 	"\x11control_endpoints\x18\x11 \x03(\tR\x10controlEndpoints\x12I\n" +
 	"\x10bootstrap_relays\x18\x12 \x03(\v2\x1e.ivmesh.v1alpha1.BootstrapPeerR\x0fbootstrapRelays\x12,\n" +
 	"\x03dns\x18\x13 \x01(\v2\x1a.ivmesh.v1alpha1.DnsConfigR\x03dns\x12L\n" +
-	"\ftrust_bundle\x18\x14 \x01(\v2).ivmesh.v1alpha1.SignedReplicaTrustBundleR\vtrustBundle\"\xc9\x01\n" +
+	"\ftrust_bundle\x18\x14 \x01(\v2).ivmesh.v1alpha1.SignedReplicaTrustBundleR\vtrustBundle\x126\n" +
+	"\x04veil\x18\x15 \x01(\v2\".ivmesh.v1alpha1.VeilTransportSpecR\x04veil\"\xbb\x05\n" +
+	"\x11VeilTransportSpec\x12$\n" +
+	"\x0evtls_bind_addr\x18\x01 \x01(\tR\fvtlsBindAddr\x12&\n" +
+	"\x0fvquic_bind_addr\x18\x02 \x01(\tR\rvquicBindAddr\x120\n" +
+	"\x14vtls_advertised_addr\x18\x03 \x01(\tR\x12vtlsAdvertisedAddr\x122\n" +
+	"\x15vquic_advertised_addr\x18\x04 \x01(\tR\x13vquicAdvertisedAddr\x12\x1b\n" +
+	"\tvtls_snis\x18\x05 \x03(\tR\bvtlsSnis\x12\x1d\n" +
+	"\n" +
+	"vquic_snis\x18\x06 \x03(\tR\tvquicSnis\x12,\n" +
+	"\x12vtls_fallback_addr\x18\a \x01(\tR\x10vtlsFallbackAddr\x12.\n" +
+	"\x13vquic_fallback_addr\x18\b \x01(\tR\x11vquicFallbackAddr\x12#\n" +
+	"\rdisable_vquic\x18\t \x01(\bR\fdisableVquic\x12!\n" +
+	"\fdisable_vtls\x18\n" +
+	" \x01(\bR\vdisableVtls\x124\n" +
+	"\x16disable_record_padding\x18\v \x01(\bR\x14disableRecordPadding\x12(\n" +
+	"\x10disable_auto_pin\x18\f \x01(\bR\x0edisableAutoPin\x12*\n" +
+	"\x11allow_mitm_bypass\x18\r \x01(\bR\x0fallowMitmBypass\x12\x19\n" +
+	"\bshort_id\x18\x0e \x01(\tR\ashortId\x12\x1f\n" +
+	"\vsni_classes\x18\x0f \x03(\tR\n" +
+	"sniClasses\x12)\n" +
+	"\x10denied_providers\x18\x10 \x03(\tR\x0fdeniedProviders\x12\x1d\n" +
+	"\n" +
+	"share_port\x18\x11 \x01(\bR\tsharePort\"\xc9\x01\n" +
 	"\rBootstrapPeer\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12(\n" +
 	"\x10ivnp_router_hash\x18\x02 \x01(\fR\x0eivnpRouterHash\x12\"\n" +
@@ -1697,7 +1933,7 @@ const file_ivmesh_v1alpha1_config_proto_rawDesc = "" +
 	"apiVersion\x12\x12\n" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x127\n" +
 	"\bmetadata\x18\x03 \x01(\v2\x1b.ivmesh.v1alpha1.ObjectMetaR\bmetadata\x126\n" +
-	"\x04spec\x18\x04 \x01(\v2\".ivmesh.v1alpha1.ControlServerSpecR\x04spec\"\x83\x06\n" +
+	"\x04spec\x18\x04 \x01(\v2\".ivmesh.v1alpha1.ControlServerSpecR\x04spec\"\xe3\a\n" +
 	"\x11ControlServerSpec\x12\x1d\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\x04R\tclusterId\x12#\n" +
@@ -1721,7 +1957,12 @@ const file_ivmesh_v1alpha1_config_proto_rawDesc = "" +
 	"\fkem_suite_id\x18\x10 \x01(\rR\n" +
 	"kemSuiteId\x12\"\n" +
 	"\rsign_suite_id\x18\x11 \x01(\rR\vsignSuiteId\x12'\n" +
-	"\x0fpreferred_aeads\x18\x12 \x03(\rR\x0epreferredAeads\"\xfd\x01\n" +
+	"\x0fpreferred_aeads\x18\x12 \x03(\rR\x0epreferredAeads\x12 \n" +
+	"\fivnp_mesh_id\x18\x13 \x01(\tR\n" +
+	"ivnpMeshId\x122\n" +
+	"\x15ivnp_partition_secret\x18\x14 \x01(\fR\x13ivnpPartitionSecret\x12P\n" +
+	"\x14ivnp_bootstrap_peers\x18\x15 \x03(\v2\x1e.ivmesh.v1alpha1.BootstrapPeerR\x12ivnpBootstrapPeers\x126\n" +
+	"\x04veil\x18\x16 \x01(\v2\".ivmesh.v1alpha1.VeilTransportSpecR\x04veil\"\xfd\x01\n" +
 	"\x11ReplicaPeerConfig\x12#\n" +
 	"\rreplica_index\x18\x01 \x01(\rR\freplicaIndex\x12\x1d\n" +
 	"\n" +
@@ -1778,7 +2019,7 @@ func file_ivmesh_v1alpha1_config_proto_rawDescGZIP() []byte {
 	return file_ivmesh_v1alpha1_config_proto_rawDescData
 }
 
-var file_ivmesh_v1alpha1_config_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
+var file_ivmesh_v1alpha1_config_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_ivmesh_v1alpha1_config_proto_goTypes = []any{
 	(*NodeConfig)(nil),               // 0: ivmesh.v1alpha1.NodeConfig
 	(*NodeConfigSpec)(nil),           // 1: ivmesh.v1alpha1.NodeConfigSpec
@@ -1786,41 +2027,45 @@ var file_ivmesh_v1alpha1_config_proto_goTypes = []any{
 	(*InteropBridgeConfig)(nil),      // 3: ivmesh.v1alpha1.InteropBridgeConfig
 	(*MeshProfile)(nil),              // 4: ivmesh.v1alpha1.MeshProfile
 	(*MeshProfileSpec)(nil),          // 5: ivmesh.v1alpha1.MeshProfileSpec
-	(*BootstrapPeer)(nil),            // 6: ivmesh.v1alpha1.BootstrapPeer
-	(*DnsConfig)(nil),                // 7: ivmesh.v1alpha1.DnsConfig
-	(*SplitDnsForwarder)(nil),        // 8: ivmesh.v1alpha1.SplitDnsForwarder
-	(*ControlServerConfig)(nil),      // 9: ivmesh.v1alpha1.ControlServerConfig
-	(*ControlServerSpec)(nil),        // 10: ivmesh.v1alpha1.ControlServerSpec
-	(*ReplicaPeerConfig)(nil),        // 11: ivmesh.v1alpha1.ReplicaPeerConfig
-	(*VsrTuningConfig)(nil),          // 12: ivmesh.v1alpha1.VsrTuningConfig
-	(*AuditSinkConfig)(nil),          // 13: ivmesh.v1alpha1.AuditSinkConfig
-	(*OidcConfig)(nil),               // 14: ivmesh.v1alpha1.OidcConfig
-	(*ObjectMeta)(nil),               // 15: ivmesh.v1alpha1.ObjectMeta
-	(*SignedReplicaTrustBundle)(nil), // 16: ivmesh.v1alpha1.SignedReplicaTrustBundle
+	(*VeilTransportSpec)(nil),        // 6: ivmesh.v1alpha1.VeilTransportSpec
+	(*BootstrapPeer)(nil),            // 7: ivmesh.v1alpha1.BootstrapPeer
+	(*DnsConfig)(nil),                // 8: ivmesh.v1alpha1.DnsConfig
+	(*SplitDnsForwarder)(nil),        // 9: ivmesh.v1alpha1.SplitDnsForwarder
+	(*ControlServerConfig)(nil),      // 10: ivmesh.v1alpha1.ControlServerConfig
+	(*ControlServerSpec)(nil),        // 11: ivmesh.v1alpha1.ControlServerSpec
+	(*ReplicaPeerConfig)(nil),        // 12: ivmesh.v1alpha1.ReplicaPeerConfig
+	(*VsrTuningConfig)(nil),          // 13: ivmesh.v1alpha1.VsrTuningConfig
+	(*AuditSinkConfig)(nil),          // 14: ivmesh.v1alpha1.AuditSinkConfig
+	(*OidcConfig)(nil),               // 15: ivmesh.v1alpha1.OidcConfig
+	(*ObjectMeta)(nil),               // 16: ivmesh.v1alpha1.ObjectMeta
+	(*SignedReplicaTrustBundle)(nil), // 17: ivmesh.v1alpha1.SignedReplicaTrustBundle
 }
 var file_ivmesh_v1alpha1_config_proto_depIdxs = []int32{
-	15, // 0: ivmesh.v1alpha1.NodeConfig.metadata:type_name -> ivmesh.v1alpha1.ObjectMeta
+	16, // 0: ivmesh.v1alpha1.NodeConfig.metadata:type_name -> ivmesh.v1alpha1.ObjectMeta
 	1,  // 1: ivmesh.v1alpha1.NodeConfig.spec:type_name -> ivmesh.v1alpha1.NodeConfigSpec
 	2,  // 2: ivmesh.v1alpha1.NodeConfigSpec.meshes:type_name -> ivmesh.v1alpha1.MeshMount
 	3,  // 3: ivmesh.v1alpha1.NodeConfigSpec.interop_bridges:type_name -> ivmesh.v1alpha1.InteropBridgeConfig
 	5,  // 4: ivmesh.v1alpha1.MeshMount.inline_profile:type_name -> ivmesh.v1alpha1.MeshProfileSpec
-	15, // 5: ivmesh.v1alpha1.MeshProfile.metadata:type_name -> ivmesh.v1alpha1.ObjectMeta
+	16, // 5: ivmesh.v1alpha1.MeshProfile.metadata:type_name -> ivmesh.v1alpha1.ObjectMeta
 	5,  // 6: ivmesh.v1alpha1.MeshProfile.spec:type_name -> ivmesh.v1alpha1.MeshProfileSpec
-	6,  // 7: ivmesh.v1alpha1.MeshProfileSpec.bootstrap_relays:type_name -> ivmesh.v1alpha1.BootstrapPeer
-	7,  // 8: ivmesh.v1alpha1.MeshProfileSpec.dns:type_name -> ivmesh.v1alpha1.DnsConfig
-	16, // 9: ivmesh.v1alpha1.MeshProfileSpec.trust_bundle:type_name -> ivmesh.v1alpha1.SignedReplicaTrustBundle
-	8,  // 10: ivmesh.v1alpha1.DnsConfig.split_forwarders:type_name -> ivmesh.v1alpha1.SplitDnsForwarder
-	15, // 11: ivmesh.v1alpha1.ControlServerConfig.metadata:type_name -> ivmesh.v1alpha1.ObjectMeta
-	10, // 12: ivmesh.v1alpha1.ControlServerConfig.spec:type_name -> ivmesh.v1alpha1.ControlServerSpec
-	11, // 13: ivmesh.v1alpha1.ControlServerSpec.replicas:type_name -> ivmesh.v1alpha1.ReplicaPeerConfig
-	12, // 14: ivmesh.v1alpha1.ControlServerSpec.vsr:type_name -> ivmesh.v1alpha1.VsrTuningConfig
-	13, // 15: ivmesh.v1alpha1.ControlServerSpec.audit:type_name -> ivmesh.v1alpha1.AuditSinkConfig
-	14, // 16: ivmesh.v1alpha1.ControlServerSpec.oidc:type_name -> ivmesh.v1alpha1.OidcConfig
-	17, // [17:17] is the sub-list for method output_type
-	17, // [17:17] is the sub-list for method input_type
-	17, // [17:17] is the sub-list for extension type_name
-	17, // [17:17] is the sub-list for extension extendee
-	0,  // [0:17] is the sub-list for field type_name
+	7,  // 7: ivmesh.v1alpha1.MeshProfileSpec.bootstrap_relays:type_name -> ivmesh.v1alpha1.BootstrapPeer
+	8,  // 8: ivmesh.v1alpha1.MeshProfileSpec.dns:type_name -> ivmesh.v1alpha1.DnsConfig
+	17, // 9: ivmesh.v1alpha1.MeshProfileSpec.trust_bundle:type_name -> ivmesh.v1alpha1.SignedReplicaTrustBundle
+	6,  // 10: ivmesh.v1alpha1.MeshProfileSpec.veil:type_name -> ivmesh.v1alpha1.VeilTransportSpec
+	9,  // 11: ivmesh.v1alpha1.DnsConfig.split_forwarders:type_name -> ivmesh.v1alpha1.SplitDnsForwarder
+	16, // 12: ivmesh.v1alpha1.ControlServerConfig.metadata:type_name -> ivmesh.v1alpha1.ObjectMeta
+	11, // 13: ivmesh.v1alpha1.ControlServerConfig.spec:type_name -> ivmesh.v1alpha1.ControlServerSpec
+	12, // 14: ivmesh.v1alpha1.ControlServerSpec.replicas:type_name -> ivmesh.v1alpha1.ReplicaPeerConfig
+	13, // 15: ivmesh.v1alpha1.ControlServerSpec.vsr:type_name -> ivmesh.v1alpha1.VsrTuningConfig
+	14, // 16: ivmesh.v1alpha1.ControlServerSpec.audit:type_name -> ivmesh.v1alpha1.AuditSinkConfig
+	15, // 17: ivmesh.v1alpha1.ControlServerSpec.oidc:type_name -> ivmesh.v1alpha1.OidcConfig
+	7,  // 18: ivmesh.v1alpha1.ControlServerSpec.ivnp_bootstrap_peers:type_name -> ivmesh.v1alpha1.BootstrapPeer
+	6,  // 19: ivmesh.v1alpha1.ControlServerSpec.veil:type_name -> ivmesh.v1alpha1.VeilTransportSpec
+	20, // [20:20] is the sub-list for method output_type
+	20, // [20:20] is the sub-list for method input_type
+	20, // [20:20] is the sub-list for extension type_name
+	20, // [20:20] is the sub-list for extension extendee
+	0,  // [0:20] is the sub-list for field type_name
 }
 
 func init() { file_ivmesh_v1alpha1_config_proto_init() }
@@ -1836,7 +2081,7 @@ func file_ivmesh_v1alpha1_config_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_ivmesh_v1alpha1_config_proto_rawDesc), len(file_ivmesh_v1alpha1_config_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   15,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

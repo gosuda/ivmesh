@@ -1,14 +1,48 @@
 package config
 
 import (
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
 	"strings"
 
+	"gosuda.org/ivnp/veil"
+
 	v1alpha1 "gosuda.org/ivmesh/api/ivmesh/v1alpha1"
 )
+
+var (
+	cgnatPrefix       = netip.MustParsePrefix("100.64.0.0/10")
+	thisNetworkPrefix = netip.MustParsePrefix("0.0.0.0/8")
+
+	validVeilDeniedProviders = map[string]veil.SNIProviderMask{
+		"apple":      veil.SNIProviderApple,
+		"microsoft":  veil.SNIProviderMicrosoft,
+		"google":     veil.SNIProviderGoogle,
+		"cloudflare": veil.SNIProviderCloudflare,
+		"fastly":     veil.SNIProviderFastly,
+		"aws-vendor": veil.SNIProviderAWSVendor,
+		"oss":        veil.SNIProviderOSS,
+	}
+)
+
+// EffectiveDisableVQUIC returns true when VQUIC is disabled on the profile or its Veil spec.
+func EffectiveDisableVQUIC(spec *v1alpha1.MeshProfileSpec) bool {
+	if spec == nil {
+		return false
+	}
+	return spec.DisableVquic || (spec.Veil != nil && spec.Veil.DisableVquic)
+}
+
+// EffectiveDisableRecordPadding returns true when record padding is disabled on the profile or its Veil spec.
+func EffectiveDisableRecordPadding(spec *v1alpha1.MeshProfileSpec) bool {
+	if spec == nil {
+		return false
+	}
+	return spec.DisableRecordPadding || (spec.Veil != nil && spec.Veil.DisableRecordPadding)
+}
 
 func validateHeader(apiVersion, kind, expectedKind string) error {
 	if apiVersion != v1alpha1.APIVersion {
@@ -238,6 +272,17 @@ func ValidateMeshProfileSpec(spec *v1alpha1.MeshProfileSpec) error {
 		}
 	}
 
+	effectiveDisableVQUIC := EffectiveDisableVQUIC(spec)
+	effectiveDisableVTLS := spec.Veil != nil && spec.Veil.DisableVtls
+	if effectiveDisableVQUIC && effectiveDisableVTLS {
+		return fmt.Errorf("config: cannot disable both VQUIC and VTLS transports")
+	}
+	if spec.Veil != nil {
+		if err := validateVeilTransportSpec("veil", spec.Veil, true); err != nil {
+			return err
+		}
+	}
+
 	if spec.StrictCamouflage {
 		if spec.Ipv6Enabled {
 			return fmt.Errorf("config: strictCamouflage requires ipv6Enabled=false (IPv4-only)")
@@ -250,7 +295,7 @@ func ValidateMeshProfileSpec(spec *v1alpha1.MeshProfileSpec) error {
 		}
 	} else {
 		if spec.MtuOverride != 0 {
-			if !spec.DisableVquic {
+			if !effectiveDisableVQUIC {
 				return fmt.Errorf("config: mtuOverride requires disableVquic=true (VTLS-only private mesh)")
 			}
 			if spec.MtuOverride < v1alpha1.DefaultTUNMTU || spec.MtuOverride > v1alpha1.MaxMTUOverride {
@@ -259,7 +304,7 @@ func ValidateMeshProfileSpec(spec *v1alpha1.MeshProfileSpec) error {
 		}
 		if spec.TunMtu != 0 {
 			maxMTU := v1alpha1.DefaultTUNMTU
-			if spec.DisableVquic {
+			if effectiveDisableVQUIC {
 				maxMTU = v1alpha1.MaxMTUOverride
 			}
 			if spec.TunMtu < v1alpha1.DefaultTUNMTU || spec.TunMtu > maxMTU {
@@ -609,7 +654,208 @@ func ValidateControlServerConfig(cfg *v1alpha1.ControlServerConfig) error {
 			return fmt.Errorf("config: unsupported audit.mode %q", spec.Audit.Mode)
 		}
 	}
+	if spec.EnableIvnpListener && len(spec.IvnpPartitionSecret) == 0 {
+		return fmt.Errorf("config: ivnpPartitionSecret must be non-empty when enableIvnpListener is true")
+	}
+	if spec.Veil != nil {
+		if err := validateVeilTransportSpec("veil", spec.Veil, false); err != nil {
+			return err
+		}
+		if spec.Veil.DisableVquic && spec.Veil.DisableVtls {
+			return fmt.Errorf("config: veil cannot disable both VQUIC and VTLS transports")
+		}
+	}
 	return nil
+}
+
+func validateVeilTransportSpec(fieldPrefix string, v *v1alpha1.VeilTransportSpec, enforcePublicFallback bool) error {
+	if v == nil {
+		return nil
+	}
+	if err := validateVeilEndpointPair(fieldPrefix+".vtlsBindAddr", v.VtlsBindAddr, fieldPrefix+".vtlsAdvertisedAddr", v.VtlsAdvertisedAddr); err != nil {
+		return err
+	}
+	if err := validateVeilEndpointPair(fieldPrefix+".vquicBindAddr", v.VquicBindAddr, fieldPrefix+".vquicAdvertisedAddr", v.VquicAdvertisedAddr); err != nil {
+		return err
+	}
+	if err := validateVeilSNIs(fieldPrefix+".vtlsSnis", v.VtlsSnis); err != nil {
+		return err
+	}
+	if err := validateVeilSNIs(fieldPrefix+".vquicSnis", v.VquicSnis); err != nil {
+		return err
+	}
+	if err := validateVeilShortID(fieldPrefix+".shortId", v.ShortId); err != nil {
+		return err
+	}
+	if err := validateVeilSNIClasses(fieldPrefix+".sniClasses", v.SniClasses); err != nil {
+		return err
+	}
+	if err := validateVeilDeniedProviders(fieldPrefix+".deniedProviders", v.DeniedProviders); err != nil {
+		return err
+	}
+	if err := validateVeilFallbackAddr(fieldPrefix+".vtlsFallbackAddr", v.VtlsFallbackAddr, enforcePublicFallback); err != nil {
+		return err
+	}
+	if err := validateVeilFallbackAddr(fieldPrefix+".vquicFallbackAddr", v.VquicFallbackAddr, enforcePublicFallback); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateVeilEndpointPair(bindField, bindRaw, advField, advRaw string) error {
+	bindAP, hasBind, err := parseVeilAddrPort(bindField, bindRaw)
+	if err != nil {
+		return err
+	}
+	advAP, hasAdv, err := parseVeilAddrPort(advField, advRaw)
+	if err != nil {
+		return err
+	}
+	if !hasAdv {
+		return nil
+	}
+	advAddr := advAP.Addr()
+	if !advAddr.IsGlobalUnicast() && !advAddr.IsLoopback() {
+		return fmt.Errorf("config: %s %q must be a global unicast or loopback address", advField, advRaw)
+	}
+	if hasBind {
+		if advAP.Port() == 0 && bindAP.Port() != 0 {
+			return fmt.Errorf("config: %s %q must specify a non-zero port when %s %q has a fixed port", advField, advRaw, bindField, bindRaw)
+		}
+		if advAddr.Is4() != bindAP.Addr().Is4() {
+			return fmt.Errorf("config: %s %q IP family must match %s %q", advField, advRaw, bindField, bindRaw)
+		}
+	}
+	return nil
+}
+
+func parseVeilAddrPort(field, raw string) (netip.AddrPort, bool, error) {
+	if raw == "" {
+		return netip.AddrPort{}, false, nil
+	}
+	ap, err := netip.ParseAddrPort(raw)
+	if err != nil {
+		return netip.AddrPort{}, false, fmt.Errorf("config: %s %q must be a valid IP:port: %w", field, raw, err)
+	}
+	addr := ap.Addr()
+	if addr.Zone() != "" || addr.Is4In6() || addr.IsMulticast() {
+		return netip.AddrPort{}, false, fmt.Errorf("config: %s %q has unsupported IP form", field, raw)
+	}
+	return ap, true, nil
+}
+
+func hasASCIIControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validateVeilSNIs(field string, snis []string) error {
+	if len(snis) > 32 {
+		return fmt.Errorf("config: %s has %d entries (max 32)", field, len(snis))
+	}
+	for i, sni := range snis {
+		if sni == "" || len(sni) > 253 || strings.ContainsAny(sni, " /:@\r\n\t") || hasASCIIControl(sni) {
+			return fmt.Errorf("config: %s[%d] invalid SNI %q", field, i, sni)
+		}
+	}
+	return nil
+}
+
+func validateVeilShortID(field, raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if len(raw) < 2 || len(raw) > 16 || len(raw)%2 != 0 {
+		return fmt.Errorf("config: %s %q must be 2..16 even hex characters (1..8 bytes)", field, raw)
+	}
+	decoded, err := hex.DecodeString(raw)
+	if err != nil || len(decoded) < 1 || len(decoded) > 8 {
+		return fmt.Errorf("config: %s %q must be valid hex (1..8 bytes)", field, raw)
+	}
+	return nil
+}
+
+func validateVeilSNIClasses(field string, classes []string) error {
+	for i, raw := range classes {
+		if strings.TrimSpace(raw) == "" {
+			return fmt.Errorf("config: %s[%d] must not be empty", field, i)
+		}
+		mask, err := veil.ParseSNIClassNames(raw)
+		if err != nil || mask == 0 {
+			return fmt.Errorf("config: %s[%d] invalid SNI class %q", field, i, raw)
+		}
+	}
+	return nil
+}
+
+func validateVeilDeniedProviders(field string, providers []string) error {
+	for i, raw := range providers {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return fmt.Errorf("config: %s[%d] must not be empty", field, i)
+		}
+		if _, ok := validVeilDeniedProviders[strings.ToLower(trimmed)]; !ok {
+			return fmt.Errorf("config: %s[%d] unsupported provider %q", field, i, raw)
+		}
+	}
+	return nil
+}
+
+func validateVeilFallbackAddr(field, raw string, enforcePublic bool) error {
+	if raw == "" {
+		return nil
+	}
+	if strings.TrimSpace(raw) != raw || hasASCIIControl(raw) {
+		return fmt.Errorf("config: %s %q contains invalid whitespace or control characters", field, raw)
+	}
+	host, portStr, err := net.SplitHostPort(raw)
+	if err != nil || host == "" {
+		return fmt.Errorf("config: %s %q must be host:port", field, raw)
+	}
+	if strings.ContainsAny(host, " /@\r\n\t") || hasASCIIControl(host) {
+		return fmt.Errorf("config: %s %q has invalid host", field, raw)
+	}
+	portNum, portErr := strconv.ParseUint(portStr, 10, 16)
+	if portErr != nil || portNum == 0 {
+		return fmt.Errorf("config: %s %q port must be in 1..65535", field, raw)
+	}
+	if !enforcePublic {
+		return nil
+	}
+	if strings.Contains(host, "%") {
+		return fmt.Errorf("config: %s %q must not contain an IPv6 zone identifier", field, raw)
+	}
+	lowerHost := strings.TrimRight(strings.ToLower(host), ".")
+	if lowerHost == "" || lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost") {
+		return fmt.Errorf("config: %s %q must not target localhost", field, raw)
+	}
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if ip.Zone() != "" {
+			return fmt.Errorf("config: %s %q must not contain an IPv6 zone identifier", field, raw)
+		}
+		ip = ip.Unmap()
+		if isRestrictedFallbackIP(ip) {
+			return fmt.Errorf("config: %s %q must target a public address", field, raw)
+		}
+	}
+	return nil
+}
+
+func isRestrictedFallbackIP(ip netip.Addr) bool {
+	return !ip.IsGlobalUnicast() ||
+		ip.IsLoopback() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() ||
+		ip.IsPrivate() ||
+		ip.IsUnspecified() ||
+		ip.IsMulticast() ||
+		cgnatPrefix.Contains(ip) ||
+		thisNetworkPrefix.Contains(ip)
 }
 
 func isPowerOfTwo(v uint32) bool {

@@ -194,6 +194,7 @@ func (m *MeshProfileSpec) CloneVT() *MeshProfileSpec {
 	r.NodeCertTtlSeconds = m.NodeCertTtlSeconds
 	r.Dns = m.Dns.CloneVT()
 	r.TrustBundle = m.TrustBundle.CloneVT()
+	r.Veil = m.Veil.CloneVT()
 	if rhs := m.PartitionSecret; rhs != nil {
 		tmpBytes := make([]byte, len(rhs))
 		copy(tmpBytes, rhs)
@@ -224,6 +225,55 @@ func (m *MeshProfileSpec) CloneVT() *MeshProfileSpec {
 }
 
 func (m *MeshProfileSpec) CloneMessageVT() proto.Message {
+	return m.CloneVT()
+}
+
+func (m *VeilTransportSpec) CloneVT() *VeilTransportSpec {
+	if m == nil {
+		return (*VeilTransportSpec)(nil)
+	}
+	r := new(VeilTransportSpec)
+	r.VtlsBindAddr = m.VtlsBindAddr
+	r.VquicBindAddr = m.VquicBindAddr
+	r.VtlsAdvertisedAddr = m.VtlsAdvertisedAddr
+	r.VquicAdvertisedAddr = m.VquicAdvertisedAddr
+	r.VtlsFallbackAddr = m.VtlsFallbackAddr
+	r.VquicFallbackAddr = m.VquicFallbackAddr
+	r.DisableVquic = m.DisableVquic
+	r.DisableVtls = m.DisableVtls
+	r.DisableRecordPadding = m.DisableRecordPadding
+	r.DisableAutoPin = m.DisableAutoPin
+	r.AllowMitmBypass = m.AllowMitmBypass
+	r.ShortId = m.ShortId
+	r.SharePort = m.SharePort
+	if rhs := m.VtlsSnis; rhs != nil {
+		tmpContainer := make([]string, len(rhs))
+		copy(tmpContainer, rhs)
+		r.VtlsSnis = tmpContainer
+	}
+	if rhs := m.VquicSnis; rhs != nil {
+		tmpContainer := make([]string, len(rhs))
+		copy(tmpContainer, rhs)
+		r.VquicSnis = tmpContainer
+	}
+	if rhs := m.SniClasses; rhs != nil {
+		tmpContainer := make([]string, len(rhs))
+		copy(tmpContainer, rhs)
+		r.SniClasses = tmpContainer
+	}
+	if rhs := m.DeniedProviders; rhs != nil {
+		tmpContainer := make([]string, len(rhs))
+		copy(tmpContainer, rhs)
+		r.DeniedProviders = tmpContainer
+	}
+	if len(m.unknownFields) > 0 {
+		r.unknownFields = make([]byte, len(m.unknownFields))
+		copy(r.unknownFields, m.unknownFields)
+	}
+	return r
+}
+
+func (m *VeilTransportSpec) CloneMessageVT() proto.Message {
 	return m.CloneVT()
 }
 
@@ -348,6 +398,8 @@ func (m *ControlServerSpec) CloneVT() *ControlServerSpec {
 	r.Oidc = m.Oidc.CloneVT()
 	r.KemSuiteId = m.KemSuiteId
 	r.SignSuiteId = m.SignSuiteId
+	r.IvnpMeshId = m.IvnpMeshId
+	r.Veil = m.Veil.CloneVT()
 	if rhs := m.ReplicaId; rhs != nil {
 		tmpBytes := make([]byte, len(rhs))
 		copy(tmpBytes, rhs)
@@ -364,6 +416,18 @@ func (m *ControlServerSpec) CloneVT() *ControlServerSpec {
 		tmpContainer := make([]uint32, len(rhs))
 		copy(tmpContainer, rhs)
 		r.PreferredAeads = tmpContainer
+	}
+	if rhs := m.IvnpPartitionSecret; rhs != nil {
+		tmpBytes := make([]byte, len(rhs))
+		copy(tmpBytes, rhs)
+		r.IvnpPartitionSecret = tmpBytes
+	}
+	if rhs := m.IvnpBootstrapPeers; rhs != nil {
+		tmpContainer := make([]*BootstrapPeer, len(rhs))
+		for k, v := range rhs {
+			tmpContainer[k] = v.CloneVT()
+		}
+		r.IvnpBootstrapPeers = tmpContainer
 	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
@@ -842,11 +906,105 @@ func (this *MeshProfileSpec) EqualVT(that *MeshProfileSpec) bool {
 	if !this.TrustBundle.EqualVT(that.TrustBundle) {
 		return false
 	}
+	if !this.Veil.EqualVT(that.Veil) {
+		return false
+	}
 	return string(this.unknownFields) == string(that.unknownFields)
 }
 
 func (this *MeshProfileSpec) EqualMessageVT(thatMsg proto.Message) bool {
 	that, ok := thatMsg.(*MeshProfileSpec)
+	if !ok {
+		return false
+	}
+	return this.EqualVT(that)
+}
+func (this *VeilTransportSpec) EqualVT(that *VeilTransportSpec) bool {
+	if this == that {
+		return true
+	} else if this == nil || that == nil {
+		return false
+	}
+	if this.VtlsBindAddr != that.VtlsBindAddr {
+		return false
+	}
+	if this.VquicBindAddr != that.VquicBindAddr {
+		return false
+	}
+	if this.VtlsAdvertisedAddr != that.VtlsAdvertisedAddr {
+		return false
+	}
+	if this.VquicAdvertisedAddr != that.VquicAdvertisedAddr {
+		return false
+	}
+	if len(this.VtlsSnis) != len(that.VtlsSnis) {
+		return false
+	}
+	for i, vx := range this.VtlsSnis {
+		vy := that.VtlsSnis[i]
+		if vx != vy {
+			return false
+		}
+	}
+	if len(this.VquicSnis) != len(that.VquicSnis) {
+		return false
+	}
+	for i, vx := range this.VquicSnis {
+		vy := that.VquicSnis[i]
+		if vx != vy {
+			return false
+		}
+	}
+	if this.VtlsFallbackAddr != that.VtlsFallbackAddr {
+		return false
+	}
+	if this.VquicFallbackAddr != that.VquicFallbackAddr {
+		return false
+	}
+	if this.DisableVquic != that.DisableVquic {
+		return false
+	}
+	if this.DisableVtls != that.DisableVtls {
+		return false
+	}
+	if this.DisableRecordPadding != that.DisableRecordPadding {
+		return false
+	}
+	if this.DisableAutoPin != that.DisableAutoPin {
+		return false
+	}
+	if this.AllowMitmBypass != that.AllowMitmBypass {
+		return false
+	}
+	if this.ShortId != that.ShortId {
+		return false
+	}
+	if len(this.SniClasses) != len(that.SniClasses) {
+		return false
+	}
+	for i, vx := range this.SniClasses {
+		vy := that.SniClasses[i]
+		if vx != vy {
+			return false
+		}
+	}
+	if len(this.DeniedProviders) != len(that.DeniedProviders) {
+		return false
+	}
+	for i, vx := range this.DeniedProviders {
+		vy := that.DeniedProviders[i]
+		if vx != vy {
+			return false
+		}
+	}
+	if this.SharePort != that.SharePort {
+		return false
+	}
+	return string(this.unknownFields) == string(that.unknownFields)
+}
+
+func (this *VeilTransportSpec) EqualMessageVT(thatMsg proto.Message) bool {
+	that, ok := thatMsg.(*VeilTransportSpec)
 	if !ok {
 		return false
 	}
@@ -1066,6 +1224,32 @@ func (this *ControlServerSpec) EqualVT(that *ControlServerSpec) bool {
 		if vx != vy {
 			return false
 		}
+	}
+	if this.IvnpMeshId != that.IvnpMeshId {
+		return false
+	}
+	if string(this.IvnpPartitionSecret) != string(that.IvnpPartitionSecret) {
+		return false
+	}
+	if len(this.IvnpBootstrapPeers) != len(that.IvnpBootstrapPeers) {
+		return false
+	}
+	for i, vx := range this.IvnpBootstrapPeers {
+		vy := that.IvnpBootstrapPeers[i]
+		if p, q := vx, vy; p != q {
+			if p == nil {
+				p = &BootstrapPeer{}
+			}
+			if q == nil {
+				q = &BootstrapPeer{}
+			}
+			if !p.EqualVT(q) {
+				return false
+			}
+		}
+	}
+	if !this.Veil.EqualVT(that.Veil) {
+		return false
 	}
 	return string(this.unknownFields) == string(that.unknownFields)
 }
@@ -1830,6 +2014,18 @@ func (m *MeshProfileSpec) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.Veil != nil {
+		size, err := m.Veil.MarshalToSizedBufferVT(dAtA[:i])
+		if err != nil {
+			return 0, err
+		}
+		i -= size
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0xaa
+	}
 	if m.TrustBundle != nil {
 		size, err := m.TrustBundle.MarshalToSizedBufferVT(dAtA[:i])
 		if err != nil {
@@ -2006,6 +2202,188 @@ func (m *MeshProfileSpec) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.MeshId)
 		copy(dAtA[i:], m.MeshId)
 		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.MeshId)))
+		i--
+		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *VeilTransportSpec) MarshalVT() (dAtA []byte, err error) {
+	if m == nil {
+		return nil, nil
+	}
+	size := m.SizeVT()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBufferVT(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *VeilTransportSpec) MarshalToVT(dAtA []byte) (int, error) {
+	size := m.SizeVT()
+	return m.MarshalToSizedBufferVT(dAtA[:size])
+}
+
+func (m *VeilTransportSpec) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
+	if m == nil {
+		return 0, nil
+	}
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.unknownFields != nil {
+		i -= len(m.unknownFields)
+		copy(dAtA[i:], m.unknownFields)
+	}
+	if m.SharePort {
+		i--
+		if m.SharePort {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0x88
+	}
+	if len(m.DeniedProviders) > 0 {
+		for iNdEx := len(m.DeniedProviders) - 1; iNdEx >= 0; iNdEx-- {
+			i -= len(m.DeniedProviders[iNdEx])
+			copy(dAtA[i:], m.DeniedProviders[iNdEx])
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.DeniedProviders[iNdEx])))
+			i--
+			dAtA[i] = 0x1
+			i--
+			dAtA[i] = 0x82
+		}
+	}
+	if len(m.SniClasses) > 0 {
+		for iNdEx := len(m.SniClasses) - 1; iNdEx >= 0; iNdEx-- {
+			i -= len(m.SniClasses[iNdEx])
+			copy(dAtA[i:], m.SniClasses[iNdEx])
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.SniClasses[iNdEx])))
+			i--
+			dAtA[i] = 0x7a
+		}
+	}
+	if len(m.ShortId) > 0 {
+		i -= len(m.ShortId)
+		copy(dAtA[i:], m.ShortId)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.ShortId)))
+		i--
+		dAtA[i] = 0x72
+	}
+	if m.AllowMitmBypass {
+		i--
+		if m.AllowMitmBypass {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x68
+	}
+	if m.DisableAutoPin {
+		i--
+		if m.DisableAutoPin {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x60
+	}
+	if m.DisableRecordPadding {
+		i--
+		if m.DisableRecordPadding {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x58
+	}
+	if m.DisableVtls {
+		i--
+		if m.DisableVtls {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x50
+	}
+	if m.DisableVquic {
+		i--
+		if m.DisableVquic {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x48
+	}
+	if len(m.VquicFallbackAddr) > 0 {
+		i -= len(m.VquicFallbackAddr)
+		copy(dAtA[i:], m.VquicFallbackAddr)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.VquicFallbackAddr)))
+		i--
+		dAtA[i] = 0x42
+	}
+	if len(m.VtlsFallbackAddr) > 0 {
+		i -= len(m.VtlsFallbackAddr)
+		copy(dAtA[i:], m.VtlsFallbackAddr)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.VtlsFallbackAddr)))
+		i--
+		dAtA[i] = 0x3a
+	}
+	if len(m.VquicSnis) > 0 {
+		for iNdEx := len(m.VquicSnis) - 1; iNdEx >= 0; iNdEx-- {
+			i -= len(m.VquicSnis[iNdEx])
+			copy(dAtA[i:], m.VquicSnis[iNdEx])
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.VquicSnis[iNdEx])))
+			i--
+			dAtA[i] = 0x32
+		}
+	}
+	if len(m.VtlsSnis) > 0 {
+		for iNdEx := len(m.VtlsSnis) - 1; iNdEx >= 0; iNdEx-- {
+			i -= len(m.VtlsSnis[iNdEx])
+			copy(dAtA[i:], m.VtlsSnis[iNdEx])
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.VtlsSnis[iNdEx])))
+			i--
+			dAtA[i] = 0x2a
+		}
+	}
+	if len(m.VquicAdvertisedAddr) > 0 {
+		i -= len(m.VquicAdvertisedAddr)
+		copy(dAtA[i:], m.VquicAdvertisedAddr)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.VquicAdvertisedAddr)))
+		i--
+		dAtA[i] = 0x22
+	}
+	if len(m.VtlsAdvertisedAddr) > 0 {
+		i -= len(m.VtlsAdvertisedAddr)
+		copy(dAtA[i:], m.VtlsAdvertisedAddr)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.VtlsAdvertisedAddr)))
+		i--
+		dAtA[i] = 0x1a
+	}
+	if len(m.VquicBindAddr) > 0 {
+		i -= len(m.VquicBindAddr)
+		copy(dAtA[i:], m.VquicBindAddr)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.VquicBindAddr)))
+		i--
+		dAtA[i] = 0x12
+	}
+	if len(m.VtlsBindAddr) > 0 {
+		i -= len(m.VtlsBindAddr)
+		copy(dAtA[i:], m.VtlsBindAddr)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.VtlsBindAddr)))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -2299,6 +2677,50 @@ func (m *ControlServerSpec) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if m.Veil != nil {
+		size, err := m.Veil.MarshalToSizedBufferVT(dAtA[:i])
+		if err != nil {
+			return 0, err
+		}
+		i -= size
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0xb2
+	}
+	if len(m.IvnpBootstrapPeers) > 0 {
+		for iNdEx := len(m.IvnpBootstrapPeers) - 1; iNdEx >= 0; iNdEx-- {
+			size, err := m.IvnpBootstrapPeers[iNdEx].MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+			i--
+			dAtA[i] = 0x1
+			i--
+			dAtA[i] = 0xaa
+		}
+	}
+	if len(m.IvnpPartitionSecret) > 0 {
+		i -= len(m.IvnpPartitionSecret)
+		copy(dAtA[i:], m.IvnpPartitionSecret)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.IvnpPartitionSecret)))
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0xa2
+	}
+	if len(m.IvnpMeshId) > 0 {
+		i -= len(m.IvnpMeshId)
+		copy(dAtA[i:], m.IvnpMeshId)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.IvnpMeshId)))
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0x9a
 	}
 	if len(m.PreferredAeads) > 0 {
 		var pksize2 int
@@ -3073,6 +3495,90 @@ func (m *MeshProfileSpec) SizeVT() (n int) {
 		l = m.TrustBundle.SizeVT()
 		n += 2 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
+	if m.Veil != nil {
+		l = m.Veil.SizeVT()
+		n += 2 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
+	n += len(m.unknownFields)
+	return n
+}
+
+func (m *VeilTransportSpec) SizeVT() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.VtlsBindAddr)
+	if l > 0 {
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
+	l = len(m.VquicBindAddr)
+	if l > 0 {
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
+	l = len(m.VtlsAdvertisedAddr)
+	if l > 0 {
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
+	l = len(m.VquicAdvertisedAddr)
+	if l > 0 {
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
+	if len(m.VtlsSnis) > 0 {
+		for _, s := range m.VtlsSnis {
+			l = len(s)
+			n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+		}
+	}
+	if len(m.VquicSnis) > 0 {
+		for _, s := range m.VquicSnis {
+			l = len(s)
+			n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+		}
+	}
+	l = len(m.VtlsFallbackAddr)
+	if l > 0 {
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
+	l = len(m.VquicFallbackAddr)
+	if l > 0 {
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
+	if m.DisableVquic {
+		n += 2
+	}
+	if m.DisableVtls {
+		n += 2
+	}
+	if m.DisableRecordPadding {
+		n += 2
+	}
+	if m.DisableAutoPin {
+		n += 2
+	}
+	if m.AllowMitmBypass {
+		n += 2
+	}
+	l = len(m.ShortId)
+	if l > 0 {
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
+	if len(m.SniClasses) > 0 {
+		for _, s := range m.SniClasses {
+			l = len(s)
+			n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+		}
+	}
+	if len(m.DeniedProviders) > 0 {
+		for _, s := range m.DeniedProviders {
+			l = len(s)
+			n += 2 + l + protohelpers.SizeOfVarint(uint64(l))
+		}
+	}
+	if m.SharePort {
+		n += 3
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -3256,6 +3762,24 @@ func (m *ControlServerSpec) SizeVT() (n int) {
 			l += protohelpers.SizeOfVarint(uint64(e))
 		}
 		n += 2 + protohelpers.SizeOfVarint(uint64(l)) + l
+	}
+	l = len(m.IvnpMeshId)
+	if l > 0 {
+		n += 2 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
+	l = len(m.IvnpPartitionSecret)
+	if l > 0 {
+		n += 2 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
+	if len(m.IvnpBootstrapPeers) > 0 {
+		for _, e := range m.IvnpBootstrapPeers {
+			l = e.SizeVT()
+			n += 2 + l + protohelpers.SizeOfVarint(uint64(l))
+		}
+	}
+	if m.Veil != nil {
+		l = m.Veil.SizeVT()
+		n += 2 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	n += len(m.unknownFields)
 	return n
@@ -5652,6 +6176,565 @@ func (m *MeshProfileSpec) UnmarshalVT(dAtA []byte) error {
 				return err
 			}
 			iNdEx = postIndex
+		case 21:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Veil", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.Veil == nil {
+				m.Veil = &VeilTransportSpec{}
+			}
+			if err := m.Veil.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.unknownFields = append(m.unknownFields, dAtA[iNdEx:iNdEx+skippy]...)
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *VeilTransportSpec) UnmarshalVT(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return protohelpers.ErrIntOverflow
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: VeilTransportSpec: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: VeilTransportSpec: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field VtlsBindAddr", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.VtlsBindAddr = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field VquicBindAddr", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.VquicBindAddr = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field VtlsAdvertisedAddr", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.VtlsAdvertisedAddr = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 4:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field VquicAdvertisedAddr", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.VquicAdvertisedAddr = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 5:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field VtlsSnis", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.VtlsSnis = append(m.VtlsSnis, string(dAtA[iNdEx:postIndex]))
+			iNdEx = postIndex
+		case 6:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field VquicSnis", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.VquicSnis = append(m.VquicSnis, string(dAtA[iNdEx:postIndex]))
+			iNdEx = postIndex
+		case 7:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field VtlsFallbackAddr", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.VtlsFallbackAddr = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 8:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field VquicFallbackAddr", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.VquicFallbackAddr = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 9:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field DisableVquic", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.DisableVquic = bool(v != 0)
+		case 10:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field DisableVtls", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.DisableVtls = bool(v != 0)
+		case 11:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field DisableRecordPadding", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.DisableRecordPadding = bool(v != 0)
+		case 12:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field DisableAutoPin", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.DisableAutoPin = bool(v != 0)
+		case 13:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field AllowMitmBypass", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.AllowMitmBypass = bool(v != 0)
+		case 14:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ShortId", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.ShortId = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 15:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field SniClasses", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.SniClasses = append(m.SniClasses, string(dAtA[iNdEx:postIndex]))
+			iNdEx = postIndex
+		case 16:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field DeniedProviders", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.DeniedProviders = append(m.DeniedProviders, string(dAtA[iNdEx:postIndex]))
+			iNdEx = postIndex
+		case 17:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field SharePort", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.SharePort = bool(v != 0)
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -6924,6 +8007,142 @@ func (m *ControlServerSpec) UnmarshalVT(dAtA []byte) error {
 			} else {
 				return fmt.Errorf("proto: wrong wireType = %d for field PreferredAeads", wireType)
 			}
+		case 19:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field IvnpMeshId", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.IvnpMeshId = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 20:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field IvnpPartitionSecret", wireType)
+			}
+			var byteLen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				byteLen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if byteLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + byteLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.IvnpPartitionSecret = append(m.IvnpPartitionSecret[:0], dAtA[iNdEx:postIndex]...)
+			if m.IvnpPartitionSecret == nil {
+				m.IvnpPartitionSecret = []byte{}
+			}
+			iNdEx = postIndex
+		case 21:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field IvnpBootstrapPeers", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.IvnpBootstrapPeers = append(m.IvnpBootstrapPeers, &BootstrapPeer{})
+			if err := m.IvnpBootstrapPeers[len(m.IvnpBootstrapPeers)-1].UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 22:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Veil", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.Veil == nil {
+				m.Veil = &VeilTransportSpec{}
+			}
+			if err := m.Veil.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

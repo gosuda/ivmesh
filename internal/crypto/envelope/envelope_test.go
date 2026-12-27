@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -117,11 +118,15 @@ func TestEnvelopeRoundtripAndFrames(t *testing.T) {
 		}
 
 		// Soft/hard rekey bounds.
-		if a.NeedsSoftRekey(base.Add(SoftRekeyTime - time.Second)) {
-			t.Fatalf("premature soft rekey")
+		softAfter := a.SoftRekeyAfter()
+		if softAfter < SoftRekeyMin || softAfter > SoftRekeyMax {
+			t.Fatalf("SoftRekeyAfter=%v outside [%v, %v]", softAfter, SoftRekeyMin, SoftRekeyMax)
 		}
-		if !a.NeedsSoftRekey(base.Add(SoftRekeyTime)) {
-			t.Fatalf("expected soft rekey at 105s")
+		if a.NeedsSoftRekey(base.Add(softAfter - time.Second)) {
+			t.Fatalf("premature soft rekey before %v", softAfter)
+		}
+		if !a.NeedsSoftRekey(base.Add(softAfter)) {
+			t.Fatalf("expected soft rekey at %v", softAfter)
 		}
 		if a.IsHardExpired(base.Add(HardRekeyTime - time.Second)) {
 			t.Fatalf("premature hard expiry")
@@ -132,6 +137,74 @@ func TestEnvelopeRoundtripAndFrames(t *testing.T) {
 		if _, _, err := a.SealFrameAt(nil, FrameData, payload, base.Add(HardRekeyTime)); !errors.Is(err, ErrSessionExpired) {
 			t.Fatalf("expected ErrSessionExpired, got %v", err)
 		}
+	}
+}
+
+func TestSoftRekeyJitterDistribution(t *testing.T) {
+	const (
+		samples       = 256
+		streamTimeout = 15 * time.Second
+	)
+	if SoftRekeyMax+streamTimeout+RekeyOverlapTime >= HardRekeyTime {
+		t.Fatalf("rekey safety bound violated: %v + %v + %v >= %v",
+			SoftRekeyMax, streamTimeout, RekeyOverlapTime, HardRekeyTime)
+	}
+
+	suite, err := aead.Lookup(aead.SuiteAES256GCM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := bytes.Repeat([]byte{0x42}, suite.KeySize())
+	iv := bytes.Repeat([]byte{0x24}, suite.NonceSize())
+	base := time.Now()
+
+	seen := make(map[time.Duration]struct{}, samples)
+	vals := make([]float64, samples)
+	minVal := time.Duration(math.MaxInt64)
+	var maxVal time.Duration
+	var sum float64
+
+	for i := 0; i < samples; i++ {
+		sc, err := NewSessionCipher(SessionKeys{
+			SuiteID: aead.SuiteAES256GCM, LocalRxIndex: 1, RemoteRxIndex: 2,
+			TxKey: key, TxIV: iv, RxKey: key, RxIV: iv, CreatedAt: base,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := sc.SoftRekeyAfter()
+		sc.Close()
+
+		if d < SoftRekeyMin || d > SoftRekeyMax {
+			t.Fatalf("sample %d: SoftRekeyAfter=%v outside [%v, %v]", i, d, SoftRekeyMin, SoftRekeyMax)
+		}
+		if d < minVal {
+			minVal = d
+		}
+		if d > maxVal {
+			maxVal = d
+		}
+		seen[d] = struct{}{}
+		sec := d.Seconds()
+		vals[i] = sec
+		sum += sec
+	}
+
+	if len(seen) < 200 {
+		t.Fatalf("distinct jitter values=%d, want >= 200", len(seen))
+	}
+	mean := sum / float64(samples)
+	if mean < 100.0 || mean > 110.0 {
+		t.Fatalf("jitter mean=%.3fs outside [100s, 110s]", mean)
+	}
+	var varSum float64
+	for _, v := range vals {
+		diff := v - mean
+		varSum += diff * diff
+	}
+	stddev := math.Sqrt(varSum / float64(samples))
+	if stddev < 5.0 {
+		t.Fatalf("jitter stddev=%.3fs, want >= 5s", stddev)
 	}
 }
 

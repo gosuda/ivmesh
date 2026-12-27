@@ -110,6 +110,7 @@ message PeerStreamFrame {
     CRLSyncReq crl_sync_req = 7;
     CRLSyncResp crl_sync_resp = 8;
   }
+  bytes padding = 10;
 }
 
 // PskPairInit starts a LAN/OOB commit-then-reveal 512-byte PSK pairing exchange.

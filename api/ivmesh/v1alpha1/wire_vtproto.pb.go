@@ -315,6 +315,11 @@ func (m *PeerStreamFrame) CloneVT() *PeerStreamFrame {
 			CloneVT() isPeerStreamFrame_Payload
 		}).CloneVT()
 	}
+	if rhs := m.Padding; rhs != nil {
+		tmpBytes := make([]byte, len(rhs))
+		copy(tmpBytes, rhs)
+		r.Padding = tmpBytes
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -864,6 +869,9 @@ func (this *PeerStreamFrame) EqualVT(that *PeerStreamFrame) bool {
 		}).EqualVT(that.Payload) {
 			return false
 		}
+	}
+	if string(this.Padding) != string(that.Padding) {
+		return false
 	}
 	return string(this.unknownFields) == string(that.unknownFields)
 }
@@ -1886,6 +1894,13 @@ func (m *PeerStreamFrame) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		}
 		i -= size
 	}
+	if len(m.Padding) > 0 {
+		i -= len(m.Padding)
+		copy(dAtA[i:], m.Padding)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.Padding)))
+		i--
+		dAtA[i] = 0x52
+	}
 	return len(dAtA) - i, nil
 }
 
@@ -2600,6 +2615,10 @@ func (m *PeerStreamFrame) SizeVT() (n int) {
 	_ = l
 	if vtmsg, ok := m.Payload.(interface{ SizeVT() int }); ok {
 		n += vtmsg.SizeVT()
+	}
+	l = len(m.Padding)
+	if l > 0 {
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	n += len(m.unknownFields)
 	return n
@@ -5117,6 +5136,40 @@ func (m *PeerStreamFrame) UnmarshalVT(dAtA []byte) error {
 					return err
 				}
 				m.Payload = &PeerStreamFrame_CrlSyncResp{CrlSyncResp: v}
+			}
+			iNdEx = postIndex
+		case 10:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Padding", wireType)
+			}
+			var byteLen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				byteLen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if byteLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + byteLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Padding = append(m.Padding[:0], dAtA[iNdEx:postIndex]...)
+			if m.Padding == nil {
+				m.Padding = []byte{}
 			}
 			iNdEx = postIndex
 		default:
